@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { useGeminiChatStore } from "../chat-store";
+import {
+	buildCompactHistoryTurns,
+	mergeConversationMessages,
+	serializeMessagesForPersistence,
+	useGeminiChatStore,
+} from "../chat-store";
 import {
 	parseEditJobToolCalls,
 	parseEditJobUsage,
@@ -109,5 +114,196 @@ describe("client background edit jobs & user-only Stop semantics", () => {
 		);
 		expect(humanErr).not.toContain("PERMISSION_DENIED");
 		expect(humanErr).not.toContain("700370677525");
+	});
+});
+
+describe("per-project agent chat history persistence", () => {
+	beforeEach(() => {
+		useGeminiChatStore.setState({
+			projectId: null,
+			messages: [],
+			previousInteractionId: null,
+			usage: null,
+			clearedAt: 0,
+			chatUpdatedAt: 0,
+			conversationsByProject: {},
+			isGenerating: false,
+			activeEditJobId: null,
+		});
+	});
+
+	it("preserves each project's messages, attachments, interactionId, and usage across project switches and clears only on resetConversation", () => {
+		const store = useGeminiChatStore.getState();
+
+		// Switch into Project A and send turns
+		store.switchProjectConversation({ projectId: "proj_A" });
+		store.addMessages([
+			{
+				id: "u_a1",
+				role: "user",
+				text: "Add glitch transition",
+				attachments: [
+					{
+						id: "att_1",
+						sourceKey: "clip-a.mp4:100",
+						name: "clip-a.mp4",
+						kind: "video",
+						mimeType: "video/mp4",
+						sizeBytes: 12345,
+						durationSeconds: 8,
+						status: "ready",
+						progress: 1,
+						fileName: "bavk-files/clip-a.mp4",
+					},
+				],
+			},
+			{
+				id: "m_a1",
+				role: "model",
+				text: "Added glitch transition at 0:04.",
+				thoughts: "Checked cut point",
+				processingSteps: 1,
+				status: "done",
+			},
+		]);
+		store.finishTurn({
+			interactionId: "inter_A_1",
+			usage: {
+				totalTokens: 250,
+				inputTokens: 150,
+				outputTokens: 100,
+				thoughtTokens: 20,
+				cachedTokens: 0,
+				toolUseTokens: 10,
+			},
+		});
+
+		// Calling switchProjectConversation with the same projectId (e.g. reload / tab switch) keeps state
+		store.switchProjectConversation({ projectId: "proj_A" });
+		expect(useGeminiChatStore.getState().messages).toHaveLength(2);
+		expect(useGeminiChatStore.getState().previousInteractionId).toBe("inter_A_1");
+
+		// Switch into Project B and add a separate turn
+		store.switchProjectConversation({ projectId: "proj_B" });
+		expect(useGeminiChatStore.getState().projectId).toBe("proj_B");
+		expect(useGeminiChatStore.getState().messages).toHaveLength(0);
+		store.addMessages([
+			{
+				id: "u_b1",
+				role: "user",
+				text: "Trim silence",
+				attachments: [],
+			},
+		]);
+
+		// Switch back to Project A — everything must still be intact
+		store.switchProjectConversation({ projectId: "proj_A" });
+		const restoredA = useGeminiChatStore.getState();
+		expect(restoredA.messages).toHaveLength(2);
+		expect(restoredA.previousInteractionId).toBe("inter_A_1");
+		expect(restoredA.usage?.totalTokens).toBe(250);
+		expect(
+			restoredA.messages[0]?.role === "user"
+				? restoredA.messages[0].attachments[0]?.fileName
+				: undefined,
+		).toBe("bavk-files/clip-a.mp4");
+
+		// Clear only Project A ("New chat") — Project B must stay preserved
+		restoredA.resetConversation({ projectId: "proj_A", clearedAt: 5000 });
+		expect(useGeminiChatStore.getState().messages).toHaveLength(0);
+		expect(useGeminiChatStore.getState().clearedAt).toBe(5000);
+
+		useGeminiChatStore.getState().switchProjectConversation({ projectId: "proj_B" });
+		expect(useGeminiChatStore.getState().messages).toHaveLength(1);
+		expect(useGeminiChatStore.getState().messages[0]?.id).toBe("u_b1");
+	});
+
+	it("hydrates remote Convex history without clobbering newer clears and merges attachments cleanly", () => {
+		const store = useGeminiChatStore.getState();
+		store.switchProjectConversation({ projectId: "proj_sync" });
+
+		// Simulate shell user message created by editJobs before projectChats arrives
+		store.addMessages([
+			{
+				id: "u_1",
+				role: "user",
+				text: "Color grade warmer",
+				attachments: [],
+			},
+			{
+				id: "m_1",
+				role: "model",
+				editJobId: "job_1",
+				text: "Applied warm LUT",
+				thoughts: "",
+				processingSteps: 1,
+				status: "done",
+			},
+		]);
+
+		const merged = mergeConversationMessages({
+			local: useGeminiChatStore.getState().messages,
+			remote: [
+				{
+					id: "u_1",
+					role: "user",
+					text: "Color grade warmer",
+					attachments: [
+						{
+							id: "att_u1",
+							sourceKey: "src-1",
+							name: "scene.mp4",
+							kind: "video",
+							mimeType: "video/mp4",
+							sizeBytes: 999,
+							status: "ready",
+							progress: 1,
+							fileName: "bavk-files/scene.mp4",
+						},
+					],
+				},
+				{
+					id: "m_1",
+					role: "model",
+					editJobId: "job_1",
+					text: "",
+					thoughts: "",
+					processingSteps: 0,
+					status: "streaming",
+				},
+			],
+			preferRemote: false,
+		});
+
+		expect(merged[0]?.role === "user" && merged[0].attachments[0]?.fileName).toBe(
+			"bavk-files/scene.mp4",
+		);
+		expect(merged[1]?.role === "model" && merged[1].status).toBe("done");
+
+		// Explicit New chat sets clearedAt; older remote snapshots must NOT bring messages back
+		store.resetConversation({ projectId: "proj_sync", clearedAt: 20_000 });
+		store.hydrateProjectConversation({
+			projectId: "proj_sync",
+			messages: merged,
+			previousInteractionId: "old_inter",
+			usage: null,
+			clearedAt: 10_000,
+			updatedAt: 15_000,
+		});
+		expect(useGeminiChatStore.getState().messages).toHaveLength(0);
+
+		const compactTurns = buildCompactHistoryTurns(
+			serializeMessagesForPersistence(merged),
+		);
+		expect(compactTurns).toEqual([
+			{
+				role: "user",
+				text: "Color grade warmer\n[Attached media: scene.mp4 (bavk-files/scene.mp4)]",
+			},
+			{
+				role: "model",
+				text: "Applied warm LUT",
+			},
+		]);
 	});
 });

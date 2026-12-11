@@ -12,6 +12,7 @@ import type * as auth from "../auth.js";
 import type * as backend from "../backend.js";
 import type * as editJobs from "../editJobs.js";
 import type * as http from "../http.js";
+import type * as projectChats from "../projectChats.js";
 import type * as projects from "../projects.js";
 import type * as userSkills from "../userSkills.js";
 
@@ -26,6 +27,7 @@ declare const fullApi: ApiFromModules<{
   backend: typeof backend;
   editJobs: typeof editJobs;
   http: typeof http;
+  projectChats: typeof projectChats;
   projects: typeof projects;
   userSkills: typeof userSkills;
 }>;

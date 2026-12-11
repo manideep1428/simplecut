@@ -40,6 +40,7 @@ import {
 } from "@/lib/style-onboarding";
 import { api } from "@convex/_generated/api";
 import {
+	buildCompactHistoryTurns,
 	useGeminiChatStore,
 	type GeminiAttachment,
 	type GeminiModelMessage,
@@ -177,6 +178,16 @@ export function syncEditJobToChatAndTimeline({
 }): { appliedNewTimelineChanges: boolean } {
 	const store = getState();
 	if (store.projectId !== job.projectId) {
+		return { appliedNewTimelineChanges: false };
+	}
+
+	const isActiveJob = job.status === "queued" || job.status === "running";
+	const isBeforeClear =
+		store.clearedAt > 0 &&
+		typeof job.createdAt === "number" &&
+		job.createdAt < store.clearedAt &&
+		(typeof job.updatedAt !== "number" || job.updatedAt < store.clearedAt);
+	if (!isActiveJob && isBeforeClear) {
 		return { appliedNewTimelineChanges: false };
 	}
 
@@ -1855,6 +1866,10 @@ async function runTurn({
 		});
 		const resolvedProjectId =
 			projectId || project?.metadata.id || state.projectId || "default";
+		const priorMessages = getState().messages.filter(
+			(m) => m.id !== userMessage.id && m.id !== modelMessageId,
+		);
+		const historyTurns = buildCompactHistoryTurns(priorMessages);
 
 		const startedJob = await startBackgroundEditJob({
 			jobId,
@@ -1875,6 +1890,7 @@ async function runTurn({
 					: [],
 			),
 			previousInteractionId: state.previousInteractionId ?? undefined,
+			...(historyTurns.length > 0 ? { historyTurns } : {}),
 			thinkingLevel: state.thinkingLevel,
 			model: state.model,
 			videoFilename,
@@ -1945,21 +1961,62 @@ async function runTurn({
 
 export { stopGenerating };
 
+async function clearProjectChatInConvex({
+	projectId,
+	clearedAt,
+}: {
+	projectId: string;
+	clearedAt: number;
+}) {
+	if (typeof window === "undefined" || !projectId) return;
+	try {
+		const convexClient = await syncConvexHttpAuth();
+		const res = await convexClient.mutation(api.projectChats.clearForProject, {
+			projectId,
+			clearedAt,
+		});
+		if (res && typeof res.clearedAt === "number") {
+			getState().setClearedAt({ projectId, clearedAt: res.clearedAt });
+		}
+	} catch {
+		// Offline or unauthenticated; local clearedAt already protects state
+	}
+}
+
 /**
- * Clears the local conversation panel view without cancelling active background server jobs.
+ * Clears the active project's conversation view without cancelling active background server jobs.
  * Only explicit user Stop cancels a running server edit job.
  */
 export function startNewChat({ projectId }: { projectId: string | null }) {
+	const clearedAt = Date.now();
 	detachGenerationWatcher();
 	stopPicking();
 	for (const attachment of getState().draftAttachments) {
 		removeAttachment({ id: attachment.id });
 	}
 	forgetEdits();
-	getState().resetConversation({ projectId });
+	getState().resetConversation({ projectId, clearedAt });
+	if (projectId) {
+		void clearProjectChatInConvex({ projectId, clearedAt });
+	}
 }
 
-/** Switches local chat view when opening another project without cancelling server background jobs. */
+/**
+ * Switches local chat view when opening another project (preserving per-project history
+ * and never cancelling active server background jobs).
+ */
 export function syncChatProject({ projectId }: { projectId: string }) {
-	if (getState().projectId !== projectId) startNewChat({ projectId });
+	if (!projectId) return;
+	const state = getState();
+	if (state.projectId === projectId) {
+		state.switchProjectConversation({ projectId });
+		return;
+	}
+	detachGenerationWatcher();
+	stopPicking();
+	for (const attachment of state.draftAttachments) {
+		removeAttachment({ id: attachment.id });
+	}
+	forgetEdits();
+	state.switchProjectConversation({ projectId });
 }

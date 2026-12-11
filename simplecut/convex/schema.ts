@@ -244,4 +244,16 @@ export default defineSchema({
     .index("by_ownerId", ["ownerId"])
     .index("by_owner_project", ["ownerId", "projectId"])
     .index("by_projectId", ["projectId"]),
+
+  projectChats: defineTable({
+    ownerId: v.string(),
+    projectId: v.string(),
+    messagesJson: v.string(),
+    previousInteractionId: v.optional(v.string()),
+    usageJson: v.optional(v.string()),
+    clearedAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_owner_project", ["ownerId", "projectId"])
+    .index("by_projectId", ["projectId"]),
 });

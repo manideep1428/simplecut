@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { geminiRoutes } from "./gemini-routes";
+import { geminiRoutes, resolveChatSessionPriorHistory } from "./gemini-routes";
 
 function makeAuthHeaders(userId: string): Record<string, string> {
   const internalSecret = process.env.BAVK_INTERNAL_SECRET?.trim();
@@ -124,5 +124,20 @@ describe("persistent server background edit jobs", () => {
         process.env.GEMINI_API_KEY = originalGeminiKey;
       }
     }
+  });
+
+  it("reconstructs Gemini priorHistory from historyTurns when in-memory chatSessions misses after restart or reload", () => {
+    const reconstructed = resolveChatSessionPriorHistory({
+      previousInteractionId: "missing-after-server-restart",
+      historyTurns: [
+        { role: "user", text: "Cut the intro to 3 seconds" },
+        { role: "model", text: "Trimmed intro clip to 0:00–0:03." },
+      ],
+    });
+
+    expect(reconstructed).toEqual([
+      { role: "user", parts: [{ text: "Cut the intro to 3 seconds" }] },
+      { role: "model", parts: [{ text: "Trimmed intro clip to 0:00–0:03." }] },
+    ]);
   });
 });

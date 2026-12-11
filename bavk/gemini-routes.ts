@@ -313,6 +313,33 @@ CORE RULES:
 - Use "sound_effects" and the matching skill for named sounds, foley, or caption accents. For requests to place sound, use action="insert" and call once per requested cue with its timeline timestamp and gain. Use action="search" for previews and recommendations. When the user asks for both captions/effects and sound, call the matching tools for both.
 - NEVER narrate internal sandbox startup, sandbox IDs, container state, or staging plumbing. Report only what edit happened (with MM:SS timestamps) and the clean result.`;
 
+const historyTurnSchema = z.object({
+  role: z.enum(["user", "model"]),
+  text: z.string().trim().min(1).max(4000),
+});
+
+export function resolveChatSessionPriorHistory({
+  previousInteractionId,
+  historyTurns,
+}: {
+  previousInteractionId?: string;
+  historyTurns?: Array<{ role: "user" | "model"; text: string }>;
+}): Content[] {
+  const cached = previousInteractionId
+    ? chatSessions.get(previousInteractionId)
+    : undefined;
+  if (cached && cached.length > 0) {
+    return cached;
+  }
+  if (!historyTurns || historyTurns.length === 0) {
+    return [];
+  }
+  return historyTurns.map((turn) => ({
+    role: turn.role,
+    parts: [{ text: turn.text }],
+  }));
+}
+
 const chatRequestSchema = z
   .object({
     text: z.string().trim().max(GEMINI_MAX_PROMPT_CHARS),
@@ -328,6 +355,7 @@ const chatRequestSchema = z
       .string()
       .regex(/^[\w.:=-]{1,512}$/)
       .optional(),
+    historyTurns: z.array(historyTurnSchema).max(20).optional(),
     thinkingLevel: z.enum(GEMINI_THINKING_LEVELS),
     model: z
       .enum(GEMINI_MODELS.map((m) => m.id) as [GeminiModelId, ...GeminiModelId[]])
@@ -374,6 +402,7 @@ const backgroundEditJobStartSchema = z
       .string()
       .regex(/^[\w.:=-]{1,512}$/)
       .optional(),
+    historyTurns: z.array(historyTurnSchema).max(20).optional(),
     thinkingLevel: z.enum(GEMINI_THINKING_LEVELS),
     model: z
       .enum(GEMINI_MODELS.map((m) => m.id) as [GeminiModelId, ...GeminiModelId[]])
@@ -425,6 +454,7 @@ async function resolveChatExecutionInputs({
   requestedModel,
   thinkingLevel,
   previousInteractionId,
+  historyTurns,
   userId,
   authToken,
 }: {
@@ -445,6 +475,7 @@ async function resolveChatExecutionInputs({
   requestedModel?: GeminiModelId;
   thinkingLevel: (typeof GEMINI_THINKING_LEVELS)[number];
   previousInteractionId?: string;
+  historyTurns?: Array<{ role: "user" | "model"; text: string }>;
   userId?: string;
   authToken?: string;
 }): Promise<{
@@ -535,9 +566,10 @@ async function resolveChatExecutionInputs({
   };
 
   const interactionId = previousInteractionId || `interaction-${randomUUID()}`;
-  const priorHistory = previousInteractionId
-    ? chatSessions.get(previousInteractionId) ?? []
-    : [];
+  const priorHistory = resolveChatSessionPriorHistory({
+    previousInteractionId,
+    historyTurns,
+  });
 
   let resolvedUserSkill = null as typeof requestedUserSkill | null;
   if (usePersonalStyle !== false) {
@@ -670,6 +702,7 @@ geminiRoutes.post("/chat", async (c) => {
     text,
     attachments,
     previousInteractionId,
+    historyTurns,
     thinkingLevel,
     model: requestedModel,
     videoFilename,
@@ -794,9 +827,10 @@ geminiRoutes.post("/chat", async (c) => {
   };
 
   const interactionId = previousInteractionId || `interaction-${randomUUID()}`;
-  const priorHistory = previousInteractionId
-    ? chatSessions.get(previousInteractionId) ?? []
-    : [];
+  const priorHistory = resolveChatSessionPriorHistory({
+    previousInteractionId,
+    historyTurns,
+  });
 
   let resolvedUserSkill: {
     skillId?: string;
@@ -1506,6 +1540,7 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
         requestedModel: data.model,
         thinkingLevel: data.thinkingLevel,
         previousInteractionId: interactionId,
+        historyTurns: data.historyTurns,
         userId: userCtx.userId,
         authToken,
       });

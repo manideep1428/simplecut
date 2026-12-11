@@ -92,6 +92,7 @@ export async function startBackgroundEditJob(body: {
 	text: string;
 	attachments: Array<{ name: string; agentic?: boolean }>;
 	previousInteractionId?: string;
+	historyTurns?: Array<{ role: "user" | "model"; text: string }>;
 	thinkingLevel: GeminiThinkingLevel;
 	model: GeminiModelId;
 	videoFilename?: string;
