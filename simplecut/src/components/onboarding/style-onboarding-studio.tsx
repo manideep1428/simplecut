@@ -7,6 +7,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useConvexAuth, useMutation, useQuery } from "convex/react";
 import { toast } from "sonner";
 import {
+	AlertCircle,
 	ArrowLeft,
 	ArrowRight,
 	CheckCircle2,
@@ -14,6 +15,7 @@ import {
 	Layers,
 	Loader2,
 	Lock,
+	RotateCcw,
 	Settings,
 	Sparkles,
 	UploadCloud,
@@ -38,6 +40,8 @@ import {
 	formatDurationCompact,
 	hasSatisfiedOnboardingGate,
 	startBackgroundStyleJob,
+	toHumanOnboardingError,
+	triggerRetryForStyleJob,
 	uploadOnboardingVideo,
 	validateCandidateVideoFiles,
 } from "@/lib/style-onboarding";
@@ -219,6 +223,12 @@ export function StyleOnboardingStudio() {
 	const startStyleLearningJobMutation = useMutation(
 		api.userSkills.startStyleLearningJob,
 	);
+	const retryStyleLearningJobMutation = useMutation(
+		api.userSkills.retryStyleLearningJob,
+	);
+	const updateStyleLearningJobMutation = useMutation(
+		api.userSkills.updateStyleLearningJob,
+	);
 	const skipOnboardingMutation = useMutation(api.userSkills.skipOnboarding);
 
 	const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -231,6 +241,8 @@ export function StyleOnboardingStudio() {
 	>([]);
 	const [isDragOver, setIsDragOver] = useState(false);
 	const [isStartingJob, setIsStartingJob] = useState(false);
+	const [isRetryingSavedJob, setIsRetryingSavedJob] = useState(false);
+	const [startError, setStartError] = useState<string | null>(null);
 	const [isSkipping, setIsSkipping] = useState(false);
 	const [startedJobId, setStartedJobId] = useState<string | null>(null);
 
@@ -273,7 +285,10 @@ export function StyleOnboardingStudio() {
 				),
 			);
 		} catch (err) {
-			const msg = err instanceof Error ? err.message : "Upload failed.";
+			const msg = toHumanOnboardingError(
+				err,
+				"Upload interrupted. Tap Retry to upload this clip again.",
+			);
 			setItems((prev) =>
 				prev.map((it) =>
 					it.id === uploadItem.id
@@ -356,6 +371,17 @@ export function StyleOnboardingStudio() {
 		[items],
 	);
 
+	const failedItems = useMemo(
+		() => items.filter((it) => it.status === "error"),
+		[items],
+	);
+
+	const handleRetryFailedUploads = useCallback(() => {
+		for (const item of failedItems) {
+			void startUploadForItem(item);
+		}
+	}, [failedItems, startUploadForItem]);
+
 	const readyToLearn =
 		!hasUploading && canStartStyleAnalysis(readyVideos.length);
 
@@ -366,21 +392,51 @@ export function StyleOnboardingStudio() {
 			router.replace("/projects");
 		} catch (err) {
 			toast.error(
-				err instanceof Error ? err.message : "Could not skip onboarding.",
+				toHumanOnboardingError(err, "Could not skip onboarding right now."),
 			);
 		} finally {
 			setIsSkipping(false);
 		}
 	};
 
+	const handleRetrySavedJob = async (jobId: string) => {
+		if (isRetryingSavedJob) return;
+		setIsRetryingSavedJob(true);
+		setStartError(null);
+		try {
+			const { attemptCount } = await triggerRetryForStyleJob({
+				jobId,
+				retryJobMutation: retryStyleLearningJobMutation,
+				markFailedMutation: updateStyleLearningJobMutation,
+			});
+			setStartedJobId(jobId);
+			setStage("journey");
+			toast.success(
+				`Retrying background style learning (attempt #${attemptCount})...`,
+			);
+		} catch (err) {
+			const msg = toHumanOnboardingError(
+				err,
+				"Could not restart background learning right now. Please try again.",
+			);
+			setStartError(msg);
+			toast.error(msg);
+		} finally {
+			setIsRetryingSavedJob(false);
+		}
+	};
+
 	const handleStartBackgroundLearning = async () => {
 		if (!readyToLearn || isStartingJob) return;
 		setIsStartingJob(true);
+		setStartError(null);
+		let createdJobId: string | null = null;
 
 		try {
 			const created = await startStyleLearningJobMutation({
 				sourceVideos: readyVideos,
 			});
+			createdJobId = created.jobId;
 
 			await startBackgroundStyleJob({
 				jobId: created.jobId,
@@ -393,10 +449,20 @@ export function StyleOnboardingStudio() {
 				"Background style learning started! You can begin editing right away.",
 			);
 		} catch (err) {
-			const msg =
-				err instanceof Error
-					? err.message
-					: "Unable to start background style learning.";
+			const msg = toHumanOnboardingError(
+				err,
+				"Unable to start background style learning right now. Please retry.",
+			);
+			if (createdJobId) {
+				await updateStyleLearningJobMutation({
+					jobId: createdJobId,
+					status: "failed",
+					stage: "failed",
+					message: msg,
+					error: msg,
+				}).catch(() => null);
+			}
+			setStartError(msg);
 			toast.error(msg);
 		} finally {
 			setIsStartingJob(false);
@@ -756,6 +822,83 @@ export function StyleOnboardingStudio() {
 								</div>
 							)}
 
+							{latestJob?.status === "failed" &&
+								(latestJob.sourceVideos?.length ?? 0) >= MIN_ONBOARDING_VIDEOS &&
+								items.length === 0 && (
+									<div className="border-destructive/35 bg-destructive/10 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs">
+										<div className="flex items-start gap-2.5">
+											<AlertCircle className="text-destructive mt-0.5 size-4 shrink-0" />
+											<div>
+												<p className="font-semibold">
+													Previous style learning run hit a snag
+												</p>
+												<p className="text-muted-foreground mt-0.5">
+													{toHumanOnboardingError(
+														latestJob.error || latestJob.message,
+														"You can retry with your already-uploaded clips or add new ones below.",
+													)}
+												</p>
+											</div>
+										</div>
+										<Button
+											size="sm"
+											disabled={isRetryingSavedJob}
+											onClick={() => handleRetrySavedJob(latestJob.jobId)}
+											className="gap-1.5 rounded-full"
+										>
+											{isRetryingSavedJob ? (
+												<Loader2 className="size-3.5 animate-spin" />
+											) : (
+												<RotateCcw className="size-3.5" />
+											)}
+											<span>
+												{isRetryingSavedJob ? "Retrying..." : "Retry Previous Clips"}
+											</span>
+										</Button>
+									</div>
+								)}
+
+							{failedItems.length > 0 && !hasUploading && (
+								<div className="border-destructive/35 bg-destructive/10 flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs">
+									<div className="flex items-start gap-2">
+										<AlertCircle className="text-destructive mt-0.5 size-4 shrink-0" />
+										<p>
+											{failedItems.length} clip
+											{failedItems.length === 1 ? "" : "s"} paused during upload.
+											Retry now without losing your other clips.
+										</p>
+									</div>
+									<Button
+										size="sm"
+										variant="outline"
+										onClick={handleRetryFailedUploads}
+										className="gap-1.5 rounded-full"
+									>
+										<RotateCcw className="size-3.5" />
+										<span>Retry Failed Clips ({failedItems.length})</span>
+									</Button>
+								</div>
+							)}
+
+							{startError && (
+								<div className="border-destructive/35 bg-destructive/10 text-destructive flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-xs">
+									<div className="flex items-center gap-2">
+										<AlertCircle className="size-4 shrink-0" />
+										<span>{startError}</span>
+									</div>
+									<Button
+										size="sm"
+										variant="outline"
+										disabled={!readyToLearn || isStartingJob}
+										onClick={handleStartBackgroundLearning}
+										className="gap-1.5 rounded-full"
+									>
+										<RotateCcw className="size-3.5" />
+										<span>Retry Start</span>
+									</Button>
+								</div>
+							)}
+
 							{items.length > 0 && (
 								<div className="grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
 									{items.map((item) => (
@@ -845,14 +988,21 @@ export function StyleOnboardingStudio() {
 										<h2 className="text-3xl font-semibold tracking-tight">
 											{activeJob?.status === "completed"
 												? "Your AI style is ready — let’s create"
-												: "Your journey starts now"}
+												: activeJob?.status === "failed"
+													? "Style learning paused — let’s retry"
+													: "Your journey starts now"}
 										</h2>
 										<p className="text-muted-foreground text-sm leading-relaxed">
 											{isJobRunning
 												? `SimpleCut is watching your ${activeJob?.videoCount ?? readyVideos.length} clips in a background job and crafting your private editing skill. Track it anytime from your profile icon or Settings → Personality.`
 												: activeJob?.status === "completed"
 													? `Gemini finished analyzing your ${activeJob.videoCount} clips and saved "${activeJob.resultSkillName ?? "your personal skill"}" strictly for your AI chats.`
-													: "Your workspace is unlocked. You can track or manage your AI personality anytime inside Settings → Personality."}
+													: activeJob?.status === "failed"
+														? toHumanOnboardingError(
+																activeJob.error || activeJob.message,
+																"Our AI trainer ran into a temporary interruption. Retry below using your already-uploaded clips.",
+															)
+														: "Your workspace is unlocked. You can track or manage your AI personality anytime inside Settings → Personality."}
 										</p>
 									</div>
 
@@ -866,26 +1016,64 @@ export function StyleOnboardingStudio() {
 													) : activeJob.status === "completed" ? (
 														<CheckCircle2 className="size-4 text-emerald-500" />
 													) : (
-														<Sparkles className="text-destructive size-4" />
+														<AlertCircle className="text-destructive size-4" />
 													)}
 													{activeJob.status === "completed"
 														? `Learned: ${activeJob.resultSkillName || "Personal Style Skill"}`
-														: "Background Style Learning Job"}
+														: activeJob.status === "failed"
+															? "Background Style Learning Interrupted"
+															: "Background Style Learning Job"}
 												</span>
 												<span className="font-mono text-xs tabular-nums">
+													{(activeJob.attemptCount ?? 1) > 1
+														? `Attempt #${activeJob.attemptCount} · `
+														: ""}
 													{activeJob.progress}%
 												</span>
 											</div>
 											<Progress value={activeJob.progress} className="mt-2.5 h-2" />
 											<p className="text-muted-foreground mt-2 text-xs">
-												{activeJob.message}
+												{toHumanOnboardingError(
+													activeJob.error || activeJob.message,
+													"Working on your personal editing skill.",
+												)}
 											</p>
 										</div>
 									)}
 
 									<div className="flex flex-wrap items-center gap-3 pt-1">
+										{activeJob?.status === "failed" &&
+											(activeJob.sourceVideos?.length ?? 0) >= MIN_ONBOARDING_VIDEOS && (
+												<Button
+													size="lg"
+													disabled={isRetryingSavedJob}
+													onClick={() => handleRetrySavedJob(activeJob.jobId)}
+													className="gap-2 rounded-full px-6"
+												>
+													{isRetryingSavedJob ? (
+														<Loader2 className="size-4 animate-spin" />
+													) : (
+														<RotateCcw className="size-4" />
+													)}
+													<span>
+														{isRetryingSavedJob ? "Retrying..." : "Retry Background Learning"}
+													</span>
+												</Button>
+											)}
+										{activeJob?.status === "failed" && (
+											<Button
+												size="lg"
+												variant="outline"
+												onClick={() => setStage("upload")}
+												className="gap-2 rounded-full px-5"
+											>
+												<ArrowLeft className="size-4" />
+												<span>Re-upload Clips</span>
+											</Button>
+										)}
 										<Button
 											size="lg"
+											variant={activeJob?.status === "failed" ? "outline" : "default"}
 											onClick={() => router.replace("/projects")}
 											className="gap-2 rounded-full px-6"
 										>

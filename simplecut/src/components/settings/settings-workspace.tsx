@@ -17,6 +17,7 @@ import {
 	Loader2,
 	Lock,
 	PencilLine,
+	RotateCcw,
 	Settings,
 	Sparkles,
 	Trash2,
@@ -42,6 +43,8 @@ import { StyleProfileSummary } from "@/components/onboarding/style-profile-summa
 import {
 	formatBytes,
 	formatDurationCompact,
+	toHumanOnboardingError,
+	triggerRetryForStyleJob,
 	type UserStyleSkillRecord,
 } from "@/lib/style-onboarding";
 import { useWorkspaceStore } from "@/editor/workspace-store";
@@ -82,6 +85,10 @@ export function SettingsWorkspace() {
 	const setActiveSkill = useMutation(api.userSkills.setActiveSkill);
 	const updateMySkill = useMutation(api.userSkills.updateMySkill);
 	const deleteMySkill = useMutation(api.userSkills.deleteMySkill);
+	const retryStyleLearningJob = useMutation(api.userSkills.retryStyleLearningJob);
+	const updateStyleLearningJob = useMutation(
+		api.userSkills.updateStyleLearningJob,
+	);
 
 	const [activeTab, setActiveTab] = useState<"personality" | "account">(
 		requestedTab,
@@ -91,6 +98,7 @@ export function SettingsWorkspace() {
 	const [editDescription, setEditDescription] = useState("");
 	const [editInstructions, setEditInstructions] = useState("");
 	const [isSavingEdit, setIsSavingEdit] = useState(false);
+	const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
 
 	const skills = (onboardingState?.skills ?? []) as UserStyleSkillRecord[];
 	const isJobRunning =
@@ -117,10 +125,34 @@ export function SettingsWorkspace() {
 			setEditingSkillId(null);
 		} catch (err) {
 			toast.error(
-				err instanceof Error ? err.message : "Failed to update skill.",
+				toHumanOnboardingError(err, "Failed to update your personal skill."),
 			);
 		} finally {
 			setIsSavingEdit(false);
+		}
+	};
+
+	const handleRetryStyleJob = async (jobId: string) => {
+		if (retryingJobId) return;
+		setRetryingJobId(jobId);
+		try {
+			const { attemptCount } = await triggerRetryForStyleJob({
+				jobId,
+				retryJobMutation: retryStyleLearningJob,
+				markFailedMutation: updateStyleLearningJob,
+			});
+			toast.success(
+				`Retrying background style learning (attempt #${attemptCount})...`,
+			);
+		} catch (err) {
+			toast.error(
+				toHumanOnboardingError(
+					err,
+					"Could not retry background learning right now. Please try again.",
+				),
+			);
+		} finally {
+			setRetryingJobId(null);
 		}
 	};
 
@@ -238,12 +270,20 @@ export function SettingsWorkspace() {
 												<Badge variant="outline" className="text-[10px] capitalize">
 													{latestJob.stage}
 												</Badge>
+												{(latestJob.attemptCount ?? 1) > 1 && (
+													<Badge variant="outline" className="text-[10px]">
+														Attempt #{latestJob.attemptCount}
+													</Badge>
+												)}
 												<span className="text-muted-foreground text-[11px]">
 													{formatRelativeTime(latestJob.updatedAt)}
 												</span>
 											</div>
 											<p className="text-muted-foreground mt-1 text-xs">
-												{latestJob.message}
+												{toHumanOnboardingError(
+													latestJob.error || latestJob.message,
+													"Working on your personal style skill.",
+												)}
 											</p>
 										</div>
 									</div>
@@ -276,13 +316,46 @@ export function SettingsWorkspace() {
 								)}
 
 								{latestJob.status === "failed" && (
-									<div className="mt-4 flex justify-end">
-										<Button asChild size="sm" variant="outline" className="gap-1.5">
-											<Link href="/onboarding">
-												<span>Upload Clips & Retry</span>
-												<ArrowRight className="size-3.5" />
-											</Link>
-										</Button>
+									<div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+										{(latestJob.sourceVideos?.length ?? 0) >= 3 ? (
+											<>
+												<Button
+													size="sm"
+													variant="outline"
+													asChild
+													className="gap-1.5"
+												>
+													<Link href="/onboarding">
+														<span>Upload New Clips</span>
+														<ArrowRight className="size-3.5" />
+													</Link>
+												</Button>
+												<Button
+													size="sm"
+													disabled={retryingJobId === latestJob.jobId}
+													onClick={() => handleRetryStyleJob(latestJob.jobId)}
+													className="gap-1.5"
+												>
+													{retryingJobId === latestJob.jobId ? (
+														<Loader2 className="size-3.5 animate-spin" />
+													) : (
+														<RotateCcw className="size-3.5" />
+													)}
+													<span>
+														{retryingJobId === latestJob.jobId
+															? "Retrying..."
+															: "Retry Style Learning"}
+													</span>
+												</Button>
+											</>
+										) : (
+											<Button asChild size="sm" variant="outline" className="gap-1.5">
+												<Link href="/onboarding">
+													<span>Upload Clips & Retry</span>
+													<ArrowRight className="size-3.5" />
+												</Link>
+											</Button>
+										)}
 									</div>
 								)}
 							</section>
@@ -520,10 +593,30 @@ export function SettingsWorkspace() {
 													{job.resultSkillName || `${job.videoCount} reference clips`}
 												</span>
 												<p className="text-muted-foreground truncate text-[11px]">
-													{job.message}
+													{toHumanOnboardingError(
+														job.error || job.message,
+														"Background style learning update.",
+													)}
 												</p>
 											</div>
 											<div className="flex items-center gap-2">
+												{job.status === "failed" &&
+													(job.sourceVideos?.length ?? 0) >= 3 && (
+														<Button
+															size="sm"
+															variant="outline"
+															disabled={retryingJobId === job.jobId}
+															onClick={() => handleRetryStyleJob(job.jobId)}
+															className="h-6 gap-1 px-2 text-[10px]"
+														>
+															<RotateCcw className="size-2.5" />
+															<span>
+																{retryingJobId === job.jobId
+																	? "Retrying..."
+																	: "Retry"}
+															</span>
+														</Button>
+													)}
 												<Badge variant="outline" className="text-[10px] capitalize">
 													{job.status} · {job.progress}%
 												</Badge>

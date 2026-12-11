@@ -1,3 +1,5 @@
+import { sanitizeUserFacingError } from "./human-error";
+
 export const MAX_ONBOARDING_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
 export const MIN_ONBOARDING_VIDEOS = 3;
 export const MAX_ONBOARDING_VIDEOS = 10;
@@ -235,6 +237,149 @@ export async function probeBrowserVideoDuration(
 	});
 }
 
+class RetryableClientError extends Error {
+	status?: number;
+	constructor(message: string, status?: number) {
+		super(message);
+		this.name = "RetryableClientError";
+		this.status = status;
+	}
+}
+
+export function toHumanOnboardingError(
+	error: unknown,
+	fallback = "Something went wrong. Please retry in a moment.",
+): string {
+	return sanitizeUserFacingError({ error, fallback });
+}
+
+export function isTransientClientStatus(status: number): boolean {
+	return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+	if (signal?.aborted) return true;
+	return error instanceof DOMException && error.name === "AbortError";
+}
+
+export function isTransientClientError(
+	error: unknown,
+	signal?: AbortSignal,
+): boolean {
+	if (isAbortError(error, signal)) return false;
+	if (error instanceof RetryableClientError) {
+		return error.status === undefined || isTransientClientStatus(error.status);
+	}
+	if (error instanceof TypeError) {
+		return true;
+	}
+	const msg = error instanceof Error ? error.message : String(error ?? "");
+	return /network|fetch failed|failed to fetch|load failed|timeout|timed out|reset|429|500|502|503|504|unavailable|momentarily busy|connection hiccup/i.test(
+		msg,
+	);
+}
+
+export async function withClientRetry<T>({
+	maxAttempts = 3,
+	baseDelayMs = 600,
+	signal,
+	onRetry,
+	fn,
+}: {
+	maxAttempts?: number;
+	baseDelayMs?: number;
+	signal?: AbortSignal;
+	onRetry?: (attempt: number, error: unknown) => void;
+	fn: (attempt: number) => Promise<T>;
+}): Promise<T> {
+	let lastError: unknown;
+	const attempts = Math.max(1, maxAttempts);
+
+	for (let attempt = 1; attempt <= attempts; attempt++) {
+		if (signal?.aborted) {
+			throw new DOMException("Aborted", "AbortError");
+		}
+		try {
+			return await fn(attempt);
+		} catch (err) {
+			lastError = err;
+			if (attempt >= attempts || !isTransientClientError(err, signal)) {
+				throw err;
+			}
+			const nextAttempt = attempt + 1;
+			onRetry?.(nextAttempt, err);
+			const delayMs = Math.round(
+				baseDelayMs * 2 ** (attempt - 1) + Math.random() * 120,
+			);
+			await new Promise<void>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					signal?.removeEventListener("abort", onAbort);
+					resolve();
+				}, delayMs);
+				const onAbort = () => {
+					clearTimeout(timer);
+					reject(new DOMException("Aborted", "AbortError"));
+				};
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		}
+	}
+
+	throw lastError;
+}
+
+async function fetchJsonWithRetry<T>({
+	url,
+	init,
+	fallbackError,
+	maxAttempts = 3,
+	baseDelayMs = 600,
+	signal,
+	onRetry,
+}: {
+	url: string;
+	init: RequestInit;
+	fallbackError: string;
+	maxAttempts?: number;
+	baseDelayMs?: number;
+	signal?: AbortSignal;
+	onRetry?: (attempt: number, error: unknown) => void;
+}): Promise<T> {
+	return withClientRetry({
+		maxAttempts,
+		baseDelayMs,
+		signal,
+		onRetry,
+		fn: async () => {
+			let res: Response;
+			try {
+				res = await fetch(url, { ...init, signal });
+			} catch (err) {
+				if (isAbortError(err, signal)) throw err;
+				throw new RetryableClientError(
+					toHumanOnboardingError(err, fallbackError),
+				);
+			}
+
+			const payload = (await res.json().catch(() => null)) as
+				| (Record<string, unknown> & { ok?: boolean; error?: string })
+				| null;
+
+			if (!res.ok || !payload?.ok) {
+				const rawErr =
+					(typeof payload?.error === "string" && payload.error) || fallbackError;
+				const friendly = toHumanOnboardingError(rawErr, fallbackError);
+				if (isTransientClientStatus(res.status)) {
+					throw new RetryableClientError(friendly, res.status);
+				}
+				throw new Error(friendly);
+			}
+
+			return payload as T;
+		},
+	});
+}
+
 export async function uploadOnboardingVideo({
 	file,
 	onProgress,
@@ -256,34 +401,34 @@ export async function uploadOnboardingVideo({
 	onProgress?.(2);
 	const clientDuration = await probeBrowserVideoDuration(file);
 
-	const initRes = await fetch("/api/onboarding/upload-init", {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			filename: file.name,
-			mimeType: file.type || "video/mp4",
-			fileSize: file.size,
-		}),
+	const initPayload = await fetchJsonWithRetry<{
+		ok: boolean;
+		strategy: {
+			kind: "chunked-server";
+			uploadId: string;
+			chunkUrl: string;
+			completeUrl: string;
+			chunkSizeBytes: number;
+			objectKey: string;
+			cdnUrl: string;
+		};
+	}>({
+		url: "/api/onboarding/upload-init",
+		init: {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				filename: file.name,
+				mimeType: file.type || "video/mp4",
+				fileSize: file.size,
+			}),
+		},
+		fallbackError: `Could not start uploading "${file.name}". Please retry.`,
+		maxAttempts: 3,
 		signal,
 	});
 
-	const initPayload = await initRes.json().catch(() => null);
-	if (!initRes.ok || !initPayload?.ok) {
-		throw new Error(
-			initPayload?.error || `Failed to start upload for ${file.name}.`,
-		);
-	}
-
-	const strategy = initPayload.strategy as {
-		kind: "chunked-server";
-		uploadId: string;
-		chunkUrl: string;
-		completeUrl: string;
-		chunkSizeBytes: number;
-		objectKey: string;
-		cdnUrl: string;
-	};
-
+	const strategy = initPayload.strategy;
 	const chunkSize = strategy.chunkSizeBytes || 4 * 1024 * 1024;
 	const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
 
@@ -292,43 +437,47 @@ export async function uploadOnboardingVideo({
 		const end = Math.min(file.size, start + chunkSize);
 		const slice = file.slice(start, end);
 
-		const chunkRes = await fetch(
-			`${strategy.chunkUrl}?uploadId=${encodeURIComponent(strategy.uploadId)}&index=${index}`,
-			{
+		await fetchJsonWithRetry<{ ok: boolean }>({
+			url: `${strategy.chunkUrl}?uploadId=${encodeURIComponent(strategy.uploadId)}&index=${index}`,
+			init: {
 				method: "PUT",
 				headers: { "Content-Type": "application/octet-stream" },
 				body: slice,
-				signal,
 			},
-		);
-		const chunkPayload = await chunkRes.json().catch(() => null);
-		if (!chunkRes.ok || !chunkPayload?.ok) {
-			throw new Error(
-				chunkPayload?.error || `Chunk upload failed for ${file.name}.`,
-			);
-		}
+			fallbackError: `Connection interrupted while uploading "${file.name}". Please retry.`,
+			maxAttempts: 3,
+			baseDelayMs: 550,
+			signal,
+		});
 
 		const uploadProgress = 5 + Math.round(((index + 1) / totalChunks) * 85);
 		onProgress?.(uploadProgress);
 	}
 
 	onProgress?.(94);
-	const completeRes = await fetch(strategy.completeUrl, {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			uploadId: strategy.uploadId,
-			durationSeconds: clientDuration,
-		}),
+	const completePayload = await fetchJsonWithRetry<{
+		ok: boolean;
+		storageKey: string;
+		cdnUrl: string;
+		fileName?: string;
+		mimeType?: string;
+		sizeBytes?: number;
+		durationSeconds?: number;
+	}>({
+		url: strategy.completeUrl,
+		init: {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				uploadId: strategy.uploadId,
+				durationSeconds: clientDuration,
+			}),
+		},
+		fallbackError: `Could not finish saving "${file.name}". Please retry.`,
+		maxAttempts: 3,
+		baseDelayMs: 700,
 		signal,
 	});
-
-	const completePayload = await completeRes.json().catch(() => null);
-	if (!completeRes.ok || !completePayload?.ok) {
-		throw new Error(
-			completePayload?.error || `Failed to finalize upload for ${file.name}.`,
-		);
-	}
 
 	onProgress?.(100);
 	return {
@@ -368,7 +517,10 @@ export async function analyzeOnboardingStyle({
 	if (!response.ok) {
 		const payload = await response.json().catch(() => null);
 		throw new Error(
-			payload?.error || `Style analysis failed (${response.status}).`,
+			toHumanOnboardingError(
+				payload?.error || `Style analysis failed (${response.status}).`,
+				"We couldn’t analyze your clips right now. Please retry.",
+			),
 		);
 	}
 
@@ -415,10 +567,15 @@ export async function analyzeOnboardingStyle({
 	}
 
 	if (streamError) {
-		throw new Error(streamError);
+		throw new Error(
+			toHumanOnboardingError(
+				streamError,
+				"We couldn’t finish learning your style right now. Please retry.",
+			),
+		);
 	}
 	if (!finalSkill) {
-		throw new Error("AI style analyzer finished without returning a skill.");
+		throw new Error("We couldn’t finalize your style skill. Please retry.");
 	}
 	return finalSkill;
 }
@@ -457,24 +614,86 @@ export async function startBackgroundStyleJob({
 		);
 	}
 
-	const response = await fetch("/api/onboarding/jobs/start", {
-		method: "POST",
-		headers: { "Content-Type": "application/json" },
-		body: JSON.stringify({
-			...(jobId ? { jobId } : {}),
-			videos,
-			userNotes,
-		}),
+	const payload = await fetchJsonWithRetry<{
+		ok: boolean;
+		job: BackgroundStyleJobRecord;
+	}>({
+		url: "/api/onboarding/jobs/start",
+		init: {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				...(jobId ? { jobId } : {}),
+				videos,
+				userNotes,
+			}),
+		},
+		fallbackError: "Could not start background style learning right now. Please retry.",
+		maxAttempts: 3,
+		baseDelayMs: 700,
 		signal,
 	});
+	return payload.job;
+}
 
-	const payload = await response.json().catch(() => null);
-	if (!response.ok || !payload?.ok || !payload.job) {
-		throw new Error(
-			payload?.error || `Failed to start background style job (${response.status}).`,
-		);
+export async function triggerRetryForStyleJob({
+	jobId,
+	retryJobMutation,
+	markFailedMutation,
+}: {
+	jobId: string;
+	retryJobMutation: (args: { jobId: string }) => Promise<{
+		jobId: string;
+		sourceVideos?: OnboardingSourceVideo[];
+		userNotes?: string;
+		attemptCount?: number;
+	}>;
+	markFailedMutation?: (args: {
+		jobId: string;
+		status: "failed";
+		stage: string;
+		message: string;
+		error: string;
+	}) => Promise<unknown>;
+}): Promise<{ job: BackgroundStyleJobRecord; attemptCount: number }> {
+	const reset = await retryJobMutation({ jobId });
+	const sourceVideos = reset.sourceVideos ?? [];
+	const attemptCount = reset.attemptCount ?? 2;
+
+	if (!canStartStyleAnalysis(sourceVideos.length)) {
+		const missingMsg =
+			"This earlier job does not have its saved clips available. Upload 3–10 clips once to run it again.";
+		await markFailedMutation?.({
+			jobId: reset.jobId,
+			status: "failed",
+			stage: "failed",
+			message: missingMsg,
+			error: missingMsg,
+		}).catch(() => null);
+		throw new Error(missingMsg);
 	}
-	return payload.job as BackgroundStyleJobRecord;
+
+	try {
+		const job = await startBackgroundStyleJob({
+			jobId: reset.jobId,
+			videos: sourceVideos,
+			userNotes: reset.userNotes,
+		});
+		return { job, attemptCount };
+	} catch (err) {
+		const friendly = toHumanOnboardingError(
+			err,
+			"Could not restart background learning right now. Please retry.",
+		);
+		await markFailedMutation?.({
+			jobId: reset.jobId,
+			status: "failed",
+			stage: "failed",
+			message: friendly,
+			error: friendly,
+		}).catch(() => null);
+		throw new Error(friendly);
+	}
 }
 
 export async function fetchBackgroundStyleJob(
@@ -487,7 +706,12 @@ export async function fetchBackgroundStyleJob(
 	if (res.status === 404) return null;
 	const payload = await res.json().catch(() => null);
 	if (!res.ok || !payload?.ok) {
-		throw new Error(payload?.error || `Unable to read style job (${res.status}).`);
+		throw new Error(
+			toHumanOnboardingError(
+				payload?.error || `Unable to read style job (${res.status}).`,
+				"Unable to check background style status right now.",
+			),
+		);
 	}
 	return (payload.job as BackgroundStyleJobRecord | null) ?? null;
 }

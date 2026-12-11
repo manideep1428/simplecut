@@ -14,6 +14,7 @@ import {
 	AlertCircle,
 } from "lucide-react";
 import { api } from "@convex/_generated/api";
+import { toHumanOnboardingError } from "@/lib/style-onboarding";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -177,11 +178,17 @@ export function UserAccountMenu() {
 								className="bg-destructive/5 hover:bg-destructive/10 border-destructive/25 mx-1 my-1 block rounded-lg border p-2.5 text-[11px] transition-colors"
 							>
 								<div className="text-destructive flex items-center gap-1.5 font-medium">
-									<AlertCircle className="size-3.5" />
-									Background style job failed
+									<AlertCircle className="size-3.5 shrink-0" />
+									<span>Background style job paused</span>
 								</div>
-								<p className="text-muted-foreground mt-1 line-clamp-1">
-									Open Settings → Personality to retry
+								<p className="text-muted-foreground mt-1 line-clamp-2">
+									{toHumanOnboardingError(
+										latestJob.error || latestJob.message,
+										"Open Settings → Personality to retry",
+									)}
+								</p>
+								<p className="text-primary mt-1 font-medium">
+									Tap to retry in Settings → Personality
 								</p>
 							</Link>
 						</>

@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { api } from "@convex/_generated/api";
 import {
 	fetchBackgroundStyleJob,
+	toHumanOnboardingError,
 	type BackgroundStyleJobRecord,
 } from "@/lib/style-onboarding";
 
@@ -25,13 +26,14 @@ export function BackgroundStyleJobSync() {
 
 	useEffect(() => {
 		if (!latestJob) return;
+		const eventKey = `${latestJob.jobId}:${latestJob.attemptCount ?? 1}:${latestJob.status}`;
 		if (
 			latestJob.status === "completed" &&
-			!announcedCompletionRef.current.has(latestJob.jobId)
+			!announcedCompletionRef.current.has(eventKey)
 		) {
 			// Only celebrate recently finished jobs (last 90s) to avoid toast spam on reload
+			announcedCompletionRef.current.add(eventKey);
 			if (Date.now() - latestJob.updatedAt < 90_000) {
-				announcedCompletionRef.current.add(latestJob.jobId);
 				toast.success(
 					latestJob.resultSkillName
 						? `Learned your personal style: "${latestJob.resultSkillName}"`
@@ -43,20 +45,21 @@ export function BackgroundStyleJobSync() {
 						},
 					},
 				);
-			} else {
-				announcedCompletionRef.current.add(latestJob.jobId);
 			}
 		} else if (
 			latestJob.status === "failed" &&
-			!announcedCompletionRef.current.has(latestJob.jobId) &&
+			!announcedCompletionRef.current.has(eventKey) &&
 			Date.now() - latestJob.updatedAt < 90_000
 		) {
-			announcedCompletionRef.current.add(latestJob.jobId);
+			announcedCompletionRef.current.add(eventKey);
 			toast.error(
-				latestJob.error || "Background style learning ran into an error.",
+				toHumanOnboardingError(
+					latestJob.error || latestJob.message,
+					"Background style learning hit a temporary snag. Open Settings → Personality to retry.",
+				),
 				{
 					action: {
-						label: "Open Settings",
+						label: "Retry in Settings",
 						onClick: () => router.push("/settings?tab=personality"),
 					},
 				},
@@ -107,15 +110,26 @@ export function BackgroundStyleJobSync() {
 					if (
 						remote.progress > latestJob.progress ||
 						remote.status !== latestJob.status ||
-						remote.stage !== latestJob.stage
+						remote.stage !== latestJob.stage ||
+						remote.message !== latestJob.message
 					) {
+						const safeRemoteMessage = toHumanOnboardingError(
+							remote.message,
+							"Learning your personal editing style...",
+						);
+						const safeRemoteError = remote.error
+							? toHumanOnboardingError(
+									remote.error,
+									"Style learning paused due to a temporary service issue. Tap Retry to try again.",
+								)
+							: undefined;
 						await updateStyleJob({
 							jobId: remote.jobId,
 							status: remote.status,
 							stage: remote.stage,
-							message: remote.message,
+							message: safeRemoteMessage,
 							progress: remote.progress,
-							...(remote.error ? { error: remote.error } : {}),
+							...(safeRemoteError ? { error: safeRemoteError } : {}),
 							...(remote.savedSkillId
 								? { resultSkillId: remote.savedSkillId }
 								: {}),

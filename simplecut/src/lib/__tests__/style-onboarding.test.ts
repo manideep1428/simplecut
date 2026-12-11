@@ -9,8 +9,12 @@ import {
 	hasSatisfiedOnboardingGate,
 	isOnboardingComplete,
 	isSupportedOnboardingVideoFile,
+	toHumanOnboardingError,
+	triggerRetryForStyleJob,
 	validateCandidateVideoFiles,
+	withClientRetry,
 } from "../style-onboarding";
+import { getErrorMessage } from "../../gemini/generation";
 
 describe("style-onboarding client helpers", () => {
 	it("enforces the 3 to 10 videos and 100 MB per-file limits", () => {
@@ -137,5 +141,115 @@ describe("style-onboarding client helpers", () => {
 		expect(
 			hasSatisfiedOnboardingGate({ status: "completed", skillsCount: 1 }),
 		).toBe(true);
+	});
+
+	it("hides internal cloud, localhost proxy, and stack errors from users", () => {
+		const rawCloudErr = new Error(
+			"PERMISSION_DENIED on projects/700370677525 calling https://generativelanguage.googleapis.com",
+		);
+		const humanOnboarding = toHumanOnboardingError(rawCloudErr);
+		expect(humanOnboarding).not.toContain("700370677525");
+		expect(humanOnboarding).not.toContain("PERMISSION_DENIED");
+		expect(humanOnboarding).not.toContain("googleapis.com");
+		expect(humanOnboarding.toLowerCase()).toContain("temporarily unavailable");
+
+		const proxyErr = getErrorMessage({
+			error: new Error("Backend unreachable at http://localhost:3001: ECONNREFUSED"),
+			fallback: "Please try again.",
+		});
+		expect(proxyErr).not.toContain("localhost:3001");
+		expect(proxyErr).not.toContain("ECONNREFUSED");
+		expect(proxyErr.toLowerCase()).toContain("momentarily busy");
+
+		expect(
+			toHumanOnboardingError("Clip must be under 100 MB to upload."),
+		).toBe("Clip must be under 100 MB to upload.");
+	});
+
+	it("retries transient client errors and aborts cleanly when cancelled", async () => {
+		let transientCount = 0;
+		const res = await withClientRetry({
+			maxAttempts: 3,
+			baseDelayMs: 5,
+			fn: async () => {
+				transientCount++;
+				if (transientCount < 2) {
+					throw new TypeError("Failed to fetch");
+				}
+				return "recovered";
+			},
+		});
+		expect(res).toBe("recovered");
+		expect(transientCount).toBe(2);
+
+		const controller = new AbortController();
+		controller.abort();
+		await expect(
+			withClientRetry({
+				maxAttempts: 3,
+				baseDelayMs: 5,
+				signal: controller.signal,
+				fn: async () => "never",
+			}),
+		).rejects.toThrow();
+	});
+
+	it("re-queues saved clips on retry and marks failed if clips are missing", async () => {
+		const originalFetch = globalThis.fetch;
+		globalThis.fetch = (async () =>
+			new Response(
+				JSON.stringify({
+					ok: true,
+					job: {
+						jobId: "job-1",
+						ownerId: "user_1",
+						status: "queued",
+						stage: "queued",
+						message: "Queued 3 clips...",
+						progress: 8,
+						videoCount: 3,
+						videoNames: ["a.mp4", "b.mp4", "c.mp4"],
+						createdAt: 1,
+						updatedAt: 2,
+					},
+				}),
+				{ status: 202, headers: { "Content-Type": "application/json" } },
+			)) as unknown as typeof fetch;
+
+		try {
+			const retried = await triggerRetryForStyleJob({
+				jobId: "job-1",
+				retryJobMutation: async () => ({
+					jobId: "job-1",
+					attemptCount: 2,
+					sourceVideos: [1, 2, 3].map((i) => ({
+						storageKey: `users/user_1/onboarding/style-samples/s${i}/clip${i}.mp4`,
+						fileName: `clip${i}.mp4`,
+						mimeType: "video/mp4",
+						sizeBytes: 5_000_000,
+					})),
+				}),
+			});
+			expect(retried.attemptCount).toBe(2);
+			expect(retried.job.jobId).toBe("job-1");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
+
+		let markedFailed = false;
+		await expect(
+			triggerRetryForStyleJob({
+				jobId: "job-empty",
+				retryJobMutation: async () => ({
+					jobId: "job-empty",
+					attemptCount: 2,
+					sourceVideos: [],
+				}),
+				markFailedMutation: async () => {
+					markedFailed = true;
+				},
+			}),
+		).rejects.toThrow(/saved clips available/i);
+		expect(markedFailed).toBe(true);
 	});
 });
