@@ -1,9 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useConvexAuth, useQuery } from "convex/react";
-import { ArrowRight, LayoutPanelTop, Loader2, Lock, Settings, Sparkles } from "lucide-react";
+import { ArrowRight, Loader2, Lock, Settings, Sparkles } from "lucide-react";
 import { api } from "@convex/_generated/api";
 import { SimpleCutWordmark } from "@/components/simple-cut-logo";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -21,7 +20,6 @@ import {
 } from "@/components/home/projects-workspace";
 import { useProjectsStore } from "@/app/projects-store";
 import { useWorkspaceStore } from "@/editor/workspace-store";
-import { useEditor } from "@/editor/use-editor";
 import { cn } from "@/utils/ui";
 
 export default function ProjectsPage() {
@@ -38,7 +36,6 @@ export default function ProjectsPage() {
 }
 
 function AuthenticatedDashboard() {
-	const { user } = useAuth();
 	const { isAuthenticated } = useConvexAuth();
 	const onboardingState = useQuery(
 		api.userSkills.getOnboardingState,
@@ -50,13 +47,6 @@ function AuthenticatedDashboard() {
 	);
 	const { viewMode, isHydrated, setViewMode } = useProjectsStore();
 	const workspaceMode = useWorkspaceStore((state) => state.workspaceMode);
-	const setWorkspaceMode = useWorkspaceStore((state) => state.setWorkspaceMode);
-	const projectCount = useEditor((e) => e.project.getSavedProjects().length);
-
-	const displayName =
-		[user?.firstName, user?.lastName].filter(Boolean).join(" ").trim() ||
-		user?.email?.split("@")[0] ||
-		"Creator";
 
 	return (
 		<div className="bg-background min-h-screen">
@@ -205,69 +195,6 @@ function AuthenticatedDashboard() {
 						</div>
 					)
 				)}
-
-				{/* Dashboard Account + First-Mode Selector Bar */}
-				<div
-					data-testid="dashboard-overview-bar"
-					className="border-border/70 bg-card/60 mb-6 flex flex-col justify-between gap-4 rounded-2xl border p-5 sm:flex-row sm:items-center"
-				>
-					<div className="min-w-0">
-						<p className="text-primary-strong font-mono text-[11px] font-semibold tracking-wider uppercase">
-							Authenticated Dashboard
-						</p>
-						<h1 className="font-heading mt-1 text-xl font-semibold tracking-tight sm:text-2xl">
-							{displayName}&apos;s Workspace
-						</h1>
-						<p className="text-muted-foreground mt-0.5 text-xs sm:text-sm truncate">
-							{user?.email} · {projectCount}{" "}
-							{projectCount === 1 ? "project" : "projects"} · Bunny scope{" "}
-							<span className="font-mono text-foreground/80">
-								users/{user?.id}
-							</span>
-						</p>
-					</div>
-
-					<div className="flex flex-wrap items-center gap-3 shrink-0">
-						<div className="flex items-center gap-1 rounded-full border border-border/80 bg-muted/40 p-1">
-							<button
-								type="button"
-								data-testid="dashboard-mode-chat"
-								onClick={() => setWorkspaceMode("chat")}
-								className={cn(
-									"inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors cursor-pointer",
-									workspaceMode === "chat"
-										? "bg-primary text-black shadow-xs"
-										: "text-muted-foreground hover:text-foreground",
-								)}
-							>
-								<Sparkles className="size-3.5" />
-								<span>Agent Mode</span>
-							</button>
-							<button
-								type="button"
-								data-testid="dashboard-mode-studio"
-								onClick={() => setWorkspaceMode("studio")}
-								className={cn(
-									"inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors cursor-pointer",
-									workspaceMode === "studio"
-										? "bg-primary text-black shadow-xs"
-										: "text-muted-foreground hover:text-foreground",
-								)}
-							>
-								<LayoutPanelTop className="size-3.5" />
-								<span>Studio Mode</span>
-							</button>
-						</div>
-
-						<NewProjectButton
-							defaultMode={workspaceMode}
-							className="gap-1.5 rounded-full px-4 text-xs font-semibold text-black"
-						>
-							<HugeiconsIcon icon={PlusSignIcon} className="size-3.5" />
-							<span>New project</span>
-						</NewProjectButton>
-					</div>
-				</div>
 
 				<ProjectsWorkspace />
 			</main>
