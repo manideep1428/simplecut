@@ -1,0 +1,45 @@
+# dependencies (bun install)
+node_modules
+
+# video effects Python environment (bun run effects:setup)
+plugins/video-effects/engine/.venv/
+__pycache__/
+*.pyc
+
+# output
+out
+dist
+*.tgz
+uploads/
+
+# code coverage
+coverage
+*.lcov
+
+# logs
+logs
+_.log
+report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
+
+# dotenv environment variable files
+.env
+.env.development.local
+.env.test.local
+.env.production.local
+.env.local
+
+# Google Cloud Service Account keys & scratch audio tests
+client*.json
+*credentials*.json
+caption_audio_test_*.wav
+
+# caches
+.eslintcache
+.cache
+*.tsbuildinfo
+
+# IntelliJ based IDEs
+.idea
+
+# Finder (MacOS) folder config
+.DS_Store

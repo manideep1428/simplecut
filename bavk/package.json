@@ -1,0 +1,26 @@
+{
+  "name": "bavk",
+  "module": "index.ts",
+  "type": "module",
+  "scripts": {
+    "start": "bun run index.ts",
+    "dev": "bun --watch index.ts",
+    "test": "bun test",
+    "effects:setup": "bun run plugins/video-effects/setup.ts"
+  },
+  "dependencies": {
+    "@ai-sdk/google": "^4.0.132",
+    "@google/genai": "^3.6.1",
+    "ai": "^7.1.0",
+    "convex": "^1.51.1",
+    "e2b": "^2.67.1",
+    "hono": "^4.13.19",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "latest"
+  },
+  "peerDependencies": {
+    "typescript": "^7"
+  }
+}
