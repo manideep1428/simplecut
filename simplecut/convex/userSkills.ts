@@ -529,10 +529,19 @@ export const startStyleLearningJob = mutation({
       ownerId: user.userId,
       status: "queued",
       stage: "queued",
-      message: `Queued ${args.sourceVideos.length} reference clips for AI editor analysis...`,
+      message: `Preparing ${args.sourceVideos.length} clips to learn your editing style...`,
       progress: 5,
       videoCount: args.sourceVideos.length,
       videoNames: args.sourceVideos.map((v) => v.fileName),
+      sourceVideos: args.sourceVideos.map((v) => ({
+        storageKey: v.storageKey,
+        fileName: v.fileName,
+        mimeType: v.mimeType,
+        sizeBytes: v.sizeBytes,
+        ...(v.durationSeconds !== undefined ? { durationSeconds: v.durationSeconds } : {}),
+        ...(v.cdnUrl !== undefined ? { cdnUrl: v.cdnUrl } : {}),
+      })),
+      attemptCount: 1,
       ...(args.userNotes?.trim()
         ? { userNotes: args.userNotes.trim().slice(0, 2000) }
         : {}),
@@ -609,5 +618,50 @@ export const updateStyleLearningJob = mutation({
     });
 
     return { jobId: existing.jobId };
+  },
+});
+
+export const retryStyleLearningJob = mutation({
+  args: {
+    jobId: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const user = await requireAuthenticatedUser(ctx);
+    const existing = await ctx.db
+      .query("styleJobs")
+      .withIndex("by_jobId", (q) => q.eq("jobId", args.jobId))
+      .unique();
+
+    if (!existing || existing.ownerId !== user.userId) {
+      throw new Error("Could not find that learning job.");
+    }
+
+    if (
+      !existing.sourceVideos ||
+      existing.sourceVideos.length < MIN_SOURCE_VIDEOS
+    ) {
+      throw new Error(
+        "Your previous clips aren't attached to this job. Please upload your clips again.",
+      );
+    }
+
+    const now = Date.now();
+    const nextAttempt = (existing.attemptCount ?? 1) + 1;
+    await ctx.db.patch(existing._id, {
+      status: "queued",
+      stage: "queued",
+      message: `Retrying style analysis (attempt ${nextAttempt}) using your saved clips...`,
+      progress: 8,
+      attemptCount: nextAttempt,
+      error: undefined,
+      updatedAt: now,
+    });
+
+    return {
+      jobId: existing.jobId,
+      sourceVideos: existing.sourceVideos,
+      userNotes: existing.userNotes,
+      attemptCount: nextAttempt,
+    };
   },
 });

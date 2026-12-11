@@ -148,6 +148,19 @@ export default defineSchema({
     progress: v.number(),
     videoCount: v.number(),
     videoNames: v.array(v.string()),
+    sourceVideos: v.optional(
+      v.array(
+        v.object({
+          storageKey: v.string(),
+          fileName: v.string(),
+          mimeType: v.string(),
+          sizeBytes: v.number(),
+          durationSeconds: v.optional(v.number()),
+          cdnUrl: v.optional(v.string()),
+        }),
+      ),
+    ),
+    attemptCount: v.optional(v.number()),
     userNotes: v.optional(v.string()),
     resultSkillId: v.optional(v.string()),
     resultSkillName: v.optional(v.string()),
