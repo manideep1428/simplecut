@@ -26,7 +26,6 @@ import {
   type AgentSkill,
 } from "./agent-skills";
 import {
-  describeGeminiError,
   getGeminiClient,
   isGeminiUploadMimeType,
 } from "./gemini-studio";
@@ -632,6 +631,116 @@ async function transcodeAnalysisProxy(
   }
 }
 
+const TRANSIENT_STYLE_ERROR_RE =
+  /429|resource_exhausted|quota|rate limit|too many requests|500|502|503|504|unavailable|overloaded|bad gateway|gateway timeout|timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|fetch failed|network|socket hang up|broken pipe|returned an empty response|bunny|storage upload failed|storage download failed|putobject|getobject/i;
+
+const STYLE_TECHNICAL_LEAK_RE =
+  /googleapis\.com|generativelanguage|vertexai|aiplatform|bunnycdn|convex\.site|localhost:\d+|127\.0\.0\.1|projects\/\d+|PERMISSION_DENIED|API_KEY_SERVICE_BLOCKED|RESOURCE_EXHAUSTED|at\s+\S+\s+\(|^\s*\{.*"error"|status \d{3}/i;
+
+export function isTransientStyleError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error ?? "");
+  return TRANSIENT_STYLE_ERROR_RE.test(msg);
+}
+
+export function toHumanStyleError(
+  error: unknown,
+  fallback = "Our AI style trainer hit a temporary snag. Please retry in a moment.",
+  logRaw = true,
+): string {
+  const raw =
+    error instanceof Error && error.message
+      ? error.message.trim()
+      : String(error ?? "").trim();
+
+  if (logRaw && raw) {
+    console.error("[style-onboarding] Internal error (sanitized for user):", raw);
+  }
+
+  if (!raw) return fallback;
+  const normalized = raw.replace(/\s+/g, " ").trim();
+
+  if (/upload session not found or expired/i.test(normalized)) {
+    return "This upload session timed out. Please retry uploading this clip.";
+  }
+  if (/authentication required/i.test(normalized)) {
+    return "Your session expired. Please sign in again and retry.";
+  }
+  if (
+    /permission_denied|permission denied|api_key_service_blocked|service has not been used|not authorized|invalid_grant|service.?account|credentials|projects\/\d+|billing|not configured/i.test(
+      normalized,
+    )
+  ) {
+    return "Our AI video analysis service is temporarily unavailable. Please retry in a moment.";
+  }
+  if (/\b429\b|resource_exhausted|quota|rate limit|too many requests/i.test(normalized)) {
+    return "Our AI editor is busy handling requests right now. Please wait a minute and retry.";
+  }
+  if (
+    /\b500\b|\b502\b|\b503\b|\b504\b|unavailable|overloaded|bad gateway|gateway timeout|internal error/i.test(
+      normalized,
+    )
+  ) {
+    return "Our video processing service is momentarily overloaded. Please retry shortly.";
+  }
+  if (
+    /timeout|timed out|etimedout|econnreset|econnrefused|enotfound|eai_again|fetch failed|network|socket|broken pipe/i.test(
+      normalized,
+    )
+  ) {
+    return "A temporary connection hiccup interrupted video processing. Please retry.";
+  }
+  if (/bunny|putobject|getobject|storage|bucket|r2\b/i.test(normalized)) {
+    return "We couldn’t read or store your reference clips right now. Please retry.";
+  }
+  if (/returned an empty response|valid json|json|unexpected token|without producing a skill/i.test(normalized)) {
+    return "We had trouble finalizing your style profile from those clips. Please retry.";
+  }
+
+  if (STYLE_TECHNICAL_LEAK_RE.test(normalized) || normalized.length > 220) {
+    return fallback;
+  }
+
+  return normalized;
+}
+
+export async function withTransientRetry<T>({
+  label,
+  maxAttempts = 3,
+  baseDelayMs = 800,
+  onRetry,
+  fn,
+}: {
+  label: string;
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  onRetry?: (attempt: number, err: unknown) => void;
+  fn: (attempt: number) => Promise<T>;
+}): Promise<T> {
+  let lastError: unknown;
+  const attempts = Math.max(1, maxAttempts);
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastError = err;
+      if (attempt >= attempts || !isTransientStyleError(err)) {
+        throw err;
+      }
+      const nextAttempt = attempt + 1;
+      const delayMs = Math.round(baseDelayMs * 2 ** (attempt - 1) + Math.random() * 150);
+      console.warn(
+        `[style-onboarding] Transient failure in ${label} (attempt ${attempt}/${attempts}), retrying in ${delayMs}ms:`,
+        err instanceof Error ? err.message : err,
+      );
+      onRetry?.(nextAttempt, err);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+
+  throw lastError;
+}
+
 function getCandidateAnalysisModels(isVertex: boolean): string[] {
   const configured = process.env.GEMINI_STYLE_MODEL?.trim();
   const defaults = isVertex
@@ -645,51 +754,66 @@ async function generateWithFallbackModels({
   isVertex,
   parts,
   temperature = 0.35,
+  onRetryStatus,
 }: {
   client: GoogleGenAI;
   isVertex: boolean;
   parts: Part[];
   temperature?: number;
+  onRetryStatus?: (message: string) => void;
 }): Promise<{ text: string; thoughts: string[]; modelUsed: string }> {
   const models = getCandidateAnalysisModels(isVertex);
   let lastError: unknown;
 
   for (const model of models) {
     try {
-      const response = await client.models.generateContent({
-        model,
-        contents: [{ role: "user", parts }],
-        config: {
-          temperature,
-          responseMimeType: "application/json",
+      return await withTransientRetry({
+        label: `gemini model ${model}`,
+        maxAttempts: 2,
+        baseDelayMs: 900,
+        onRetry: (attempt) => {
+          onRetryStatus?.(
+            `Temporary busy signal from AI analyzer — automatically retrying (${attempt}/2)...`,
+          );
+        },
+        fn: async () => {
+          const response = await client.models.generateContent({
+            model,
+            contents: [{ role: "user", parts }],
+            config: {
+              temperature,
+              responseMimeType: "application/json",
+            },
+          });
+
+          const thoughts: string[] = [];
+          const textChunks: string[] = [];
+          const candidateParts = response.candidates?.[0]?.content?.parts ?? [];
+          for (const part of candidateParts) {
+            if ((part as { thought?: boolean }).thought && part.text) {
+              thoughts.push(part.text);
+            } else if (part.text) {
+              textChunks.push(part.text);
+            }
+          }
+          const text = (textChunks.join("") || response.text || "").trim();
+          if (!text) {
+            throw new Error(`Model "${model}" returned an empty response.`);
+          }
+          return { text, thoughts, modelUsed: model };
         },
       });
-
-      const thoughts: string[] = [];
-      const textChunks: string[] = [];
-      const candidateParts = response.candidates?.[0]?.content?.parts ?? [];
-      for (const part of candidateParts) {
-        if ((part as { thought?: boolean }).thought && part.text) {
-          thoughts.push(part.text);
-        } else if (part.text) {
-          textChunks.push(part.text);
-        }
-      }
-      const text = (textChunks.join("") || response.text || "").trim();
-      if (!text) {
-        throw new Error(`Model "${model}" returned an empty response.`);
-      }
-      return { text, thoughts, modelUsed: model };
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
       const retryableModel =
-        /404|not found|not supported|unknown model|publisher model|does not have access|permission|429|quota|503|unavailable/i.test(
+        /404|not found|not supported|unknown model|publisher model|does not have access|permission|429|quota|503|unavailable|empty response|timeout|timed out|overloaded/i.test(
           msg,
         );
       if (!retryableModel) {
         throw err;
       }
+      console.warn(`[style-onboarding] Model "${model}" unavailable, trying fallback model:`, msg);
     }
   }
 
@@ -705,7 +829,12 @@ async function waitForGeminiFileActive(
 ): Promise<{ uri: string; mimeType: string }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const info = await ai.files.get({ name: fileName });
+    const info = await withTransientRetry({
+      label: `files.get(${fileName})`,
+      maxAttempts: 3,
+      baseDelayMs: 600,
+      fn: () => ai.files.get({ name: fileName }),
+    });
     if (info.state === "ACTIVE" && info.uri) {
       return {
         uri: info.uri,
@@ -754,12 +883,26 @@ async function analyzeViaGeminiFilesApi({
     for (let i = 0; i < localFiles.length; i++) {
       const { video, localPath } = localFiles[i]!;
       const mimeType = normalizeVideoMimeForGemini(video.mimeType, video.fileName);
-      const uploaded = await ai.files.upload({
-        file: localPath,
-        config: {
-          mimeType,
-          displayName: video.fileName,
+      const uploaded = await withTransientRetry({
+        label: `files.upload(${video.fileName})`,
+        maxAttempts: 3,
+        baseDelayMs: 900,
+        onRetry: (attempt) => {
+          emit({
+            type: "status",
+            stage: "uploading_ai",
+            message: `Re-sending "${video.fileName}" to AI analyzer (retry ${attempt}/3)...`,
+            progress: 45 + Math.round((i / localFiles.length) * 20),
+          });
         },
+        fn: () =>
+          ai.files.upload({
+            file: localPath,
+            config: {
+              mimeType,
+              displayName: video.fileName,
+            },
+          }),
       });
       if (!uploaded.name) {
         throw new Error(`Gemini Files upload failed for "${video.fileName}".`);
@@ -807,6 +950,8 @@ async function analyzeViaGeminiFilesApi({
       isVertex: false,
       parts,
       temperature: 0.35,
+      onRetryStatus: (message) =>
+        emit({ type: "status", stage: "analyzing", message, progress: 78 }),
     });
 
     for (const thought of result.thoughts) {
@@ -928,6 +1073,8 @@ async function analyzeViaVertexFallback({
       isVertex: true,
       parts,
       temperature: 0.35,
+      onRetryStatus: (message) =>
+        emit({ type: "status", stage: "analyzing", message, progress: 78 }),
     });
     for (const thought of res.thoughts) {
       emit({ type: "thought", text: thought });
@@ -969,6 +1116,13 @@ async function analyzeViaVertexFallback({
           },
         ],
         temperature: 0.25,
+        onRetryStatus: (message) =>
+          emit({
+            type: "status",
+            stage: "analyzing",
+            message: `${clip.video.fileName}: ${message}`,
+            progress: 55 + Math.round(((i + 1) / prepared.length) * 25),
+          }),
       });
 
       try {
@@ -1012,6 +1166,8 @@ async function analyzeViaVertexFallback({
       },
     ],
     temperature: 0.35,
+    onRetryStatus: (message) =>
+      emit({ type: "status", stage: "synthesizing", message, progress: 90 }),
   });
 
   for (const thought of synthRes.thoughts) {
@@ -1103,9 +1259,23 @@ async function executeStyleAnalysisPipeline({
       const video = videos[i]!;
       const ext = extname(video.fileName) || ".mp4";
       const localPath = join(workDir, `sample_${i}${ext}`);
-      await storage.getObjectToFile({
-        key: video.storageKey,
-        destPath: localPath,
+      await withTransientRetry({
+        label: `storage.getObjectToFile(${video.fileName})`,
+        maxAttempts: 3,
+        baseDelayMs: 700,
+        onRetry: (attempt) => {
+          emit({
+            type: "status",
+            stage: "downloading",
+            message: `Retrying clip sync from storage for "${video.fileName}" (${attempt}/3)...`,
+            progress: 14 + Math.round((i / videos.length) * 10),
+          });
+        },
+        fn: () =>
+          storage.getObjectToFile({
+            key: video.storageKey,
+            destPath: localPath,
+          }),
       });
       localFiles.push({ video, localPath });
     }
@@ -1363,10 +1533,16 @@ onboardingRoutes.post("/onboarding/upload-complete", async (c) => {
 
     const probed = await runFfprobe(mergedPath);
     const storage = getStorageProvider();
-    const putMeta = await storage.putObject({
-      key: session.objectKey,
-      filePath: mergedPath,
-      contentType: session.mimeType,
+    const putMeta = await withTransientRetry({
+      label: `storage.putObject(${session.filename})`,
+      maxAttempts: 3,
+      baseDelayMs: 600,
+      fn: () =>
+        storage.putObject({
+          key: session.objectKey,
+          filePath: mergedPath,
+          contentType: session.mimeType,
+        }),
     });
 
     return c.json({
@@ -1381,6 +1557,12 @@ onboardingRoutes.post("/onboarding/upload-complete", async (c) => {
       width: probed.width,
       height: probed.height,
     });
+  } catch (err) {
+    const message = toHumanStyleError(
+      err,
+      `Could not finish saving "${session.filename}". Please retry this clip.`,
+    );
+    return c.json({ ok: false, error: message }, 500);
   } finally {
     try {
       rmSync(session.dir, { recursive: true, force: true });
@@ -1417,11 +1599,11 @@ onboardingRoutes.post("/onboarding/analyze-style", async (c) => {
   const devClient = getGeminiClient();
   const hasVertex = Boolean(getServiceAccountPath());
   if (!devClient && !hasVertex) {
+    console.error("[style-onboarding] analyze-style blocked: missing Gemini/Vertex credentials.");
     return c.json(
       {
         ok: false,
-        error:
-          "Neither Gemini API key nor Vertex AI credentials are configured on the backend.",
+        error: "Our AI style service is temporarily unavailable. Please try again later.",
       },
       503,
     );
@@ -1451,10 +1633,10 @@ onboardingRoutes.post("/onboarding/analyze-style", async (c) => {
         });
         emit({ type: "done" });
       } catch (err) {
-        const message = describeGeminiError({
-          error: err,
-          fallback: "Failed to analyze your reference videos.",
-        }).message;
+        const message = toHumanStyleError(
+          err,
+          "We couldn’t analyze your reference clips right now. Please retry.",
+        );
         emit({ type: "error", message });
       } finally {
         try {
@@ -1502,11 +1684,11 @@ onboardingRoutes.post("/onboarding/jobs/start", async (c) => {
   const devClient = getGeminiClient();
   const hasVertex = Boolean(getServiceAccountPath());
   if (!devClient && !hasVertex) {
+    console.error("[style-onboarding] jobs/start blocked: missing Gemini/Vertex credentials.");
     return c.json(
       {
         ok: false,
-        error:
-          "Neither Gemini API key nor Vertex AI credentials are configured on the backend.",
+        error: "Our AI style service is temporarily unavailable. Please try again later.",
       },
       503,
     );
@@ -1601,10 +1783,10 @@ onboardingRoutes.post("/onboarding/jobs/start", async (c) => {
         });
       }
     } catch (err) {
-      const message = describeGeminiError({
-        error: err,
-        fallback: "Background style learning failed.",
-      }).message;
+      const message = toHumanStyleError(
+        err,
+        "Style learning paused due to a temporary service issue. Tap Retry to try again.",
+      );
       record.status = "failed";
       record.stage = "failed";
       record.message = message;

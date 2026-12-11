@@ -1,4 +1,5 @@
 import { isWorkOSServerConfigured } from "@/lib/workos-env";
+import { sanitizeUserFacingError } from "@/lib/human-error";
 
 const HONO_BACKEND_URL = (
 	process.env.HONO_BACKEND_URL || "http://localhost:3001"
@@ -122,9 +123,13 @@ export async function proxyToBavk({
 	} catch (error) {
 		const detail =
 			error instanceof Error && error.message ? error.message : String(error);
+		console.error(
+			`[bavk-proxy] Upstream unreachable at ${upstreamUrl}:`,
+			detail,
+		);
 		const message =
 			unreachableMessage ??
-			`Backend unreachable at ${HONO_BACKEND_URL}: ${detail}`;
+			"Our video processing service is temporarily unavailable. Please try again in a moment.";
 		return Response.json(
 			includeSuccessFalse ? { success: false, error: message } : { error: message },
 			{ status: unreachableStatus, headers: { "Cache-Control": "no-store" } },
@@ -139,6 +144,35 @@ export async function proxyToBavk({
 
 	if (upstream.status === 204 || upstream.status === 304) {
 		return new Response(null, {
+			status: upstream.status,
+			headers: responseHeaders,
+		});
+	}
+
+	const contentType = upstream.headers.get("content-type") ?? "";
+	if (upstream.status >= 500 && contentType.includes("application/json")) {
+		const rawBody = await upstream.text().catch(() => "");
+		try {
+			const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+			if (parsed && typeof parsed.error === "string") {
+				console.error(
+					`[bavk-proxy] Upstream ${upstream.status} from ${upstreamUrl}:`,
+					parsed.error,
+				);
+				const safeError = sanitizeUserFacingError({
+					error: parsed.error,
+					fallback:
+						"Our video processing service hit a temporary error. Please retry.",
+				});
+				return Response.json(
+					{ ...parsed, error: safeError },
+					{ status: upstream.status, headers: responseHeaders },
+				);
+			}
+		} catch {
+			// Fall through with original text body
+		}
+		return new Response(rawBody, {
 			status: upstream.status,
 			headers: responseHeaders,
 		});

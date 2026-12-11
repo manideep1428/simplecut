@@ -7,10 +7,13 @@ import {
   MAX_ONBOARDING_VIDEO_BYTES,
   buildEditorStyleAnalysisPrompt,
   buildUserStyleSampleKey,
+  isTransientStyleError,
   isUserOwnedStyleSampleKey,
   onboardingRoutes,
   parseGeneratedStyleJson,
+  toHumanStyleError,
   validateOnboardingVideos,
+  withTransientRetry,
 } from "./style-onboarding";
 
 initAgentExtensions({
@@ -280,5 +283,77 @@ describe("style-onboarding backend pipeline", () => {
       },
     );
     expect(crossUserJobStartRes.status).toBe(403);
+  });
+
+  it("sanitizes raw cloud/GCP/Vertex errors into calm human messages", () => {
+    const rawVertexErr = new Error(
+      'VertexAI 403 PERMISSION_DENIED: Generative Language API has not been used in project projects/700370677525 before or it is disabled on generativelanguage.googleapis.com.',
+    );
+    const sanitized = toHumanStyleError(rawVertexErr, "Fallback", false);
+    expect(sanitized).not.toContain("700370677525");
+    expect(sanitized).not.toContain("PERMISSION_DENIED");
+    expect(sanitized).not.toContain("googleapis.com");
+    expect(sanitized.toLowerCase()).toContain("temporarily unavailable");
+
+    const quotaErr = toHumanStyleError(
+      new Error("429 RESOURCE_EXHAUSTED: Quota exceeded"),
+      "Fallback",
+      false,
+    );
+    expect(quotaErr).not.toContain("RESOURCE_EXHAUSTED");
+    expect(quotaErr.toLowerCase()).toContain("busy");
+
+    const rawJson500Err = toHumanStyleError(
+      '{"error":{"code":500,"message":"Internal"}}',
+      "Fallback human error.",
+      false,
+    );
+    expect(rawJson500Err).not.toContain("{");
+    expect(rawJson500Err).not.toContain("Internal");
+    expect(rawJson500Err.toLowerCase()).toContain("retry");
+
+    const opaqueJsonErr = toHumanStyleError(
+      '{"error":{"reason":"WeirdOpaqueException"}}',
+      "Fallback human error.",
+      false,
+    );
+    expect(opaqueJsonErr).toBe("Fallback human error.");
+
+    expect(
+      toHumanStyleError("Please upload between 3 and 10 videos under 100 MB.", "Fallback", false),
+    ).toBe("Please upload between 3 and 10 videos under 100 MB.");
+  });
+
+  it("retries transient failures automatically with backoff and stops on non-transient errors", async () => {
+    let attempts = 0;
+    const value = await withTransientRetry({
+      label: "test-transient",
+      maxAttempts: 3,
+      baseDelayMs: 5,
+      fn: async () => {
+        attempts++;
+        if (attempts < 3) {
+          throw new Error("503 Service Unavailable");
+        }
+        return "ok";
+      },
+    });
+    expect(value).toBe("ok");
+    expect(attempts).toBe(3);
+
+    let permanentAttempts = 0;
+    expect(isTransientStyleError(new Error("Invalid video extension"))).toBe(false);
+    await expect(
+      withTransientRetry({
+        label: "test-permanent",
+        maxAttempts: 3,
+        baseDelayMs: 5,
+        fn: async () => {
+          permanentAttempts++;
+          throw new Error("Invalid video extension");
+        },
+      }),
+    ).rejects.toThrow("Invalid video extension");
+    expect(permanentAttempts).toBe(1);
   });
 });
