@@ -3,6 +3,11 @@
  * Intentionally registers zero standalone sandbox chat tools or UI cards.
  */
 export {
+  DEFAULT_E2B_MAX_SESSION_MS,
+  DEFAULT_E2B_REQUEST_TIMEOUT_MS,
+  DEFAULT_E2B_TIMEOUT_MS,
+  MAX_E2B_TIMEOUT_MS,
+  disposeIdleE2BSandboxes,
   getE2BConfig,
   isE2BConfigured,
   normalizeE2BTimeoutMs,

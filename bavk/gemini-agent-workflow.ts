@@ -1085,7 +1085,7 @@ export const removeAudioTool: AgentTool<RemoveAudioArgs, RemoveAudioResult> = {
     if (!input || !existsSync(input)) return fail("Select or upload a video to mute.");
 
     const filename = "muted_" + context.recordId + ".mp4";
-    const remoteInput = "/workspace/in/input";
+    const remoteInput = "/workspace/in/input" + (extname(input) || ".mp4");
     const remoteOutput = "/workspace/out/muted.mp4";
     const output = join(context.videoDir, filename);
     const local = await tryLocalEdit({
@@ -1099,9 +1099,9 @@ export const removeAudioTool: AgentTool<RemoveAudioArgs, RemoveAudioResult> = {
       inputs: [{ localPath: input, remotePath: remoteInput }],
       requiresFfmpeg: true,
       commands: [
-        "ffmpeg -nostdin -v error -y -i " + remoteInput + " -map 0:v:0 -c:v copy -movflags +faststart " + remoteOutput +
-          " || ffmpeg -nostdin -v error -y -i " + remoteInput +
-          " -map 0:v:0 -c:v libx264 -pix_fmt yuv420p -movflags +faststart " + remoteOutput,
+        "ffmpeg -nostdin -v error -y -threads 0 -i " + remoteInput + " -map 0:v:0 -c:v copy -movflags +faststart " + remoteOutput +
+          " || ffmpeg -nostdin -v error -y -threads 0 -i " + remoteInput +
+          " -map 0:v:0 -c:v libx264 -preset veryfast -pix_fmt yuv420p -movflags +faststart " + remoteOutput,
       ],
       outputRemotePath: remoteOutput,
       outputLocalPath: output,

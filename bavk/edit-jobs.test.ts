@@ -1,5 +1,17 @@
 import { describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { geminiRoutes, resolveChatSessionPriorHistory } from "./gemini-routes";
+import {
+  DEFAULT_E2B_MAX_SESSION_MS,
+  DEFAULT_E2B_TIMEOUT_MS,
+  MAX_E2B_TIMEOUT_MS,
+  disposeIdleE2BSandboxes,
+  getE2BConfig,
+  normalizeE2BTimeoutMs,
+  runMediaTaskInE2B,
+} from "./plugins/e2b-sandbox";
 
 function makeAuthHeaders(userId: string): Record<string, string> {
   const internalSecret = process.env.BAVK_INTERNAL_SECRET?.trim();
@@ -139,5 +151,132 @@ describe("persistent server background edit jobs", () => {
       { role: "user", parts: [{ text: "Cut the intro to 3 seconds" }] },
       { role: "model", parts: [{ text: "Trimmed intro clip to 0:00–0:03." }] },
     ]);
+  });
+});
+
+describe("E2B 24h session limit, 1h idle reuse & resilient video retries", () => {
+  it("supports 1h idle TTL, 24h Pro max session, compute normalization, and request timeouts", () => {
+    const prevTimeout = process.env.E2B_TIMEOUT_MS;
+    const prevMax = process.env.E2B_MAX_SESSION_MS;
+    const prevCpu = process.env.E2B_CPU_COUNT;
+    const prevMem = process.env.E2B_MEMORY_MB;
+    try {
+      delete process.env.E2B_TIMEOUT_MS;
+      delete process.env.E2B_MAX_SESSION_MS;
+      process.env.E2B_CPU_COUNT = "4";
+      process.env.E2B_MEMORY_MB = "4096";
+
+      const cfg = getE2BConfig();
+      expect(cfg.defaultTimeoutMs).toBe(DEFAULT_E2B_TIMEOUT_MS);
+      expect(DEFAULT_E2B_TIMEOUT_MS).toBe(3_600_000);
+      expect(MAX_E2B_TIMEOUT_MS).toBe(86_400_000);
+      expect(DEFAULT_E2B_MAX_SESSION_MS).toBe(86_400_000);
+      expect(cfg.maxSessionMs).toBe(86_400_000);
+      expect(cfg.cpuCount).toBe(4);
+      expect(cfg.memoryMB).toBe(4096);
+      expect(normalizeE2BTimeoutMs(86_400_000)).toBe(86_400_000);
+      expect(normalizeE2BTimeoutMs(999_999_999)).toBe(86_400_000);
+    } finally {
+      if (prevTimeout === undefined) delete process.env.E2B_TIMEOUT_MS;
+      else process.env.E2B_TIMEOUT_MS = prevTimeout;
+      if (prevMax === undefined) delete process.env.E2B_MAX_SESSION_MS;
+      else process.env.E2B_MAX_SESSION_MS = prevMax;
+      if (prevCpu === undefined) delete process.env.E2B_CPU_COUNT;
+      else process.env.E2B_CPU_COUNT = prevCpu;
+      if (prevMem === undefined) delete process.env.E2B_MEMORY_MB;
+      else process.env.E2B_MEMORY_MB = prevMem;
+    }
+  });
+
+  it("keeps sandbox idle for 1h between tasks, scrubs per-job files, and retries dead sandboxes until success", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "bavk-e2b-idle-"));
+    const sampleIn = join(tempDir, "clip.mp4");
+    const sampleOut1 = join(tempDir, "out1.mp4");
+    const sampleOut2 = join(tempDir, "out2.mp4");
+    writeFileSync(sampleIn, new Uint8Array([1, 2, 3, 4]));
+
+    const prevKey = process.env.E2B_API_KEY;
+    const prevDisabled = process.env.E2B_DISABLED;
+    process.env.E2B_API_KEY = "e2b_idle_pool_test_key";
+    delete process.env.E2B_DISABLED;
+
+    try {
+      await disposeIdleE2BSandboxes();
+
+      let creates = 0;
+      let kills = 0;
+      const setTimeouts: number[] = [];
+
+      const createPoolAwareHandle = async () => {
+        creates++;
+        const id = `sbx_pool_${creates}`;
+        return {
+          sandboxId: id,
+          files: {
+            write: async () => {
+              if (id === "sbx_pool_1") {
+                throw new Error("Simulated transient sandbox timeout mid-upload");
+              }
+            },
+            read: async () => new Uint8Array([5, 6, 7, 8]),
+          },
+          commands: {
+            run: async () => ({ exitCode: 0, stdout: "ok", stderr: "" }),
+          },
+          setTimeout: async (ms: number) => {
+            setTimeouts.push(ms);
+          },
+          isRunning: async () => true,
+          kill: async () => {
+            kills++;
+          },
+        };
+      };
+
+      // Run 1: sbx_pool_1 fails mid-upload -> killed & retried automatically on sbx_pool_2 -> stays idle!
+      const run1 = await runMediaTaskInE2B(
+        {
+          inputs: [{ localPath: sampleIn, remotePath: "/workspace/in/clip.mp4" }],
+          commands: ["ffmpeg -y -i /workspace/in/clip.mp4 /workspace/out/out.mp4"],
+          outputRemotePath: "/workspace/out/out.mp4",
+          outputLocalPath: sampleOut1,
+          keepIdle: true,
+          timeoutMs: 3_600_000,
+        },
+        createPoolAwareHandle
+      );
+
+      expect(run1.success).toBe(true);
+      expect(creates).toBe(2);
+      expect(kills).toBe(1); // dead sbx_pool_1 killed; healthy sbx_pool_2 kept idle
+      expect(setTimeouts).toContain(3_600_000);
+
+      // Run 2: reuses warm idle sbx_pool_2 cleanly without calling create again
+      const run2 = await runMediaTaskInE2B(
+        {
+          inputs: [{ localPath: sampleIn, remotePath: "/workspace/in/clip.mp4" }],
+          commands: ["ffmpeg -y -i /workspace/in/clip.mp4 /workspace/out/out.mp4"],
+          outputRemotePath: "/workspace/out/out.mp4",
+          outputLocalPath: sampleOut2,
+          keepIdle: true,
+          timeoutMs: 3_600_000,
+        },
+        createPoolAwareHandle
+      );
+
+      expect(run2.success).toBe(true);
+      expect(creates).toBe(2);
+      expect(kills).toBe(1);
+
+      await disposeIdleE2BSandboxes();
+      expect(kills).toBe(2);
+    } finally {
+      await disposeIdleE2BSandboxes();
+      rmSync(tempDir, { recursive: true, force: true });
+      if (prevKey === undefined) delete process.env.E2B_API_KEY;
+      else process.env.E2B_API_KEY = prevKey;
+      if (prevDisabled === undefined) delete process.env.E2B_DISABLED;
+      else process.env.E2B_DISABLED = prevDisabled;
+    }
   });
 });

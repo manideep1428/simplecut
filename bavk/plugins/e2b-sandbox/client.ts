@@ -4,7 +4,9 @@
  * Design principles:
  * - Internal infrastructure only: never injects noisy "Sandbox Started" chatter into the chat UI.
  * - Minimal staging: uploads ONLY the explicit media clip(s) and script assets required for a task.
- * - Deterministic cleanup: always kills ephemeral sandboxes in `finally` when finished.
+ * - Warm idle reuse (1 hour idle keepalive, up to 24h Pro credit session limit) with automatic
+ *   per-job `/workspace/in` + `/workspace/out` cleanup, keepalive heartbeats, generous video
+ *   upload/download timeouts, compute sizing fallback, and automatic retry on transient E2B errors.
  */
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
@@ -13,9 +15,17 @@ import { randomUUID } from "node:crypto";
 import { CommandExitError, Sandbox, type SandboxOpts } from "e2b";
 
 export const DEFAULT_E2B_TEMPLATE = "base";
-export const DEFAULT_E2B_TIMEOUT_MS = 300_000;
+/** Keep sandboxes idle up to 1 hour (Hobby limit & per-activity renewal window). */
+export const DEFAULT_E2B_TIMEOUT_MS = 3_600_000;
 export const MIN_E2B_TIMEOUT_MS = 10_000;
-export const MAX_E2B_TIMEOUT_MS = 3_600_000;
+/** Maximum session lifetime supported on E2B Pro/credited accounts (24 hours). */
+export const MAX_E2B_TIMEOUT_MS = 86_400_000;
+export const DEFAULT_E2B_MAX_SESSION_MS = MAX_E2B_TIMEOUT_MS;
+/** Generous 15-minute RPC/upload/download timeout so large videos never hit the SDK's 60s default. */
+export const DEFAULT_E2B_REQUEST_TIMEOUT_MS = 15 * 60 * 1000;
+export const DEFAULT_E2B_KEEPALIVE_INTERVAL_MS = 5 * 60 * 1000;
+export const MAX_E2B_TASK_ATTEMPTS = 3;
+
 const ENSURE_FFMPEG =
   "if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then " +
   "sudo -n apt-get update -qq && sudo -n apt-get install -y -qq --no-install-recommends ffmpeg; fi";
@@ -36,6 +46,11 @@ export interface E2BConfig {
   apiKey?: string;
   defaultTemplate: string;
   defaultTimeoutMs: number;
+  maxSessionMs: number;
+  requestTimeoutMs: number;
+  cpuCount?: number;
+  memoryMB?: number;
+  keepIdle: boolean;
   domain?: string;
 }
 
@@ -51,19 +66,31 @@ export interface E2BStagedFile {
 export interface SandboxExecutionHandle {
   readonly sandboxId: string;
   readonly files: {
-    write: (path: string, data: Uint8Array | string | AsyncIterable<Uint8Array>) => Promise<unknown>;
+    write: (
+      path: string,
+      data: Uint8Array | string | AsyncIterable<Uint8Array>,
+      opts?: { requestTimeoutMs?: number }
+    ) => Promise<unknown>;
     read: (
       path: string,
-      opts: { format: "bytes" }
+      opts: { format: "bytes"; requestTimeoutMs?: number }
     ) => Promise<Uint8Array>;
-    readStream?: (path: string) => Promise<ReadableStream<Uint8Array>>;
+    readStream?: (
+      path: string,
+      opts?: { streamIdleTimeoutMs?: number; requestTimeoutMs?: number }
+    ) => Promise<ReadableStream<Uint8Array>>;
   };
   readonly commands: {
     run: (
       cmd: string,
-      opts?: { cwd?: string; timeoutMs?: number }
+      opts?: { cwd?: string; timeoutMs?: number; requestTimeoutMs?: number }
     ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
   };
+  setTimeout?: (
+    timeoutMs: number,
+    opts?: { requestTimeoutMs?: number }
+  ) => Promise<unknown>;
+  isRunning?: (opts?: { requestTimeoutMs?: number }) => Promise<boolean>;
   kill: () => Promise<unknown>;
 }
 
@@ -84,8 +111,14 @@ export interface RunMediaTaskInE2BRequest {
   outputLocalPath: string;
   /** Optional E2B template override (defaults to `E2B_TEMPLATE` or `"base"`). */
   template?: string;
-  /** Optional sandbox lifetime override in ms. */
+  /** Optional sandbox lifetime override in ms (up to 24h on Pro). */
   timeoutMs?: number;
+  /** Optional vCPU target override (for resizable templates). */
+  cpuCount?: number;
+  /** Optional RAM MiB target override (for resizable templates). */
+  memoryMB?: number;
+  /** Force warm idle pooling behavior even during tests (internal). */
+  keepIdle?: boolean;
   /** Command working directory inside sandbox (defaults to `/workspace`). */
   cwd?: string;
 }
@@ -114,6 +147,9 @@ export interface RunMultiOutputTaskInE2BRequest {
   outputs: E2BOutputTarget[];
   template?: string;
   timeoutMs?: number;
+  cpuCount?: number;
+  memoryMB?: number;
+  keepIdle?: boolean;
   cwd?: string;
 }
 
@@ -127,6 +163,42 @@ export interface RunMultiOutputTaskInE2BResult {
   errorCode?: "missing_api_key" | "missing_input" | "command_failed" | "e2b_error";
   error?: string;
   logs: string[];
+}
+
+interface PooledSandboxEntry {
+  key: string;
+  template: string;
+  handle: SandboxExecutionHandle;
+  createdAt: number;
+  lastUsedAt: number;
+  busy: boolean;
+  idleEvictTimer?: ReturnType<typeof setTimeout>;
+}
+
+const idleSandboxPool = new Map<string, PooledSandboxEntry[]>();
+const fixedSizeTemplates = new Set<string>();
+const hobbyCapTemplates = new Set<string>();
+
+function parsePositiveIntEnv(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const num = Number(value.trim());
+  if (!Number.isFinite(num) || num <= 0) return undefined;
+  return Math.round(num);
+}
+
+function normalizeMemoryMB(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num) || num < 512) return undefined;
+  // E2B requires memoryMB steps of 128 MiB
+  return Math.max(512, Math.min(65536, Math.round(num / 128) * 128));
+}
+
+function normalizeCpuCount(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num) || num < 1) return undefined;
+  return Math.max(1, Math.min(32, Math.round(num)));
 }
 
 export function normalizeE2BTimeoutMs(
@@ -157,12 +229,31 @@ export function getE2BConfig(): E2BConfig {
     process.env.E2B_TIMEOUT_MS,
     DEFAULT_E2B_TIMEOUT_MS
   );
+  const maxSessionMs = normalizeE2BTimeoutMs(
+    process.env.E2B_MAX_SESSION_MS,
+    Math.max(DEFAULT_E2B_MAX_SESSION_MS, defaultTimeoutMs)
+  );
+  const requestTimeoutMs = Math.max(
+    60_000,
+    Math.min(
+      3_600_000,
+      parsePositiveIntEnv(process.env.E2B_REQUEST_TIMEOUT_MS) ?? DEFAULT_E2B_REQUEST_TIMEOUT_MS
+    )
+  );
+  const cpuCount = normalizeCpuCount(process.env.E2B_CPU_COUNT);
+  const memoryMB = normalizeMemoryMB(process.env.E2B_MEMORY_MB);
+  const keepIdle = process.env.E2B_KEEP_IDLE !== "0";
 
   return {
     configured,
     ...(configured ? { apiKey: rawKey } : {}),
     defaultTemplate: template,
     defaultTimeoutMs,
+    maxSessionMs,
+    requestTimeoutMs,
+    ...(cpuCount !== undefined ? { cpuCount } : {}),
+    ...(memoryMB !== undefined ? { memoryMB } : {}),
+    keepIdle,
     ...(domain ? { domain } : {}),
   };
 }
@@ -176,14 +267,14 @@ function redactApiKey(message: string, apiKey?: string): string {
   return message.split(apiKey).join("[REDACTED_E2B_KEY]");
 }
 
-const defaultCreateSandbox: CreateSandboxHandleFn = async (template, opts) => {
-  const sandbox = await Sandbox.create(template, opts);
+function wrapSdkSandbox(sandbox: Sandbox): SandboxExecutionHandle {
   return {
     sandboxId: sandbox.sandboxId,
     files: {
-      write: (path, data) => sandbox.files.write(path, data),
+      write: (path, data, writeOpts) => sandbox.files.write(path, data, writeOpts),
       read: (path, readOpts) => sandbox.files.read(path, readOpts),
-      readStream: (path) => sandbox.files.read(path, { format: "stream" }),
+      readStream: (path, streamOpts) =>
+        sandbox.files.read(path, { format: "stream", ...streamOpts }),
     },
     commands: {
       run: async (cmd, cmdOpts) => {
@@ -195,54 +286,184 @@ const defaultCreateSandbox: CreateSandboxHandleFn = async (template, opts) => {
         }
       },
     },
+    setTimeout: (ms, timeoutOpts) => sandbox.setTimeout(ms, timeoutOpts),
+    isRunning: (runOpts) => sandbox.isRunning(runOpts),
     kill: () => sandbox.kill(),
   };
-};
+}
 
-/**
- * Runs a sandboxed media job that produces one or more rendered files (such as video segment splits or concats),
- * staging only required inputs, downloading requested outputs, and deterministically killing the sandbox.
- */
-export async function runMultiOutputTaskInE2B(
-  request: RunMultiOutputTaskInE2BRequest,
-  createImpl: CreateSandboxHandleFn = defaultCreateSandbox
-): Promise<RunMultiOutputTaskInE2BResult> {
-  const logs: string[] = [];
-  const log = (line: string) => logs.push(`[${new Date().toISOString()}] ${line}`);
-  const stagedRemotePaths: string[] = [];
-  const outputLocalPaths: string[] = [];
+function isFixedComputeRejection(message: string): boolean {
+  return /fixed[-\s]?size|maxCpuCount|maxMemoryMB|accepts? only its own|cannot be resized|resize|cpuCount|memoryMB/i.test(
+    message
+  );
+}
 
-  const config = getE2BConfig();
-  if (!config.configured || !config.apiKey) {
-    return {
-      success: false,
-      usedSandbox: false,
-      outputLocalPaths,
-      stagedRemotePaths,
-      errorCode: "missing_api_key",
-      error: "E2B is unavailable. Configure E2B_API_KEY and enable E2B on the media backend.",
-      logs,
-    };
+function isHobbyTimeoutRejection(message: string): boolean {
+  return /3600|1\s*hour|hobby|max.*timeout|timeout.*exceed/i.test(message);
+}
+
+const defaultCreateSandbox: CreateSandboxHandleFn = async (template, opts) => {
+  const cacheKey = `${template}|${opts.domain ?? ""}`;
+  let currentOpts: SandboxOpts = { ...opts };
+
+  if (fixedSizeTemplates.has(cacheKey)) {
+    delete currentOpts.cpuCount;
+    delete currentOpts.memoryMB;
+  }
+  if (
+    hobbyCapTemplates.has(cacheKey) &&
+    currentOpts.timeoutMs &&
+    currentOpts.timeoutMs > 3_600_000
+  ) {
+    currentOpts.timeoutMs = 3_600_000;
   }
 
-  for (const item of request.inputs) {
-    if (item.localPath && !existsSync(item.localPath)) {
-      const error = `Required input file does not exist: ${basename(item.localPath)}`;
-      log(error);
-      return {
-        success: false,
-        usedSandbox: false,
-        outputLocalPaths,
-        stagedRemotePaths,
-        errorCode: "missing_input",
-        error,
-        logs,
-      };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const sandbox = await Sandbox.create(template, currentOpts);
+      return wrapSdkSandbox(sandbox);
+    } catch (error: any) {
+      const msg = error?.message || String(error);
+      if (
+        (currentOpts.cpuCount !== undefined || currentOpts.memoryMB !== undefined) &&
+        isFixedComputeRejection(msg)
+      ) {
+        fixedSizeTemplates.add(cacheKey);
+        const { cpuCount: _c, memoryMB: _m, ...rest } = currentOpts;
+        currentOpts = rest;
+        continue;
+      }
+      if (
+        currentOpts.timeoutMs &&
+        currentOpts.timeoutMs > 3_600_000 &&
+        isHobbyTimeoutRejection(msg)
+      ) {
+        hobbyCapTemplates.add(cacheKey);
+        currentOpts = { ...currentOpts, timeoutMs: 3_600_000 };
+        continue;
+      }
+      throw error;
     }
   }
 
-  const template = request.template?.trim() || config.defaultTemplate;
-  const timeoutMs = normalizeE2BTimeoutMs(request.timeoutMs, config.defaultTimeoutMs);
+  const sandbox = await Sandbox.create(template, currentOpts);
+  return wrapSdkSandbox(sandbox);
+}
+
+function removeFromPool(entry: PooledSandboxEntry) {
+  if (entry.idleEvictTimer) {
+    clearTimeout(entry.idleEvictTimer);
+    entry.idleEvictTimer = undefined;
+  }
+  const list = idleSandboxPool.get(entry.key);
+  if (!list) return;
+  const next = list.filter((item) => item !== entry);
+  if (next.length === 0) {
+    idleSandboxPool.delete(entry.key);
+  } else {
+    idleSandboxPool.set(entry.key, next);
+  }
+}
+
+export async function disposeIdleE2BSandboxes(): Promise<void> {
+  const allEntries = [...idleSandboxPool.values()].flat();
+  idleSandboxPool.clear();
+  await Promise.allSettled(
+    allEntries.map(async (entry) => {
+      if (entry.idleEvictTimer) clearTimeout(entry.idleEvictTimer);
+      await entry.handle.kill();
+    })
+  );
+}
+
+async function leaseIdleSandbox({
+  poolKey,
+  idleTimeoutMs,
+  maxSessionMs,
+  requestTimeoutMs,
+}: {
+  poolKey: string;
+  idleTimeoutMs: number;
+  maxSessionMs: number;
+  requestTimeoutMs: number;
+}): Promise<PooledSandboxEntry | null> {
+  const entries = idleSandboxPool.get(poolKey);
+  if (!entries || entries.length === 0) return null;
+
+  for (const entry of [...entries]) {
+    if (entry.busy) continue;
+    const age = Date.now() - entry.createdAt;
+    if (age >= maxSessionMs - 5 * 60 * 1000) {
+      removeFromPool(entry);
+      void entry.handle.kill().catch(() => {});
+      continue;
+    }
+
+    entry.busy = true;
+    if (entry.idleEvictTimer) {
+      clearTimeout(entry.idleEvictTimer);
+      entry.idleEvictTimer = undefined;
+    }
+
+    try {
+      if (entry.handle.isRunning) {
+        const running = await entry.handle.isRunning({
+          requestTimeoutMs: Math.min(30_000, requestTimeoutMs),
+        });
+        if (!running) {
+          removeFromPool(entry);
+          continue;
+        }
+      }
+      if (entry.handle.setTimeout) {
+        await entry.handle.setTimeout(idleTimeoutMs, {
+          requestTimeoutMs: Math.min(30_000, requestTimeoutMs),
+        });
+      }
+      entry.lastUsedAt = Date.now();
+      return entry;
+    } catch {
+      removeFromPool(entry);
+      void entry.handle.kill().catch(() => {});
+    }
+  }
+
+  return null;
+}
+
+function isRetryableCommandFailure(stderr: string, stdout: string, exitCode: number): boolean {
+  const combined = `${stderr}\n${stdout}`;
+  if (
+    /unable to fetch|temporary failure resolving|could not resolve|dpkg frontend lock|could not get lock|connection reset|broken pipe|timed out|timeout/i.test(
+      combined
+    )
+  ) {
+    return true;
+  }
+  return exitCode === 137 || exitCode === 143;
+}
+
+async function executeSingleSandboxAttempt({
+  request,
+  config,
+  template,
+  timeoutMs,
+  requestTimeoutMs,
+  useIdlePool,
+  createImpl,
+  log,
+}: {
+  request: RunMultiOutputTaskInE2BRequest;
+  config: E2BConfig;
+  template: string;
+  timeoutMs: number;
+  requestTimeoutMs: number;
+  useIdlePool: boolean;
+  createImpl: CreateSandboxHandleFn;
+  log: (line: string) => void;
+}): Promise<RunMultiOutputTaskInE2BResult & { retryable?: boolean }> {
+  const stagedRemotePaths: string[] = [];
+  const outputLocalPaths: string[] = [];
   const cwd = request.cwd || "/workspace";
   const remoteDirs = new Set([
     cwd,
@@ -251,24 +472,77 @@ export async function runMultiOutputTaskInE2B(
   ]);
   const downloads: Array<{ temporaryPath: string; localPath: string }> = [];
 
+  const cpuCount = normalizeCpuCount(request.cpuCount) ?? config.cpuCount;
+  const memoryMB = normalizeMemoryMB(request.memoryMB) ?? config.memoryMB;
+  const poolKey = `${template}|${config.domain ?? ""}|${config.apiKey!.slice(-8)}|c${cpuCount ?? "def"}|m${memoryMB ?? "def"}`;
+
+  let poolEntry: PooledSandboxEntry | null = null;
   let sandbox: SandboxExecutionHandle | null = null;
+  let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
+  let shouldKillSandbox = !useIdlePool;
   let lastStdout = "";
   let lastStderr = "";
 
   try {
-    sandbox = await createImpl(template, {
-      apiKey: config.apiKey,
-      timeoutMs,
-      metadata: { source: "simplecut-worker" },
-      ...(config.domain ? { domain: config.domain } : {}),
-    });
+    if (useIdlePool) {
+      poolEntry = await leaseIdleSandbox({
+        poolKey,
+        idleTimeoutMs: timeoutMs,
+        maxSessionMs: config.maxSessionMs,
+        requestTimeoutMs,
+      });
+      if (poolEntry) {
+        sandbox = poolEntry.handle;
+        log(`Reusing idle warm sandbox ${sandbox.sandboxId} (idle deadline reset to ${Math.round(timeoutMs / 60000)}m).`);
+      }
+    }
 
-    // The base template starts commands as an unprivileged user and has no /workspace.
+    if (!sandbox) {
+      const createOpts: SandboxOpts = {
+        apiKey: config.apiKey!,
+        timeoutMs,
+        requestTimeoutMs: Math.min(requestTimeoutMs, 180_000),
+        metadata: { source: "simplecut-worker" },
+        ...(config.domain ? { domain: config.domain } : {}),
+        ...(cpuCount !== undefined ? { cpuCount } : {}),
+        ...(memoryMB !== undefined ? { memoryMB } : {}),
+      };
+      sandbox = await createImpl(template, createOpts);
+
+      if (useIdlePool) {
+        poolEntry = {
+          key: poolKey,
+          template,
+          handle: sandbox,
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+          busy: true,
+        };
+        const existing = idleSandboxPool.get(poolKey) ?? [];
+        existing.push(poolEntry);
+        idleSandboxPool.set(poolKey, existing);
+        log(`Started warm sandbox ${sandbox.sandboxId} (timeout ${Math.round(timeoutMs / 60000)}m).`);
+      }
+    }
+
+    // Active heartbeat so long video uploads, renders, or downloads never hit an idle timeout
+    if (sandbox.setTimeout) {
+      const activeHandle = sandbox;
+      keepaliveTimer = setInterval(() => {
+        void activeHandle
+          .setTimeout?.(timeoutMs, { requestTimeoutMs: 30_000 })
+          .catch(() => {});
+      }, DEFAULT_E2B_KEEPALIVE_INTERVAL_MS);
+      keepaliveTimer.unref?.();
+    }
+
+    // Clean only transient job input/output folders between idle runs while preserving /workspace/venv & ffmpeg
     const setupDirs = await sandbox.commands.run(
       'if [ ! -w /workspace ]; then sudo -n mkdir -p /workspace && ' +
         'sudo -n chown "$(id -u):$(id -g)" /workspace || exit; fi; ' +
+        'rm -rf /workspace/in/* /workspace/out/* 2>/dev/null || true; ' +
         `mkdir -p -- ${[...remoteDirs].map(quoteSandboxArg).join(" ")}`,
-      { timeoutMs }
+      { timeoutMs, requestTimeoutMs }
     );
     if (setupDirs.exitCode !== 0) {
       throw new Error(setupDirs.stderr.trim() || "Could not create sandbox directories.");
@@ -285,17 +559,30 @@ export async function runMultiOutputTaskInE2B(
       } else {
         continue;
       }
-      await sandbox.files.write(item.remotePath, payload);
+      await sandbox.files.write(item.remotePath, payload, { requestTimeoutMs });
       stagedRemotePaths.push(item.remotePath);
     }
 
-    const commands = request.requiresFfmpeg ? [ENSURE_FFMPEG, ...request.commands] : request.commands;
+    const commands = request.requiresFfmpeg
+      ? [ENSURE_FFMPEG, ...request.commands]
+      : request.commands;
     for (const cmd of commands) {
-      const res = await sandbox.commands.run(cmd, { cwd, timeoutMs });
+      const res = await sandbox.commands.run(cmd, {
+        cwd,
+        timeoutMs,
+        requestTimeoutMs,
+      });
       lastStdout = redactApiKey(res.stdout, config.apiKey);
       lastStderr = redactApiKey(res.stderr, config.apiKey);
       if (res.exitCode !== 0) {
-        const safeErr = lastStderr.trim().split("\n").at(-1) || lastStdout.trim() || `Exit ${res.exitCode}`;
+        const retryable = isRetryableCommandFailure(lastStderr, lastStdout, res.exitCode);
+        if (retryable) {
+          shouldKillSandbox = true;
+        }
+        const safeErr =
+          lastStderr.trim().split("\n").at(-1) ||
+          lastStdout.trim() ||
+          `Exit ${res.exitCode}`;
         return {
           success: false,
           usedSandbox: true,
@@ -305,7 +592,8 @@ export async function runMultiOutputTaskInE2B(
           stderr: lastStderr,
           errorCode: "command_failed",
           error: `Render step failed: ${safeErr.slice(0, 400)}`,
-          logs,
+          logs: [],
+          retryable,
         };
       }
     }
@@ -315,9 +603,25 @@ export async function runMultiOutputTaskInE2B(
       downloads.push({ temporaryPath, localPath: out.localPath });
       await mkdir(dirname(out.localPath), { recursive: true });
       const bytes = sandbox.files.readStream
-        ? await Bun.write(temporaryPath, new Response(await sandbox.files.readStream(out.remotePath)))
-        : await Bun.write(temporaryPath, await sandbox.files.read(out.remotePath, { format: "bytes" }));
-      if (bytes === 0) throw new Error(`Sandbox returned an empty output for ${basename(out.localPath)}.`);
+        ? await Bun.write(
+            temporaryPath,
+            new Response(
+              await sandbox.files.readStream(out.remotePath, {
+                streamIdleTimeoutMs: requestTimeoutMs,
+                requestTimeoutMs,
+              })
+            )
+          )
+        : await Bun.write(
+            temporaryPath,
+            await sandbox.files.read(out.remotePath, {
+              format: "bytes",
+              requestTimeoutMs,
+            })
+          );
+      if (bytes === 0) {
+        throw new Error(`Sandbox returned an empty output for ${basename(out.localPath)}.`);
+      }
       log(`Downloaded ${basename(out.localPath)} (${bytes} bytes).`);
     }
     for (const { temporaryPath, localPath } of downloads) {
@@ -332,9 +636,10 @@ export async function runMultiOutputTaskInE2B(
       stagedRemotePaths,
       stdout: lastStdout,
       stderr: lastStderr,
-      logs,
+      logs: [],
     };
   } catch (err: any) {
+    shouldKillSandbox = true;
     const safeMsg = redactApiKey(err?.message || String(err), config.apiKey);
     log(`Task notice: ${safeMsg}`);
     return {
@@ -346,23 +651,133 @@ export async function runMultiOutputTaskInE2B(
       stderr: lastStderr,
       errorCode: "e2b_error",
       error: safeMsg,
-      logs,
+      logs: [],
+      retryable: true,
     };
   } finally {
-    await Promise.allSettled(downloads.map(({ temporaryPath }) => rm(temporaryPath, { force: true })));
+    if (keepaliveTimer) clearInterval(keepaliveTimer);
+    await Promise.allSettled(
+      downloads.map(({ temporaryPath }) => rm(temporaryPath, { force: true }))
+    );
+
     if (sandbox) {
-      try {
-        await sandbox.kill();
-      } catch {
-        // Ignore cleanup errors on already-expired sandboxes
+      const isOverSessionAge =
+        poolEntry && Date.now() - poolEntry.createdAt >= config.maxSessionMs - 60_000;
+      if (shouldKillSandbox || !poolEntry || isOverSessionAge) {
+        if (poolEntry) removeFromPool(poolEntry);
+        try {
+          await sandbox.kill();
+        } catch {
+          // Ignore cleanup errors on already-expired sandboxes
+        }
+      } else {
+        // Keep warm sandbox idle for next job: scrub job media & reset 1h idle deadline
+        try {
+          await sandbox.commands.run("rm -rf /workspace/in/* /workspace/out/* 2>/dev/null || true", {
+            timeoutMs: 30_000,
+            requestTimeoutMs: 30_000,
+          });
+          if (sandbox.setTimeout) {
+            await sandbox.setTimeout(timeoutMs, { requestTimeoutMs: 30_000 });
+          }
+          poolEntry.lastUsedAt = Date.now();
+          poolEntry.busy = false;
+          poolEntry.idleEvictTimer = setTimeout(() => {
+            if (!poolEntry!.busy) {
+              removeFromPool(poolEntry!);
+              void poolEntry!.handle.kill().catch(() => {});
+            }
+          }, timeoutMs + 5_000);
+          poolEntry.idleEvictTimer.unref?.();
+        } catch {
+          removeFromPool(poolEntry);
+          await sandbox.kill().catch(() => {});
+        }
       }
     }
   }
 }
 
 /**
- * Silently spins up an isolated E2B sandbox, uploads ONLY the explicitly requested files,
- * executes editing commands, extracts only the resulting output file, and kills the sandbox.
+ * Runs a sandboxed media job that produces one or more rendered files (such as video segment splits or concats),
+ * staging only required inputs, keeping warm sandboxes idle up to 1 hour (within 24h session cap),
+ * retrying transient sandbox failures until they succeed, and cleaning temporary job media between runs.
+ */
+export async function runMultiOutputTaskInE2B(
+  request: RunMultiOutputTaskInE2BRequest,
+  createImpl: CreateSandboxHandleFn = defaultCreateSandbox
+): Promise<RunMultiOutputTaskInE2BResult> {
+  const logs: string[] = [];
+  const log = (line: string) => logs.push(`[${new Date().toISOString()}] ${line}`);
+
+  const config = getE2BConfig();
+  if (!config.configured || !config.apiKey) {
+    return {
+      success: false,
+      usedSandbox: false,
+      outputLocalPaths: [],
+      stagedRemotePaths: [],
+      errorCode: "missing_api_key",
+      error: "E2B is unavailable. Configure E2B_API_KEY and enable E2B on the media backend.",
+      logs,
+    };
+  }
+
+  for (const item of request.inputs) {
+    if (item.localPath && !existsSync(item.localPath)) {
+      const error = `Required input file does not exist: ${basename(item.localPath)}`;
+      log(error);
+      return {
+        success: false,
+        usedSandbox: false,
+        outputLocalPaths: [],
+        stagedRemotePaths: [],
+        errorCode: "missing_input",
+        error,
+        logs,
+      };
+    }
+  }
+
+  const template = request.template?.trim() || config.defaultTemplate;
+  const timeoutMs = normalizeE2BTimeoutMs(request.timeoutMs, config.defaultTimeoutMs);
+  const requestTimeoutMs = config.requestTimeoutMs;
+  const isTestEnv = process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test";
+  const useIdlePool =
+    request.keepIdle === true ||
+    (config.keepIdle && !isTestEnv && createImpl === defaultCreateSandbox);
+
+  let lastResult: (RunMultiOutputTaskInE2BResult & { retryable?: boolean }) | null = null;
+  for (let attempt = 1; attempt <= MAX_E2B_TASK_ATTEMPTS; attempt++) {
+    const res = await executeSingleSandboxAttempt({
+      request,
+      config,
+      template,
+      timeoutMs,
+      requestTimeoutMs,
+      useIdlePool,
+      createImpl,
+      log,
+    });
+    lastResult = res;
+    if (res.success || !res.retryable || attempt === MAX_E2B_TASK_ATTEMPTS) {
+      break;
+    }
+    const backoffMs = 600 * attempt;
+    log(`Retrying E2B sandbox task (attempt ${attempt + 1}/${MAX_E2B_TASK_ATTEMPTS}) in ${backoffMs}ms...`);
+    await new Promise((resolve) => setTimeout(resolve, backoffMs));
+  }
+
+  const { retryable: _ignored, ...finalResult } = lastResult!;
+  return {
+    ...finalResult,
+    logs,
+  };
+}
+
+/**
+ * Runs an isolated E2B media task, uploading only explicitly requested files,
+ * executing editing commands, downloading the resulting output, and returning cleanly.
  */
 export async function runMediaTaskInE2B(
   request: RunMediaTaskInE2BRequest,
@@ -376,6 +791,9 @@ export async function runMediaTaskInE2B(
       outputs: [{ remotePath: request.outputRemotePath, localPath: request.outputLocalPath }],
       template: request.template,
       timeoutMs: request.timeoutMs,
+      cpuCount: request.cpuCount,
+      memoryMB: request.memoryMB,
+      keepIdle: request.keepIdle,
       cwd: request.cwd,
     },
     createImpl

@@ -156,16 +156,16 @@ function GeminiEmptyState() {
 						variant="outline"
 						size="sm"
 						aria-disabled="true"
-						className="h-auto max-w-full rounded-full border-amber-500/40 bg-amber-500/10 py-1 whitespace-normal text-center opacity-85 hover:bg-amber-500/15"
+						className="h-auto max-w-full rounded-full border-border bg-card py-1 whitespace-normal text-center text-muted-foreground hover:bg-muted/60 hover:text-foreground"
 						onClick={startPicking}
 					>
 						<HugeiconsIcon icon={CursorMagicSelection02Icon} data-icon="inline-start" />
 						<span>Pick something in the preview to edit</span>
 						<Badge
-							variant="outline"
-							className="ml-1 border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+							variant="secondary"
+							className="ml-1 border border-border/70 bg-muted text-[10px] font-medium text-muted-foreground"
 						>
-							Under construction
+							Soon
 						</Badge>
 					</Button>
 					{SUGGESTIONS.map((suggestion) => (
@@ -207,8 +207,8 @@ const UserTurn = memo(function UserTurn({
 					</div>
 				)}
 				{message.text && (
-					<Bubble align="end" variant="muted">
-						<BubbleContent className="text-sm/relaxed whitespace-pre-wrap">
+					<Bubble align="end" variant="secondary" className="max-w-[82%]">
+						<BubbleContent className="rounded-2xl border border-border/60 bg-secondary px-3.5 py-2 text-sm/relaxed text-secondary-foreground whitespace-pre-wrap">
 							{message.text}
 						</BubbleContent>
 					</Bubble>
@@ -237,27 +237,27 @@ const ModelTurn = memo(function ModelTurn({
 			<MessageContent className={isFullpage ? "gap-3 text-[0.94rem]/relaxed" : "gap-2.5 text-sm/relaxed"}>
 				{isFullpage && (
 					<div className="flex items-center gap-2 text-xs font-medium text-foreground/85">
-						<span className="flex size-6 items-center justify-center rounded-full border border-primary/30 bg-primary/10 text-primary">
+						<span className="flex size-6 items-center justify-center rounded-full border border-border bg-muted text-foreground">
 							<HugeiconsIcon icon={GoogleGeminiIcon} className="size-3.5" />
 						</span>
-						<span>Simple Cut AI</span>
+						<span>Simple Cut</span>
 					</div>
 				)}
 				{message.edit && <GeminiEditCard message={message} />}
 				{isActive && message.liveProgress && !message.transform && (
-					<div className="rounded-xl border border-sky-500/30 bg-sky-500/5 p-3 text-xs shadow-xs">
+					<div className="rounded-xl border border-border bg-card p-3.5 text-xs">
 						<div className="flex items-center justify-between gap-2">
 							<div className="flex min-w-0 items-center gap-2 font-medium text-foreground">
 								<HugeiconsIcon
 									icon={Loading03Icon}
-									className="size-3.5 shrink-0 animate-spin text-sky-400"
+									className="size-3.5 shrink-0 animate-spin text-foreground/75"
 								/>
-								<span className="truncate">{message.liveProgress.step}</span>
+								<span className="truncate tracking-tight">{message.liveProgress.step}</span>
 							</div>
 							{typeof message.liveProgress.current === "number" &&
 								typeof message.liveProgress.total === "number" &&
 								message.liveProgress.total > 0 && (
-									<span className="shrink-0 font-mono text-[0.68rem] text-sky-400">
+									<span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
 										{Math.min(
 											100,
 											Math.round(
@@ -269,16 +269,16 @@ const ModelTurn = memo(function ModelTurn({
 								)}
 						</div>
 						{message.liveProgress.detail && (
-							<p className="mt-1 text-[0.7rem] text-muted-foreground">
+							<p className="mt-1 text-[11px] text-muted-foreground">
 								{message.liveProgress.detail}
 							</p>
 						)}
 						{typeof message.liveProgress.current === "number" &&
 							typeof message.liveProgress.total === "number" &&
 							message.liveProgress.total > 0 && (
-								<div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-border/60">
+								<div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-muted">
 									<div
-										className="h-full rounded-full bg-sky-400 transition-all duration-300"
+										className="h-full rounded-full bg-foreground/85 transition-all duration-300"
 										style={{
 											width: `${Math.min(
 												100,
@@ -296,25 +296,25 @@ const ModelTurn = memo(function ModelTurn({
 								</div>
 							)}
 						{message.liveProgress.updates.length > 1 && (
-							<div className="mt-2 space-y-0.5 border-t border-border/50 pt-1.5 text-[0.68rem] text-muted-foreground">
+							<div className="mt-2.5 space-y-1 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
 								{message.liveProgress.updates.slice(0, -1).map((item, idx) => (
 									<div key={idx} className="flex items-center gap-1.5">
 										<HugeiconsIcon
 											icon={Tick02Icon}
-											className="size-3 shrink-0 text-emerald-500"
+											className="size-3 shrink-0 text-foreground/70"
 										/>
 										<span className="truncate">{item}</span>
 									</div>
 								))}
 							</div>
 						)}
-						<div className="mt-2 flex items-center justify-between gap-2 border-t border-border/50 pt-1.5 text-[0.68rem] text-muted-foreground">
+						<div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
 							<span>
 								Running on server — keeps going even if you close this tab
 							</span>
 							<Button
 								type="button"
-								variant="ghost"
+								variant="outline"
 								size="sm"
 								onClick={() => {
 									if (message.editJobId) {
@@ -323,7 +323,7 @@ const ModelTurn = memo(function ModelTurn({
 										stopGenerating();
 									}
 								}}
-								className="h-6 shrink-0 px-2 text-[0.68rem] text-destructive hover:bg-destructive/10 hover:text-destructive"
+								className="h-6 shrink-0 border-border/80 px-2.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
 							>
 								Stop
 							</Button>
@@ -333,27 +333,29 @@ const ModelTurn = memo(function ModelTurn({
 				{message.transform && <GeminiTransformCard transform={message.transform} />}
 
 				{(isThinking || message.thoughts || message.processingSteps > 0) && (
-					<Trace>
-						<ReasoningLine
-							text={message.thoughts}
-							isRunning={isThinking}
-							seconds={message.thoughtSeconds}
-						/>
-						{message.processingSteps > 0 && (
-							<TraceLine status={isThinking ? "running" : undefined}>
-								<TraceIcon>
-									<HugeiconsIcon icon={Video01Icon} />
-								</TraceIcon>
-								<TraceTitle>
-									{isThinking ? "Exploring the video" : "Explored the video"}
-								</TraceTitle>
-								<TraceDescription>
-									{message.processingSteps}{" "}
-									{message.processingSteps === 1 ? "step" : "steps"}
-								</TraceDescription>
-							</TraceLine>
-						)}
-					</Trace>
+					<div className="rounded-xl border border-border/80 bg-muted/35 p-2.5">
+						<Trace className="gap-2">
+							<ReasoningLine
+								text={message.thoughts}
+								isRunning={isThinking}
+								seconds={message.thoughtSeconds}
+							/>
+							{message.processingSteps > 0 && (
+								<TraceLine status={isThinking ? "running" : undefined} className="px-0.5 text-[11px]">
+									<TraceIcon>
+										<HugeiconsIcon icon={Video01Icon} />
+									</TraceIcon>
+									<TraceTitle>
+										{isThinking ? "Analyzing video" : "Analyzed video"}
+									</TraceTitle>
+									<TraceDescription className="font-mono text-[10px]">
+										{message.processingSteps}{" "}
+										{message.processingSteps === 1 ? "step" : "steps"}
+									</TraceDescription>
+								</TraceLine>
+							)}
+						</Trace>
+					</div>
 				)}
 
 				{message.text && !message.edit && (
@@ -361,11 +363,9 @@ const ModelTurn = memo(function ModelTurn({
 				)}
 
 				{message.status === "error" && (
-					<Bubble variant="destructive">
-						<BubbleContent className="text-sm/relaxed">
-							{message.error ?? "Something went wrong."}
-						</BubbleContent>
-					</Bubble>
+					<div className="rounded-xl border border-border bg-muted/40 px-3.5 py-2.5 text-xs/relaxed text-foreground">
+						{message.error ?? "Something went wrong."}
+					</div>
 				)}
 
 				{message.status === "stopped" && (
@@ -448,16 +448,20 @@ function ReasoningLine({
 	if (!isRunning && !text) return null;
 
 	const line = (
-		<TraceLine status={isRunning ? "running" : undefined}>
-			<TraceIcon>
+		<TraceLine status={isRunning ? "running" : undefined} className="w-full">
+			<TraceIcon className="text-foreground/75">
 				<HugeiconsIcon
 					icon={isRunning ? Loading03Icon : BrainIcon}
 					className={isRunning ? "animate-spin" : undefined}
 				/>
 			</TraceIcon>
-			<TraceTitle>{isRunning ? "Thinking" : "Thought"}</TraceTitle>
+			<TraceTitle className="font-medium text-foreground/90">
+				{isRunning ? "Thinking" : "Thought"}
+			</TraceTitle>
 			{!isRunning && seconds !== undefined && (
-				<TraceDescription>{seconds}s</TraceDescription>
+				<TraceDescription className="rounded bg-background/70 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+					{seconds}s
+				</TraceDescription>
 			)}
 		</TraceLine>
 	);
@@ -466,13 +470,17 @@ function ReasoningLine({
 
 	return (
 		<TraceCollapsible open={open ?? isRunning} onOpenChange={setOpen}>
-			<TraceCollapsibleTrigger>{line}</TraceCollapsibleTrigger>
+			<TraceCollapsibleTrigger className="w-full justify-between px-0.5 py-0.5">
+				{line}
+			</TraceCollapsibleTrigger>
 			<TraceCollapsibleContent>
-				<GeminiMarkdown
-					text={text}
-					isStreaming={isRunning}
-					className="text-xs/relaxed text-muted-foreground"
-				/>
+				<div className="max-h-60 overflow-y-auto scrollbar-thin pr-1">
+					<GeminiMarkdown
+						text={text}
+						isStreaming={isRunning}
+						className="text-xs/relaxed text-muted-foreground"
+					/>
+				</div>
 			</TraceCollapsibleContent>
 		</TraceCollapsible>
 	);

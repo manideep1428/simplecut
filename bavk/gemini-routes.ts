@@ -93,7 +93,7 @@ const AUDIO_UPLOAD_DIR = join(UPLOAD_ROOT, "audio");
 const IMAGE_UPLOAD_DIR = join(UPLOAD_ROOT, "image");
 const MAX_INLINE_MEDIA_BYTES = 18 * 1024 * 1024;
 const MAX_TOOL_ROUNDS = 4;
-const BACKGROUND_EDIT_TIMEOUT_MS = 20 * 60 * 1000;
+const BACKGROUND_EDIT_TIMEOUT_MS = 60 * 60 * 1000;
 
 export interface BackgroundEditJobRecord {
   jobId: string;

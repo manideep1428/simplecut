@@ -166,86 +166,68 @@ export function GeminiTransformCard({
 						? SparklesIcon
 						: Video01Icon;
 
-	const iconColor = isCaption
-		? "size-4 text-amber-500"
+	const iconColor = "size-4 text-foreground/80";
+
+	const badgeLabel = isCaption
+		? "Captions"
 		: isMusic
-			? "size-4 text-indigo-400"
+			? "Audio · 192kbps"
 			: isRemoveAudio
-				? "size-4 text-rose-400"
+				? "Muted"
 				: isVeo
-					? "size-4 text-sky-400"
+					? "AI Video"
 					: isFaceswap
-						? "size-4 text-purple-500"
-						: "size-4 text-emerald-500";
+						? "Face Swap"
+						: isVideoEffects
+							? "Effects"
+							: "Rendered";
 
 	const details = transform.details as Record<string, any> | undefined;
 
 	return (
-		<div className="w-full min-w-0 overflow-hidden rounded-xl border border-border bg-card p-3.5 shadow-xs">
+		<div className="w-full min-w-0 overflow-hidden rounded-xl border border-border bg-card p-3.5">
 			<div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2.5">
 				<div className="flex min-w-0 items-center gap-2">
 					<HugeiconsIcon icon={icon} className={`${iconColor} shrink-0`} />
-					<span className="truncate text-xs font-semibold">{title}</span>
+					<span className="truncate text-xs font-semibold tracking-tight text-foreground">{title}</span>
 				</div>
 				<div className="shrink-0">
-					{isCaption ? (
-						<Badge className="border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-300">
-							📝 AI Audio • Editable
-						</Badge>
-					) : isMusic ? (
-						<Badge className="border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300">
-							🎵 AI Music • 192kbps
-						</Badge>
-					) : isRemoveAudio ? (
-						<Badge className="border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300">
-							🔇 Audio Stripped • Silent
-						</Badge>
-					) : isVeo ? (
-						<Badge className="border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-300">
-							🎬 AI Video
-						</Badge>
-					) : isFaceswap ? (
-						<Badge className="border-purple-500/30 bg-purple-500/10 text-purple-600 dark:text-purple-300">
-							🎭 Face Swap Active
-						</Badge>
-					) : isVideoEffects ? (
-						<Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300">
-							Effects Rendered
-						</Badge>
-					) : (
-						<Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300">
-							Rendered Output
-						</Badge>
-					)}
+					<Badge
+						variant="outline"
+						className="border-border bg-muted/60 font-mono text-[10px] font-medium tracking-wide text-muted-foreground"
+					>
+						{badgeLabel}
+					</Badge>
 				</div>
 			</div>
 
-			<div className="mt-2 text-xs text-muted-foreground">
+			<div className="mt-2.5 text-xs text-muted-foreground">
 				{transform.status === "error" ? (
-					<div className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-destructive">
+					<div className="rounded-lg border border-border bg-muted/40 px-3 py-2 text-foreground">
 						{transform.message}
 					</div>
 				) : (
-					<p>{transform.message}</p>
+					<p className="text-foreground/90 leading-relaxed">{transform.message}</p>
 				)}
 				{isVeo &&
 					transform.status !== "error" &&
 					(transform.durationSeconds || transform.segmentsProcessed) && (
-						<div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[0.65rem] text-sky-400/90">
+						<div className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-muted-foreground">
 							{transform.durationSeconds && (
-								<span>Duration: {Math.round(transform.durationSeconds)}s</span>
+								<span className="rounded-md border border-border/70 bg-muted/50 px-2 py-0.5">
+									{Math.round(transform.durationSeconds)}s
+								</span>
 							)}
 							{transform.segmentsProcessed && transform.segmentsProcessed > 1 && (
-								<>
-									<span>•</span>
-									<span>{transform.segmentsProcessed} merged segments</span>
-								</>
+								<span className="rounded-md border border-border/70 bg-muted/50 px-2 py-0.5">
+									{transform.segmentsProcessed} segments
+								</span>
 							)}
 						</div>
 					)}
 				{transform.reasoning && (
-					<p className="mt-1 text-[0.7rem] text-foreground/80 italic">
-						💡 <strong>Agent Decision:</strong> {transform.reasoning}
+					<p className="mt-2 border-l-2 border-border pl-2.5 text-[11px] text-muted-foreground">
+						{transform.reasoning}
 					</p>
 				)}
 				{transform.jobId && (
@@ -306,7 +288,7 @@ export function GeminiTransformCard({
 								variant="default"
 								size="sm"
 								onClick={handleApplyToTimeline}
-								className="h-7 text-xs bg-amber-600 hover:bg-amber-700 text-white"
+								className="h-7 text-xs"
 							>
 								<HugeiconsIcon icon={SparklesIcon} className="mr-1 size-3.5" />
 								{applied ? "Re-apply to Timeline" : "Add to Timeline"}
@@ -337,7 +319,7 @@ export function GeminiTransformCard({
 
 			{/* Interactive Openverse Sound Effects Card */}
 			{isSoundEffects && (transform.soundEffects?.length ?? 0) > 0 && (
-				<div className="mt-3 space-y-2 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3">
+				<div className="mt-3 space-y-2 rounded-lg border border-border/80 bg-muted/25 p-3">
 					<div className="flex items-center justify-between text-[0.7rem] font-medium text-foreground">
 						<span>
 							Openverse Sound Effects{transform.query ? ` · "${transform.query}"` : ""}
@@ -401,25 +383,25 @@ export function GeminiTransformCard({
 
 			{/* Interactive Music Player Card */}
 			{isMusic && (
-				<div className="mt-3 space-y-2 rounded-lg border border-indigo-500/20 bg-indigo-500/5 p-3">
+				<div className="mt-3 space-y-2 rounded-lg border border-border/80 bg-muted/25 p-3">
 					<div className="flex flex-wrap items-center gap-1.5">
 						{transform.genre && (
-							<span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[0.65rem] font-medium text-indigo-400 capitalize">
-								Genre: {transform.genre}
+							<span className="rounded-md border border-border/70 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground/85 capitalize">
+								{transform.genre}
 							</span>
 						)}
 						{transform.mood && (
-							<span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[0.65rem] font-medium text-indigo-400 capitalize">
-								Mood: {transform.mood}
+							<span className="rounded-md border border-border/70 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground/85 capitalize">
+								{transform.mood}
 							</span>
 						)}
 						{transform.tempo && (
-							<span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[0.65rem] font-medium text-indigo-400">
+							<span className="rounded-md border border-border/70 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground/85">
 								{transform.tempo} BPM
 							</span>
 						)}
 						{transform.durationSeconds && (
-							<span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[0.65rem] font-medium text-indigo-400">
+							<span className="rounded-md border border-border/70 bg-muted/60 px-2 py-0.5 font-mono text-[11px] font-medium text-foreground/85">
 								{transform.durationSeconds}s
 							</span>
 						)}
@@ -437,7 +419,7 @@ export function GeminiTransformCard({
 							variant="default"
 							size="sm"
 							onClick={handleApplyMusicToTimeline}
-							className="h-7 text-xs bg-indigo-600 hover:bg-indigo-700 text-white"
+							className="h-7 text-xs"
 						>
 							<HugeiconsIcon icon={SparklesIcon} className="mr-1 size-3.5" />
 							{musicApplied ? "Re-add to Timeline" : "Add to Timeline"}
@@ -467,21 +449,21 @@ export function GeminiTransformCard({
 			)}
 
 			{transform.videoUrl && transform.status !== "error" && (
-				<div className="mt-2.5 overflow-hidden rounded-lg border border-border bg-black">
+				<div className="mt-2.5 overflow-hidden rounded-lg border border-border bg-zinc-950">
 					{isFaceswap && (
-						<div className="bg-purple-950/40 px-2.5 py-1 text-[0.65rem] font-medium text-purple-300 flex items-center justify-between border-b border-purple-900/30">
+						<div className="flex items-center justify-between border-b border-border/70 bg-muted/40 px-3 py-1.5 text-[11px] font-medium text-foreground/85">
 							<span>Human-Depth Masked Video</span>
-							<span className="text-[0.6rem] text-purple-400">Depth Masking</span>
+							<span className="font-mono text-[10px] text-muted-foreground">Depth Masking</span>
 						</div>
 					)}
 					{isRemoveAudio && (
-						<div className="bg-rose-950/40 px-2.5 py-1 text-[0.65rem] font-medium text-rose-300 flex items-center justify-between border-b border-rose-900/30">
+						<div className="flex items-center justify-between border-b border-border/70 bg-muted/40 px-3 py-1.5 text-[11px] font-medium text-foreground/85">
 							<span>Silent Video (Audio Stripped)</span>
-							<span className="text-[0.6rem] text-rose-400">Lossless Stream Copy</span>
+							<span className="font-mono text-[10px] text-muted-foreground">Stream Copy</span>
 						</div>
 					)}
 					{playbackError ? (
-						<div className="p-3 text-xs text-rose-300">{playbackError}</div>
+						<div className="p-3 text-xs text-muted-foreground">{playbackError}</div>
 					) : (
 						<video
 							key={transform.videoUrl}
@@ -527,7 +509,7 @@ export function GeminiTransformCard({
 						<HugeiconsIcon icon={showLogs ? ArrowUp01Icon : ArrowDown01Icon} className="size-3" />
 					</button>
 					{showLogs && (
-						<div className="mt-1.5 max-h-36 overflow-y-auto rounded bg-black/60 p-2 font-mono text-[0.62rem] text-emerald-400/90 space-y-0.5">
+						<div className="mt-1.5 max-h-36 overflow-y-auto rounded-lg border border-border/70 bg-muted/35 p-2.5 font-mono text-[11px] text-foreground/80 space-y-0.5">
 							{transform.logs.map((log, idx) => (
 								<div key={idx} className="whitespace-pre-wrap [overflow-wrap:anywhere]">{log}</div>
 							))}

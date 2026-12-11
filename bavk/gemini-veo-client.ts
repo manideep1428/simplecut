@@ -32,7 +32,7 @@ export type VeoTask =
   | "reference_to_video"
   | "text_to_video";
 
-const DEFAULT_OMNI_TIMEOUT_MS = 180_000;
+const DEFAULT_OMNI_TIMEOUT_MS = 600_000;
 const MAX_INLINE_OMNI_VIDEO_BYTES = 18 * 1024 * 1024;
 const MAX_INLINE_OMNI_IMAGE_BYTES = 10 * 1024 * 1024;
 
@@ -871,14 +871,15 @@ async function runOmniFfmpegInE2B(args: string[], factory?: CreateSandboxHandleF
   const remoteArgs = args.map((arg, index) => {
     if (index === args.length - 1) return remoteOutput;
     if (args[index - 1] !== "-i") return arg;
-    const remotePath = "/workspace/in/input_" + inputs.length;
+    const ext = extname(arg) || ".mp4";
+    const remotePath = "/workspace/in/input_" + inputs.length + ext;
     inputs.push({ localPath: arg, remotePath });
     return remotePath;
   });
   const result = await runMediaTaskInE2B({
     inputs,
     requiresFfmpeg: true,
-    commands: ["ffmpeg -nostdin -v error -y " + remoteArgs.map(quoteSandboxArg).join(" ")],
+    commands: ["ffmpeg -nostdin -v error -y -threads 0 " + remoteArgs.map(quoteSandboxArg).join(" ")],
     outputRemotePath: remoteOutput,
     outputLocalPath: args.at(-1)!,
   }, factory);
@@ -955,7 +956,7 @@ async function splitSourceVideoSegments({
   if (allowSandbox) {
     const commands = plan.map((seg) => {
       const audioArgs = hasAudio ? "-c:a aac -b:a 128k" : "-an";
-      return `ffmpeg -y -ss ${seg.startSeconds} -i /workspace/in/source.mp4 -t ${seg.durationSeconds} -c:v libx264 -preset veryfast -crf 21 -pix_fmt yuv420p ${audioArgs} -movflags +faststart /workspace/out/src_seg_${seg.index}.mp4`;
+      return `ffmpeg -y -threads 0 -ss ${seg.startSeconds} -i /workspace/in/source.mp4 -t ${seg.durationSeconds} -c:v libx264 -preset veryfast -crf 21 -pix_fmt yuv420p ${audioArgs} -movflags +faststart /workspace/out/src_seg_${seg.index}.mp4`;
     });
     const sandboxResult = await runMultiOutputTaskInE2B(
       {
@@ -1247,7 +1248,7 @@ async function combineSegmentsToDestination({
   }
   filterParts.push(`${concatPairs.join("")}concat=n=${segmentPaths.length}:v=1:a=1[outv][outa]`);
   args.push(
-    "-filter_complex_threads", "2",
+    "-threads", "0",
     "-filter_complex", filterParts.join(";"),
     "-map", "[outv]", "-map", "[outa]",
     "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",

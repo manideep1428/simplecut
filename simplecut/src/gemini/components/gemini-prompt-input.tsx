@@ -219,7 +219,7 @@ export function GeminiPromptInput({
 							aria-disabled="true"
 							aria-label="Cursor Agent Mode (A) - Under Construction"
 							title="Cursor Agent Mode (A) is currently under construction"
-							className="h-8 max-w-full shrink-0 gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 text-xs font-medium text-amber-800 hover:bg-amber-500/15 dark:text-amber-300"
+							className="h-8 max-w-full shrink-0 gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
 							onClick={toggleCursorAgentMode}
 						>
 							<span className="text-[0.75rem] font-black tracking-tight leading-none font-mono">
