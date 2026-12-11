@@ -6,6 +6,7 @@ import {
 	canStartStyleAnalysis,
 	extractUserSkillForChat,
 	formatBytes,
+	isOnboardingComplete,
 	isSupportedOnboardingVideoFile,
 	validateCandidateVideoFiles,
 } from "../style-onboarding";
@@ -105,5 +106,22 @@ describe("style-onboarding client helpers", () => {
 			triggers: ["fast", "shorts"],
 			styleProfile: inactiveSkill.styleProfile,
 		});
+	});
+
+	it("requires completed status and at least one saved skill to pass onboarding gate", () => {
+		expect(isOnboardingComplete(null)).toBe(false);
+		expect(isOnboardingComplete(undefined)).toBe(false);
+		expect(isOnboardingComplete({ status: "pending", skillsCount: 0 })).toBe(
+			false,
+		);
+		expect(isOnboardingComplete({ status: "skipped", skillsCount: 0 })).toBe(
+			false,
+		);
+		expect(isOnboardingComplete({ status: "completed", skillsCount: 0 })).toBe(
+			false,
+		);
+		expect(isOnboardingComplete({ status: "completed", skillsCount: 1 })).toBe(
+			true,
+		);
 	});
 });

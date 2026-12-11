@@ -46,6 +46,7 @@ import {
 	canStartStyleAnalysis,
 	formatBytes,
 	formatDurationCompact,
+	isOnboardingComplete,
 	uploadOnboardingVideo,
 	validateCandidateVideoFiles,
 } from "@/lib/style-onboarding";
@@ -240,7 +241,6 @@ export function StyleOnboardingStudio() {
 	);
 
 	const saveGeneratedSkill = useMutation(api.userSkills.saveGeneratedSkill);
-	const skipOnboardingMutation = useMutation(api.userSkills.skipOnboarding);
 	const setActiveSkillMutation = useMutation(api.userSkills.setActiveSkill);
 	const deleteMySkillMutation = useMutation(api.userSkills.deleteMySkill);
 
@@ -267,7 +267,6 @@ export function StyleOnboardingStudio() {
 	const [editingSkillId, setEditingSkillId] = useState<string | undefined>();
 	const [triggersInput, setTriggersInput] = useState("");
 	const [isSaving, setIsSaving] = useState(false);
-	const [isSkipping, setIsSkipping] = useState(false);
 
 	useEffect(() => {
 		const urls = previewUrlsRef.current;
@@ -457,26 +456,12 @@ export function StyleOnboardingStudio() {
 			toast.success(
 				`Saved "${draft.name}" privately to your account & enabled it in your AI chats.`,
 			);
-			router.push("/projects");
+			router.replace("/projects");
 		} catch (err) {
 			const msg = err instanceof Error ? err.message : "Failed to save skill.";
 			toast.error(msg);
 		} finally {
 			setIsSaving(false);
-		}
-	};
-
-	const handleSkipForNow = async () => {
-		setIsSkipping(true);
-		try {
-			await skipOnboardingMutation({});
-			router.push("/projects");
-		} catch (err) {
-			const msg =
-				err instanceof Error ? err.message : "Could not skip onboarding.";
-			toast.error(msg);
-		} finally {
-			setIsSkipping(false);
 		}
 	};
 
@@ -496,20 +481,25 @@ export function StyleOnboardingStudio() {
 	};
 
 	const savedSkills = (onboardingState?.skills ?? []) as UserStyleSkillRecord[];
+	const hasCompletedOnboarding = isOnboardingComplete(onboardingState);
 
 	return (
 		<div className="bg-background min-h-screen">
 			<header className="border-border/60 bg-background/85 sticky top-0 z-20 border-b backdrop-blur-md">
 				<div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-8">
 					<div className="flex items-center gap-4">
-						<Link
-							href="/projects"
-							className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5 text-xs font-medium transition-colors"
-						>
-							<ArrowLeft className="size-3.5" />
-							<span className="hidden sm:inline">Projects</span>
-						</Link>
-						<div className="bg-border/70 h-4 w-px" />
+						{hasCompletedOnboarding && (
+							<>
+								<Link
+									href="/projects"
+									className="text-muted-foreground hover:text-foreground inline-flex items-center gap-1.5 text-xs font-medium transition-colors"
+								>
+									<ArrowLeft className="size-3.5" />
+									<span className="hidden sm:inline">Projects</span>
+								</Link>
+								<div className="bg-border/70 h-4 w-px" />
+							</>
+						)}
 						<Link href="/" className="flex items-center gap-2">
 							<SimpleCutWordmark />
 						</Link>
@@ -521,17 +511,10 @@ export function StyleOnboardingStudio() {
 							className="border-primary/30 bg-primary/5 text-primary hidden gap-1.5 px-2.5 py-1 text-[11px] sm:inline-flex"
 						>
 							<Lock className="size-3" />
-							Private to your account
+							{hasCompletedOnboarding
+								? "Private to your account"
+								: "Required to unlock workspace"}
 						</Badge>
-						<Button
-							variant="ghost"
-							size="sm"
-							onClick={handleSkipForNow}
-							disabled={isSkipping || step === "analyzing"}
-							className="text-muted-foreground text-xs"
-						>
-							{isSkipping ? "Skipping..." : "Skip for now"}
-						</Button>
 						<ThemeToggle />
 						<UserAccountMenu />
 					</div>

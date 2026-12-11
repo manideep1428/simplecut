@@ -175,6 +175,17 @@ export function canStartStyleAnalysis(uploadedCount: number): boolean {
 	);
 }
 
+export function isOnboardingComplete(
+	state: { status?: string; skillsCount?: number } | null | undefined,
+): boolean {
+	return Boolean(
+		state &&
+			state.status === "completed" &&
+			typeof state.skillsCount === "number" &&
+			state.skillsCount > 0,
+	);
+}
+
 export function extractUserSkillForChat(
 	skill: UserStyleSkillRecord | null | undefined,
 ): ChatPersonalSkillPayload | undefined {

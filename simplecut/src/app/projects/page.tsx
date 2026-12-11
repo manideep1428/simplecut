@@ -1,8 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useConvexAuth, useQuery } from "convex/react";
 import { ArrowRight, LayoutPanelTop, Lock, Sparkles } from "lucide-react";
@@ -11,6 +9,7 @@ import { SimpleCutWordmark } from "@/components/simple-cut-logo";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { UserAccountMenu } from "@/components/auth/user-account-menu";
 import { RequireAuthGate } from "@/components/auth/require-auth-gate";
+import { RequireOnboardingGate } from "@/components/onboarding/require-onboarding-gate";
 import { NewProjectButton } from "@/project/components/new-project-dialog";
 import { Button } from "@/components/editor-ui/button";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -31,13 +30,14 @@ export default function ProjectsPage() {
 			title="Dashboard locked"
 			description="Sign in with WorkOS to browse your saved projects, manage Bunny cloud media, or create a new project."
 		>
-			<AuthenticatedDashboard />
+			<RequireOnboardingGate>
+				<AuthenticatedDashboard />
+			</RequireOnboardingGate>
 		</RequireAuthGate>
 	);
 }
 
 function AuthenticatedDashboard() {
-	const router = useRouter();
 	const { user } = useAuth();
 	const { isAuthenticated } = useConvexAuth();
 	const onboardingState = useQuery(
@@ -49,33 +49,10 @@ function AuthenticatedDashboard() {
 	const setWorkspaceMode = useWorkspaceStore((state) => state.setWorkspaceMode);
 	const projectCount = useEditor((e) => e.project.getSavedProjects().length);
 
-	useEffect(() => {
-		if (
-			onboardingState?.status === "pending" &&
-			onboardingState.skillsCount === 0
-		) {
-			router.replace("/onboarding");
-		}
-	}, [onboardingState?.status, onboardingState?.skillsCount, router]);
-
 	const displayName =
 		[user?.firstName, user?.lastName].filter(Boolean).join(" ").trim() ||
 		user?.email?.split("@")[0] ||
 		"Creator";
-
-	if (
-		onboardingState?.status === "pending" &&
-		onboardingState.skillsCount === 0
-	) {
-		return (
-			<div className="bg-background flex min-h-screen items-center justify-center px-4">
-				<div className="border-border/70 bg-card/60 flex items-center gap-3 rounded-2xl border px-5 py-4 text-sm">
-					<Sparkles className="text-primary size-4 animate-pulse" />
-					<span>Preparing your editing style onboarding...</span>
-				</div>
-			</div>
-		);
-	}
 
 	return (
 		<div className="bg-background min-h-screen">

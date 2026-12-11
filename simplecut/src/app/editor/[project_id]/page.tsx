@@ -2,6 +2,7 @@
 
 import { useParams, useSearchParams } from "next/navigation";
 import { RequireAuthGate } from "@/components/auth/require-auth-gate";
+import { RequireOnboardingGate } from "@/components/onboarding/require-onboarding-gate";
 import { isValidWorkspaceMode } from "@/lib/workspace-navigation";
 import {
 	ResizablePanelGroup,
@@ -79,7 +80,8 @@ function EditorPageContent() {
 			title="Editor access requires sign in"
 			description="Sign in with WorkOS to open this project, access its timeline, and manage its Bunny cloud media."
 		>
-			<MobileGate>
+			<RequireOnboardingGate>
+				<MobileGate>
 				<EditorProvider projectId={projectId}>
 					<GeminiChatProvider>
 						{activeMode === "chat" ? (
@@ -107,7 +109,8 @@ function EditorPageContent() {
 					</GeminiChatProvider>
 				</EditorProvider>
 			</MobileGate>
-		</RequireAuthGate>
+		</RequireOnboardingGate>
+	</RequireAuthGate>
 	);
 }
 
