@@ -1,0 +1,10 @@
+ultralytics
+transformers
+timm
+librosa
+soundfile
+scipy
+requests
+opencv-python
+pillow
+tqdm
