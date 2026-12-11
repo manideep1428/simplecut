@@ -212,6 +212,58 @@ const saveGeneratedUserSkillRef = makeFunctionReference<
   { skillId: string; ownerId: string }
 >("userSkills:saveGeneratedSkill");
 
+const startEditJobRef = makeFunctionReference<
+  "mutation",
+  {
+    jobId?: string;
+    projectId: string;
+    userMessageId: string;
+    modelMessageId: string;
+    prompt: string;
+    model?: string;
+    step?: string;
+  },
+  { jobId: string; ownerId: string }
+>("editJobs:startEditJob");
+
+const updateEditJobRef = makeFunctionReference<
+  "mutation",
+  {
+    jobId: string;
+    status?: "queued" | "running" | "completed" | "failed" | "stopped";
+    stage?: string;
+    step?: string;
+    detail?: string;
+    progress?: number;
+    thoughts?: string;
+    text?: string;
+    processingSteps?: number;
+    toolCallsJson?: string;
+    interactionId?: string;
+    usageJson?: string;
+    error?: string;
+  },
+  { jobId: string; stopped: boolean }
+>("editJobs:updateEditJob");
+
+const stopEditJobRef = makeFunctionReference<
+  "mutation",
+  { jobId: string },
+  { jobId: string; status: string }
+>("editJobs:stopEditJob");
+
+const getEditJobByIdRef = makeFunctionReference<
+  "query",
+  { jobId: string },
+  {
+    jobId: string;
+    ownerId: string;
+    projectId: string;
+    status: "queued" | "running" | "completed" | "failed" | "stopped";
+    stopRequestedByUser?: boolean;
+  } | null
+>("editJobs:getByJobId");
+
 export async function checkConvexConnection(): Promise<ConvexHealthInfo> {
   const url = getConvexUrl();
   const siteUrl = getConvexSiteUrl();
@@ -749,5 +801,88 @@ export async function convexSaveGeneratedUserSkill(
   } catch (err) {
     console.warn("[convex-sync] userSkills:saveGeneratedSkill failed:", err);
     return null;
+  }
+}
+
+export async function convexStartEditJob(
+  authToken: string | undefined,
+  args: {
+    jobId?: string;
+    projectId: string;
+    userMessageId: string;
+    modelMessageId: string;
+    prompt: string;
+    model?: string;
+    step?: string;
+  },
+): Promise<{ jobId: string; ownerId: string } | null> {
+  if (isConvexSyncDisabled() || !authToken?.trim()) return null;
+  const client = getBavkConvexClientForUser(authToken);
+  if (!client) return null;
+  try {
+    return await client.mutation(startEditJobRef, args);
+  } catch (err) {
+    console.warn("[convex-sync] editJobs:startEditJob failed:", err);
+    return null;
+  }
+}
+
+export async function convexUpdateEditJob(
+  authToken: string | undefined,
+  args: {
+    jobId: string;
+    status?: "queued" | "running" | "completed" | "failed" | "stopped";
+    stage?: string;
+    step?: string;
+    detail?: string;
+    progress?: number;
+    thoughts?: string;
+    text?: string;
+    processingSteps?: number;
+    toolCallsJson?: string;
+    interactionId?: string;
+    usageJson?: string;
+    error?: string;
+  },
+): Promise<{ jobId: string; stopped: boolean } | null> {
+  if (isConvexSyncDisabled() || !authToken?.trim()) return null;
+  const client = getBavkConvexClientForUser(authToken);
+  if (!client) return null;
+  try {
+    return await client.mutation(updateEditJobRef, args);
+  } catch (err) {
+    console.warn("[convex-sync] editJobs:updateEditJob failed:", err);
+    return null;
+  }
+}
+
+export async function convexStopEditJob(
+  authToken: string | undefined,
+  jobId: string,
+): Promise<boolean> {
+  if (isConvexSyncDisabled() || !authToken?.trim()) return false;
+  const client = getBavkConvexClientForUser(authToken);
+  if (!client) return false;
+  try {
+    await client.mutation(stopEditJobRef, { jobId });
+    return true;
+  } catch (err) {
+    console.warn("[convex-sync] editJobs:stopEditJob failed:", err);
+    return false;
+  }
+}
+
+export async function convexIsEditJobStopped(
+  authToken: string | undefined,
+  jobId: string,
+): Promise<boolean> {
+  if (isConvexSyncDisabled() || !authToken?.trim()) return false;
+  const client = getBavkConvexClientForUser(authToken);
+  if (!client) return false;
+  try {
+    const job = await client.query(getEditJobByIdRef, { jobId });
+    return Boolean(job?.stopRequestedByUser || job?.status === "stopped");
+  } catch {
+    return false;
   }
 }

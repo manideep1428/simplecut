@@ -47,7 +47,8 @@ import {
 	TraceLine,
 	TraceTitle,
 } from "@/components/ui/trace";
-import { retryLastTurn } from "@/gemini/chat-actions";
+import { retryLastTurn, stopGenerating } from "@/gemini/chat-actions";
+import { stopEditJobByUser } from "@/gemini/generation";
 import { startPicking } from "@/gemini/edit/run-edit";
 import {
 	useGeminiChatStore,
@@ -307,6 +308,26 @@ const ModelTurn = memo(function ModelTurn({
 								))}
 							</div>
 						)}
+						<div className="mt-2 flex items-center justify-between gap-2 border-t border-border/50 pt-1.5 text-[0.68rem] text-muted-foreground">
+							<span>
+								Running on server — keeps going even if you close this tab
+							</span>
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								onClick={() => {
+									if (message.editJobId) {
+										void stopEditJobByUser(message.editJobId);
+									} else {
+										stopGenerating();
+									}
+								}}
+								className="h-6 shrink-0 px-2 text-[0.68rem] text-destructive hover:bg-destructive/10 hover:text-destructive"
+							>
+								Stop
+							</Button>
+						</div>
 					</div>
 				)}
 				{message.transform && <GeminiTransformCard transform={message.transform} />}

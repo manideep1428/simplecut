@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
-import { useConvexAuth, useQuery } from "convex/react";
+import { useConvexAuth, useMutation, useQuery } from "convex/react";
+import { toast } from "sonner";
 import {
 	CheckCircle2,
 	FolderKanban,
@@ -10,11 +11,13 @@ import {
 	LogOut,
 	Settings,
 	Sparkles,
+	Square,
 	User as UserIcon,
 	AlertCircle,
 } from "lucide-react";
 import { api } from "@convex/_generated/api";
 import { toHumanOnboardingError } from "@/lib/style-onboarding";
+import { stopEditJobByUser } from "@/gemini/generation";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -39,6 +42,11 @@ export function UserAccountMenu() {
 		api.userSkills.getOnboardingState,
 		isConvexAuthenticated ? {} : "skip",
 	);
+	const editJobs = useQuery(
+		api.editJobs.listActiveOrRecent,
+		isConvexAuthenticated ? {} : "skip",
+	);
+	const stopEditJobMutation = useMutation(api.editJobs.stopEditJob);
 
 	if (loading) {
 		return (
@@ -69,12 +77,50 @@ export function UserAccountMenu() {
 
 	const isLearning =
 		latestJob?.status === "queued" || latestJob?.status === "running";
+	const activeEditJob =
+		(editJobs ?? []).find(
+			(job) => job.status === "queued" || job.status === "running",
+		) ?? null;
+	const hasAnyRunningJob = isLearning || Boolean(activeEditJob);
 	const isFailedJob =
 		latestJob?.status === "failed" && !onboardingState?.activeSkill;
 	const activeSkillName = onboardingState?.activeSkill?.name ?? null;
 
 	return (
 		<div className="flex items-center gap-1.5">
+			{activeEditJob && (
+				<div
+					data-testid="topbar-edit-job-pill"
+					className="border-sky-500/40 bg-sky-500/10 text-sky-500 hidden items-center gap-1.5 rounded-full border pl-2.5 pr-1 py-0.5 text-[11px] font-medium md:inline-flex"
+				>
+					<Link
+						href={`/editor/${encodeURIComponent(activeEditJob.projectId)}`}
+						title={activeEditJob.step}
+						className="inline-flex items-center gap-1.5 hover:underline"
+					>
+						<Loader2 className="size-3 animate-spin" />
+						<span>Editing {activeEditJob.progress}%</span>
+					</Link>
+					<button
+						type="button"
+						aria-label="Stop server edit job"
+						title="Stop editing job (only you can stop it)"
+						onClick={async () => {
+							try {
+								await stopEditJobByUser(activeEditJob.jobId);
+								await stopEditJobMutation({ jobId: activeEditJob.jobId }).catch(() => null);
+								toast.info("Stopped server editing job.");
+							} catch {
+								toast.error("Could not stop the edit job right now.");
+							}
+						}}
+						className="hover:bg-destructive/20 hover:text-destructive flex size-5 items-center justify-center rounded-full transition-colors cursor-pointer"
+					>
+						<Square className="size-2.5 fill-current" />
+					</button>
+				</div>
+			)}
+
 			{isLearning && latestJob && (
 				<Link
 					href="/settings?tab=personality"
@@ -96,7 +142,7 @@ export function UserAccountMenu() {
 						data-testid="user-account-menu"
 						className={cn(
 							"h-8 gap-2 rounded-full pl-1.5 pr-3 text-xs transition-colors",
-							isLearning && "border-primary/50",
+							hasAnyRunningJob && "border-primary/50",
 						)}
 					>
 						<span className="relative flex size-5 items-center justify-center rounded-full">
@@ -111,13 +157,13 @@ export function UserAccountMenu() {
 									{initials}
 								</span>
 							)}
-							{isLearning && (
+							{hasAnyRunningJob && (
 								<span
-									aria-label="Style learning in progress"
+									aria-label="Background job in progress"
 									className="border-background bg-primary absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full border-2 animate-pulse"
 								/>
 							)}
-							{isFailedJob && (
+							{!hasAnyRunningJob && isFailedJob && (
 								<span
 									aria-label="Style learning failed"
 									className="border-background bg-destructive absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full border-2"
@@ -147,6 +193,50 @@ export function UserAccountMenu() {
 							)}
 						</div>
 					</DropdownMenuLabel>
+
+					{activeEditJob && (
+						<>
+							<DropdownMenuSeparator />
+							<div className="bg-sky-500/5 border-sky-500/25 mx-1 my-1 rounded-lg border p-2.5 text-[11px]">
+								<div className="flex items-center justify-between gap-2 font-medium text-sky-500">
+									<span className="flex items-center gap-1.5">
+										<Loader2 className="size-3 animate-spin" />
+										Server Edit Job
+									</span>
+									<span className="tabular-nums">{activeEditJob.progress}%</span>
+								</div>
+								<Progress value={activeEditJob.progress} className="mt-1.5 h-1.5" />
+								<p className="text-muted-foreground mt-1.5 line-clamp-2">
+									{activeEditJob.step}
+								</p>
+								<div className="mt-2 flex items-center justify-between gap-2">
+									<Link
+										href={`/editor/${encodeURIComponent(activeEditJob.projectId)}`}
+										className="text-primary font-medium hover:underline"
+									>
+										Open Project
+									</Link>
+									<button
+										type="button"
+										onClick={async () => {
+											try {
+												await stopEditJobByUser(activeEditJob.jobId);
+												await stopEditJobMutation({ jobId: activeEditJob.jobId }).catch(
+													() => null,
+												);
+												toast.info("Stopped server editing job.");
+											} catch {
+												toast.error("Could not stop the edit job right now.");
+											}
+										}}
+										className="text-destructive hover:underline font-medium cursor-pointer"
+									>
+										Stop Job
+									</button>
+								</div>
+							</div>
+						</>
+					)}
 
 					{isLearning && latestJob && (
 						<>

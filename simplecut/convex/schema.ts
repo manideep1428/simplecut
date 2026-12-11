@@ -208,4 +208,40 @@ export default defineSchema({
     .index("by_ownerId", ["ownerId"])
     .index("by_skillId", ["skillId"])
     .index("by_owner_active", ["ownerId", "isActive"]),
+
+  editJobs: defineTable({
+    jobId: v.string(),
+    ownerId: v.string(),
+    projectId: v.string(),
+    userMessageId: v.string(),
+    modelMessageId: v.string(),
+    prompt: v.string(),
+    model: v.optional(v.string()),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("running"),
+      v.literal("completed"),
+      v.literal("failed"),
+      v.literal("stopped"),
+    ),
+    stage: v.string(),
+    step: v.string(),
+    detail: v.optional(v.string()),
+    progress: v.number(),
+    thoughts: v.optional(v.string()),
+    text: v.optional(v.string()),
+    processingSteps: v.optional(v.number()),
+    toolCallsJson: v.optional(v.string()),
+    interactionId: v.optional(v.string()),
+    usageJson: v.optional(v.string()),
+    error: v.optional(v.string()),
+    stopRequestedByUser: v.optional(v.boolean()),
+    appliedToTimeline: v.optional(v.boolean()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_jobId", ["jobId"])
+    .index("by_ownerId", ["ownerId"])
+    .index("by_owner_project", ["ownerId", "projectId"])
+    .index("by_projectId", ["projectId"]),
 });

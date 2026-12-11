@@ -47,7 +47,6 @@ import {
 } from "./chat-store";
 import {
 	deleteGeminiFile,
-	streamGeminiChat,
 	uploadGeminiFile,
 	waitForGeminiFile,
 } from "./client";
@@ -55,7 +54,6 @@ import {
 	GEMINI_AGENTIC_VIDEO_MIN_SECONDS,
 	GEMINI_MAX_ATTACHMENTS,
 	GEMINI_MAX_AUDIO_SECONDS,
-	GEMINI_MAX_OUTPUT_TOKENS,
 	GEMINI_MAX_VIDEO_SECONDS,
 } from "./constants";
 import {
@@ -67,10 +65,20 @@ import {
 import type { GeminiUsage } from "./protocol";
 import {
 	beginGeneration,
+	detachGenerationWatcher,
 	endGeneration,
 	getErrorMessage,
+	setActiveServerEditJobId,
 	stopGenerating,
 } from "./generation";
+import {
+	fetchBackgroundEditJob,
+	parseEditJobToolCalls,
+	parseEditJobUsage,
+	startBackgroundEditJob,
+	toHumanEditJobError,
+	type BackgroundEditJobRecord,
+} from "./edit-jobs";
 import {
 	forgetEdits,
 	retryEditTurn,
@@ -91,6 +99,212 @@ const PROBE_TIMEOUT_MS = 10_000;
 const uploadControllers = new Map<string, AbortController>();
 const attachedFileObjects = new Map<string, File>();
 const uploadedBackendVideos = new Map<string, string>();
+const appliedJobToolKeys = new Set<string>();
+
+function applyToolCallOutcome({
+	toolName,
+	result,
+	promptText,
+	update,
+	applyTimeline,
+}: {
+	toolName: string;
+	result: Record<string, any>;
+	promptText: string;
+	update: (change: (message: GeminiModelMessage) => GeminiModelMessage) => void;
+	applyTimeline: boolean;
+}) {
+	if (toolName === "compose_studio_layers") {
+		if (!applyTimeline) return;
+		const plan = result;
+		if (plan.success === false) {
+			toast.error(
+				typeof plan.error === "string"
+					? plan.error
+					: "Could not prepare the Studio layers.",
+			);
+			return;
+		}
+		try {
+			const editor = EditorCore.getInstance();
+			const project = editor.project.getActiveOrNull();
+			const sceneId = editor.scenes.getActiveSceneOrNull()?.id;
+			const playhead = editor.playback.getCurrentTime();
+			if (
+				plan.version === 1 &&
+				Array.isArray(plan.layers) &&
+				project &&
+				sceneId
+			) {
+				const outcome = insertStudioLayers({
+					editor,
+					projectId: project.metadata.id,
+					sceneId,
+					playhead,
+					layers: plan.layers as StudioLayer[],
+				});
+				if (outcome.count > 0) {
+					toast.success(
+						outcome.queued > 0
+							? "Studio layers added. Animation is queued."
+							: "Studio layers added.",
+					);
+				}
+				if (outcome.errors.length > 0) toast.error(outcome.errors.join(" "));
+			}
+		} catch (err) {
+			console.warn("[GeminiChat] Failed to insert background Studio layers:", err);
+		}
+		return;
+	}
+
+	applyBackendToolResult({
+		toolName,
+		result,
+		promptText,
+		update,
+		preserveStreamedText: true,
+		applyTimeline,
+	});
+}
+
+export function syncEditJobToChatAndTimeline({
+	job,
+	applyTimeline = true,
+}: {
+	job: BackgroundEditJobRecord;
+	applyTimeline?: boolean;
+}): { appliedNewTimelineChanges: boolean } {
+	const store = getState();
+	if (store.projectId !== job.projectId) {
+		return { appliedNewTimelineChanges: false };
+	}
+
+	const existingModel = store.messages.find(
+		(m): m is GeminiModelMessage =>
+			m.role === "model" &&
+			(m.id === job.modelMessageId || m.editJobId === job.jobId),
+	);
+	const modelId = existingModel?.id ?? job.modelMessageId;
+
+	if (!existingModel) {
+		const hasUserMsg = store.messages.some((m) => m.id === job.userMessageId);
+		const missing: Array<GeminiUserMessage | GeminiModelMessage> = [];
+		if (!hasUserMsg) {
+			missing.push({
+				id: job.userMessageId,
+				role: "user",
+				text: job.prompt,
+				attachments: [],
+			});
+		}
+		missing.push({
+			id: modelId,
+			role: "model",
+			editJobId: job.jobId,
+			text: job.text ?? "",
+			thoughts: job.thoughts ?? "",
+			processingSteps: job.processingSteps ?? 0,
+			status:
+				job.status === "completed"
+					? "done"
+					: job.status === "failed"
+						? "error"
+						: job.status === "stopped"
+							? "stopped"
+							: "streaming",
+			...(job.error ? { error: toHumanEditJobError(job.error) } : {}),
+		});
+		store.addMessages(missing);
+	}
+
+	const update = (change: (message: GeminiModelMessage) => GeminiModelMessage) =>
+		getState().updateModelMessage({ id: modelId, update: change });
+
+	const parsedUsage = parseEditJobUsage(job);
+	const isTerminal =
+		job.status === "completed" ||
+		job.status === "failed" ||
+		job.status === "stopped";
+
+	update((message) => {
+		const prevUpdates = message.liveProgress?.updates ?? [];
+		const entry = job.detail ? `${job.step} (${job.detail})` : job.step;
+		const nextUpdates =
+			!isTerminal && entry
+				? prevUpdates.at(-1) === entry
+					? prevUpdates
+					: [...prevUpdates.slice(-7), entry]
+				: prevUpdates;
+
+		return {
+			...message,
+			editJobId: job.jobId,
+			...(typeof job.thoughts === "string" ? { thoughts: job.thoughts } : {}),
+			...(typeof job.text === "string" ? { text: job.text } : {}),
+			...(typeof job.processingSteps === "number"
+				? { processingSteps: job.processingSteps }
+				: {}),
+			status:
+				job.status === "completed"
+					? "done"
+					: job.status === "failed"
+						? "error"
+						: job.status === "stopped"
+							? "stopped"
+							: "streaming",
+			liveProgress: isTerminal
+				? undefined
+				: {
+						step: job.step || "Editing on server...",
+						detail: job.detail,
+						current: job.progress,
+						total: 100,
+						updates: nextUpdates,
+					},
+			...(job.status === "failed"
+				? {
+						error: toHumanEditJobError(
+							job.error,
+							"Background editing paused due to a temporary issue. Please retry.",
+						),
+					}
+				: {}),
+			...(job.status === "completed" && parsedUsage
+				? { usage: parsedUsage }
+				: {}),
+		};
+	});
+
+	let appliedNewTimelineChanges = false;
+	const calls = parseEditJobToolCalls(job);
+	for (let idx = 0; idx < calls.length; idx++) {
+		const call = calls[idx]!;
+		const toolKey = `${job.jobId}:${idx}:${call.toolName}`;
+		if (appliedJobToolKeys.has(toolKey)) continue;
+		appliedJobToolKeys.add(toolKey);
+		const shouldApplyToTimeline = applyTimeline && !job.appliedToTimeline;
+		applyToolCallOutcome({
+			toolName: call.toolName,
+			result: call.result,
+			promptText: job.prompt,
+			update,
+			applyTimeline: shouldApplyToTimeline,
+		});
+		if (shouldApplyToTimeline) {
+			appliedNewTimelineChanges = true;
+		}
+	}
+
+	if (job.status === "completed") {
+		getState().finishTurn({
+			interactionId: job.interactionId ?? null,
+			usage: parsedUsage,
+		});
+	}
+
+	return { appliedNewTimelineChanges };
+}
 
 function toBackendUrl(rawUrl?: unknown): string | undefined {
 	if (typeof rawUrl !== "string" || !rawUrl) return undefined;
@@ -269,12 +483,14 @@ function applyBackendToolResult({
 	promptText,
 	update,
 	preserveStreamedText = false,
+	applyTimeline = true,
 }: {
 	toolName?: string;
 	result: Record<string, any>;
 	promptText: string;
 	update: (change: (message: GeminiModelMessage) => GeminiModelMessage) => void;
 	preserveStreamedText?: boolean;
+	applyTimeline?: boolean;
 }): void {
 	const decision =
 		result.decision ||
@@ -332,6 +548,7 @@ function applyBackendToolResult({
 	}
 
 	if (decision === "open_preview") {
+		if (!applyTimeline) return;
 		const timestampSeconds =
 			typeof result.timestampSeconds === "number" &&
 			Number.isFinite(result.timestampSeconds)
@@ -370,6 +587,7 @@ function applyBackendToolResult({
 	}
 
 	if (decision === "open_studio") {
+		if (!applyTimeline) return;
 		useWorkspaceStore.getState().openStudio();
 		toast.success(result.message || "Switched to Studio timeline editor");
 		const block = `### Opened Studio Editor\n\n- Switched to the full timeline workspace with tracks, assets, and properties synced to this conversation.`;
@@ -386,7 +604,7 @@ function applyBackendToolResult({
 		const rawActions = (result.captionActions ??
 			result.data?.captionActions ??
 			[]) as CaptionAiAction[];
-		if (Array.isArray(rawActions) && rawActions.length > 0) {
+		if (applyTimeline && Array.isArray(rawActions) && rawActions.length > 0) {
 			try {
 				const editor = EditorCore.getInstance();
 				const applied = executeCaptionAiActions({
@@ -424,6 +642,7 @@ function applyBackendToolResult({
 	}
 
 	if (decision === "undo_edit") {
+		if (!applyTimeline) return;
 		const steps = Math.max(1, Math.min(5, Number(result.steps ?? 1)));
 		try {
 			const editor = EditorCore.getInstance();
@@ -445,6 +664,7 @@ function applyBackendToolResult({
 	}
 
 	if (decision === "timeline_timing") {
+		if (!applyTimeline) return;
 		const timing = (result.timingAction ?? result) as {
 			operation?: string;
 			splitSeconds?: number;
@@ -551,7 +771,7 @@ function applyBackendToolResult({
 			result.data?.effectActions ??
 			result.actions ??
 			[]) as EffectAiAction[];
-		if (Array.isArray(rawActions) && rawActions.length > 0) {
+		if (applyTimeline && Array.isArray(rawActions) && rawActions.length > 0) {
 			try {
 				const editor = EditorCore.getInstance();
 				const applied = executeEffectAiActions({
@@ -597,36 +817,38 @@ function applyBackendToolResult({
 		const captions = result.captions || result.data?.captions || [];
 		const words = result.words || result.data?.words || [];
 		let insertedTrackId: string | null = null;
-		try {
-			const editor = EditorCore.getInstance();
-			if (editor && Array.isArray(words) && words.length > 0) {
-				captionActions.setTranscript({
-					editor,
-					transcript: {
-						id: `tr_${generateUUID().slice(0, 10)}`,
-						language: result.language || "auto",
-						words,
-						createdAt: new Date().toISOString(),
-					},
-				});
-				insertedTrackId =
-					editor.scenes.getActiveSceneOrNull()?.captions?.trackId ?? "captions";
-				toast.success(`Inserted ${words.length} word-timed captions`);
-			} else if (editor && Array.isArray(captions) && captions.length > 0) {
-				insertedTrackId =
-					captionActions.replaceFromCues({ editor, cues: captions }) ??
-					insertCaptionChunksAsTextTrack({ editor, captions });
-				if (insertedTrackId) {
-					toast.success(`Inserted ${captions.length} captions as timeline track`);
+		if (applyTimeline) {
+			try {
+				const editor = EditorCore.getInstance();
+				if (editor && Array.isArray(words) && words.length > 0) {
+					captionActions.setTranscript({
+						editor,
+						transcript: {
+							id: `tr_${generateUUID().slice(0, 10)}`,
+							language: result.language || "auto",
+							words,
+							createdAt: new Date().toISOString(),
+						},
+					});
+					insertedTrackId =
+						editor.scenes.getActiveSceneOrNull()?.captions?.trackId ?? "captions";
+					toast.success(`Inserted ${words.length} word-timed captions`);
+				} else if (editor && Array.isArray(captions) && captions.length > 0) {
+					insertedTrackId =
+						captionActions.replaceFromCues({ editor, cues: captions }) ??
+						insertCaptionChunksAsTextTrack({ editor, captions });
+					if (insertedTrackId) {
+						toast.success(`Inserted ${captions.length} captions as timeline track`);
+					}
 				}
+				const recommendedActions = (result.recommendedCaptionActions ??
+					result.data?.recommendedCaptionActions) as CaptionAiAction[] | undefined;
+				if (editor && Array.isArray(recommendedActions) && recommendedActions.length > 0) {
+					executeCaptionAiActions({ editor, actions: recommendedActions });
+				}
+			} catch (insertErr) {
+				console.warn("[GeminiChat] Failed to insert caption track:", insertErr);
 			}
-			const recommendedActions = (result.recommendedCaptionActions ??
-				result.data?.recommendedCaptionActions) as CaptionAiAction[] | undefined;
-			if (editor && Array.isArray(recommendedActions) && recommendedActions.length > 0) {
-				executeCaptionAiActions({ editor, actions: recommendedActions });
-			}
-		} catch (insertErr) {
-			console.warn("[GeminiChat] Failed to insert caption track:", insertErr);
 		}
 
 		const audioTrackUrl = toBackendUrl(result.audioUrl);
@@ -681,7 +903,7 @@ function applyBackendToolResult({
 				: undefined;
 
 		let insertedTitle: string | null = null;
-		if (result.success !== false && selected && result.action !== "search") {
+		if (applyTimeline && result.success !== false && selected && result.action !== "search") {
 			try {
 				const editor = EditorCore.getInstance();
 				if (
@@ -1575,9 +1797,10 @@ async function runTurn({
 	const controller = beginGeneration();
 	const editor = EditorCore.getInstance();
 	const project = editor.project.getActiveOrNull();
-	const sceneId = editor.scenes.getActiveSceneOrNull()?.id;
-	const playhead = editor.playback.getCurrentTime();
 	const projectSkill = getActiveStudioSkill(project?.settings);
+	const jobId = `edit-job-${Date.now()}-${generateUUID().slice(0, 8)}`;
+
+	setActiveServerEditJobId(jobId);
 
 	let userSkill: ChatPersonalSkillPayload | undefined;
 	let usePersonalStyle = true;
@@ -1596,12 +1819,23 @@ async function runTurn({
 			usePersonalStyle = false;
 		}
 	} catch {
-		// Fall back to server-side WorkOS token resolution inside bavk
 		usePersonalStyle = true;
 	}
 
 	const update = (change: (message: GeminiModelMessage) => GeminiModelMessage) =>
 		getState().updateModelMessage({ id: modelMessageId, update: change });
+
+	update((message) => ({
+		...message,
+		editJobId: jobId,
+		status: "streaming",
+		liveProgress: {
+			step: "Starting edit on server...",
+			current: 4,
+			total: 100,
+			updates: ["Starting edit on server..."],
+		},
+	}));
 
 	// Sent uploads are part of the stored conversation, so never delete them.
 	for (const attachment of userMessage.attachments) {
@@ -1614,181 +1848,96 @@ async function runTurn({
 		}
 	}
 
-	const startedAt = Date.now();
-	// Filled in by the stream callback.
-	const result: {
-		interactionId: string | null;
-		status: string | null;
-		usage: GeminiUsage | null;
-		error: string | null;
-	} = { interactionId: null, status: null, usage: null, error: null };
-
 	try {
 		const { projectId, videoFilename } = await resolveActiveVideoFilename({
 			userMessage,
 			signal: controller.signal,
 		});
+		const resolvedProjectId =
+			projectId || project?.metadata.id || state.projectId || "default";
 
-		await streamGeminiChat({
-			body: {
-				text: userMessage.text,
-				attachments: userMessage.attachments.flatMap((attachment) =>
-					attachment.fileName
-						? [
+		const startedJob = await startBackgroundEditJob({
+			jobId,
+			userMessageId: userMessage.id,
+			modelMessageId,
+			text: userMessage.text,
+			attachments: userMessage.attachments.flatMap((attachment) =>
+				attachment.fileName
+					? [
 							{
 								name: attachment.fileName,
 								agentic:
 									attachment.kind === "video" &&
 									(attachment.durationSeconds ?? 0) >=
-									GEMINI_AGENTIC_VIDEO_MIN_SECONDS,
+										GEMINI_AGENTIC_VIDEO_MIN_SECONDS,
 							},
 						]
-						: [],
-				),
-				previousInteractionId: state.previousInteractionId ?? undefined,
-				thinkingLevel: state.thinkingLevel,
-				model: state.model,
-				projectId,
-				videoFilename,
-				projectSkill,
-				userSkill,
-				usePersonalStyle,
-			},
-			signal: controller.signal,
-			onEvent: (event) => {
-				switch (event.type) {
-					case "interaction":
-						result.interactionId = event.id;
-						break;
-					case "thought":
-						update((message) => ({
-							...message,
-							status: "streaming",
-							thoughts: message.thoughts + event.text,
-						}));
-						break;
-					case "processing":
-						update((message) => ({
-							...message,
-							status: "streaming",
-							processingSteps: message.processingSteps + 1,
-						}));
-						break;
-					case "progress":
-						update((message) => {
-							const prevUpdates = message.liveProgress?.updates ?? [];
-							const entry = event.detail ? `${event.step} (${event.detail})` : event.step;
-							const updates =
-								prevUpdates.at(-1) === entry
-									? prevUpdates
-									: [...prevUpdates.slice(-7), entry];
-							return {
-								...message,
-								status: "streaming",
-								liveProgress: {
-									step: event.step,
-									detail: event.detail,
-									current: event.current,
-									total: event.total,
-									updates,
-								},
-							};
-						});
-						break;
-					case "tool_result":
-						if (event.toolName === "compose_studio_layers") {
-							const plan = event.result;
-							if (plan.success === false) {
-								toast.error(typeof plan.error === "string" ? plan.error : "Could not prepare the Studio layers.");
-							} else if (plan.version === 1 && Array.isArray(plan.layers) && project && sceneId) {
-								const outcome = insertStudioLayers({
-									editor,
-									projectId: project.metadata.id,
-									sceneId,
-									playhead,
-									layers: plan.layers as StudioLayer[],
-								});
-								if (outcome.count > 0) {
-									toast.success(outcome.queued > 0 ? "Studio layers added. Animation is queued." : "Studio layers added.");
-								}
-								if (outcome.errors.length > 0) toast.error(outcome.errors.join(" "));
-							}
-							break;
-						}
-						applyBackendToolResult({
-							toolName: event.toolName,
-							result: event.result,
-							promptText: userMessage.text,
-							update,
-							preserveStreamedText: true,
-						});
-						break;
-					case "text":
-						update((message) => ({
-							...message,
-							status: "streaming",
-							text: message.text + event.text,
-							thoughtSeconds:
-								message.thoughtSeconds ??
-								Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
-						}));
-						break;
-					case "error":
-						result.error = event.message;
-						break;
-					case "done":
-						result.status = event.status;
-						result.usage = event.usage ?? null;
-						break;
-				}
-			},
+					: [],
+			),
+			previousInteractionId: state.previousInteractionId ?? undefined,
+			thinkingLevel: state.thinkingLevel,
+			model: state.model,
+			videoFilename,
+			projectId: resolvedProjectId,
+			projectSkill,
+			userSkill,
+			usePersonalStyle,
 		});
 
-		// "incomplete" / "MAX_TOKENS" means the reply hit the output token cap.
-		const isIncomplete =
-			result.status === "incomplete" || result.status === "MAX_TOKENS";
-		const isStored =
-			result.status === "completed" ||
-			result.status === "STOP" ||
-			isIncomplete;
-		if (isStored && !result.error) {
-			getState().finishTurn({
-				interactionId: result.interactionId,
-				usage: result.usage,
+		syncEditJobToChatAndTimeline({ job: startedJob, applyTimeline: true });
+
+		// Watch server job until terminal state OR UI watcher is detached.
+		// Closing browser/tab or switching routes NEVER stops the server job; only user Stop does.
+		while (!controller.signal.aborted) {
+			await new Promise<void>((resolve) => {
+				const timer = setTimeout(resolve, 1050);
+				controller.signal.addEventListener(
+					"abort",
+					() => {
+						clearTimeout(timer);
+						resolve();
+					},
+					{ once: true },
+				);
 			});
-			update((message) => ({
-				...message,
-				status: "done",
-				liveProgress: undefined,
-				usage: result.usage ?? undefined,
-				notice: isIncomplete
-					? `The reply reached the ${GEMINI_MAX_OUTPUT_TOKENS.toLocaleString()}-token output limit.`
-					: undefined,
-			}));
-		} else {
+			if (controller.signal.aborted) break;
+
+			try {
+				const snapshot = await fetchBackgroundEditJob(jobId);
+				if (!snapshot || controller.signal.aborted) continue;
+
+				syncEditJobToChatAndTimeline({ job: snapshot, applyTimeline: true });
+
+				if (snapshot.status === "completed") {
+					try {
+						const convexClient = await syncConvexHttpAuth();
+						await convexClient.mutation(api.editJobs.markEditJobApplied, {
+							jobId,
+						});
+					} catch {
+						// Best-effort flag update
+					}
+					break;
+				}
+				if (snapshot.status === "failed" || snapshot.status === "stopped") {
+					break;
+				}
+			} catch {
+				// Transient poll error; keep watching without stopping server job
+			}
+		}
+	} catch (error) {
+		if (!controller.signal.aborted) {
 			update((message) => ({
 				...message,
 				status: "error",
-				error:
-					result.error ??
-					(result.status
-						? `Gemini stopped (${result.status}).`
-						: "The connection closed before Gemini finished."),
+				liveProgress: undefined,
+				error: getErrorMessage({
+					error,
+					fallback: "Gemini edit could not start on server right now.",
+				}),
 			}));
 		}
-	} catch (error) {
-		update((message) =>
-			controller.signal.aborted
-				? { ...message, status: "stopped" }
-				: {
-					...message,
-					status: "error",
-					error: getErrorMessage({
-						error,
-						fallback: "Gemini request failed.",
-					}),
-				},
-		);
 	} finally {
 		endGeneration({ controller });
 	}
@@ -1797,12 +1946,11 @@ async function runTurn({
 export { stopGenerating };
 
 /**
- * Clears the conversation. Draft uploads that were never sent are deleted;
- * sent ones stay cached until they expire so clips can be attached again
- * without another upload.
+ * Clears the local conversation panel view without cancelling active background server jobs.
+ * Only explicit user Stop cancels a running server edit job.
  */
 export function startNewChat({ projectId }: { projectId: string | null }) {
-	stopGenerating();
+	detachGenerationWatcher();
 	stopPicking();
 	for (const attachment of getState().draftAttachments) {
 		removeAttachment({ id: attachment.id });
@@ -1811,7 +1959,7 @@ export function startNewChat({ projectId }: { projectId: string | null }) {
 	getState().resetConversation({ projectId });
 }
 
-/** Starts a fresh conversation when the editor opens a different project. */
+/** Switches local chat view when opening another project without cancelling server background jobs. */
 export function syncChatProject({ projectId }: { projectId: string }) {
 	if (getState().projectId !== projectId) startNewChat({ projectId });
 }

@@ -116,6 +116,7 @@ export interface GeminiProgressState {
 export interface GeminiModelMessage {
 	id: string;
 	role: "model";
+	editJobId?: string;
 	text: string;
 	/** Thought summaries streamed while the model thinks. */
 	thoughts: string;
@@ -162,6 +163,7 @@ interface GeminiChatState {
 	/** Token usage of the last finished turn, which covers the whole history. */
 	usage: GeminiUsage | null;
 	isGenerating: boolean;
+	activeEditJobId: string | null;
 	uploads: Record<string, GeminiUploadedFile>;
 	/** Pick mode: the next click on the preview picks what to edit. */
 	isPicking: boolean;
@@ -207,6 +209,7 @@ interface GeminiChatState {
 		usage: GeminiUsage | null;
 	}) => void;
 	setGenerating: (isGenerating: boolean) => void;
+	setActiveEditJobId: (activeEditJobId: string | null) => void;
 	resetConversation: (args: { projectId: string | null }) => void;
 }
 
@@ -224,6 +227,7 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 			previousInteractionId: null,
 			usage: null,
 			isGenerating: false,
+			activeEditJobId: null,
 			uploads: {},
 			isPicking: false,
 			cursorAgentMode: false,
@@ -289,6 +293,7 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 					usage: usage ?? state.usage,
 				})),
 			setGenerating: (isGenerating) => set({ isGenerating }),
+			setActiveEditJobId: (activeEditJobId) => set({ activeEditJobId }),
 			resetConversation: ({ projectId }) =>
 				set({
 					projectId,
@@ -298,6 +303,7 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 					previousInteractionId: null,
 					usage: null,
 					isGenerating: false,
+					activeEditJobId: null,
 					isPicking: false,
 					editTarget: null,
 				}),
