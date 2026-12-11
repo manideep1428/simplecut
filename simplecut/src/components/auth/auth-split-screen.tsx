@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { toast } from "sonner";
 import {
 	ArrowRight,
@@ -40,8 +41,15 @@ export function AuthSplitScreen({
 }: AuthSplitScreenProps) {
 	const router = useRouter();
 	const searchParams = useSearchParams();
+	const { user, loading: authLoading } = useAuth();
 	const returnTo = searchParams.get("returnTo") || "/projects";
 	const urlError = searchParams.get("error");
+
+	useEffect(() => {
+		if (!authLoading && user) {
+			router.replace(returnTo.startsWith("/") ? returnTo : "/projects");
+		}
+	}, [authLoading, user, returnTo, router]);
 
 	const [mode, setMode] = useState<"sign-in" | "sign-up">(initialMode);
 	const [email, setEmail] = useState("");
@@ -66,6 +74,15 @@ export function AuthSplitScreen({
 	const isSignUp = mode === "sign-up";
 	const googleHref = `/api/auth/google?returnTo=${encodeURIComponent(returnTo)}`;
 	const hostedHref = `/api/auth/hosted?screenHint=${mode}&returnTo=${encodeURIComponent(returnTo)}`;
+
+	if (!authLoading && user) {
+		return (
+			<div className="min-h-screen w-full bg-white text-zinc-950 flex flex-col items-center justify-center gap-3 px-6">
+				<SimpleCutLogo className="size-7" />
+				<p className="text-sm text-zinc-600">Opening your Dashboard...</p>
+			</div>
+		);
+	}
 
 	function showFeedbackToast(feedback: AuthFeedback) {
 		if (feedback.tone === "success") {
