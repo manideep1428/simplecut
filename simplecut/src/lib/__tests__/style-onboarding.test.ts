@@ -6,15 +6,16 @@ import {
 	canStartStyleAnalysis,
 	extractUserSkillForChat,
 	formatBytes,
+	hasSatisfiedOnboardingGate,
 	isOnboardingComplete,
 	isSupportedOnboardingVideoFile,
 	validateCandidateVideoFiles,
 } from "../style-onboarding";
 
 describe("style-onboarding client helpers", () => {
-	it("enforces the 3 to 5 videos and 100 MB per-file limits", () => {
+	it("enforces the 3 to 10 videos and 100 MB per-file limits", () => {
 		expect(MIN_ONBOARDING_VIDEOS).toBe(3);
-		expect(MAX_ONBOARDING_VIDEOS).toBe(5);
+		expect(MAX_ONBOARDING_VIDEOS).toBe(10);
 		expect(MAX_ONBOARDING_VIDEO_BYTES).toBe(100 * 1024 * 1024);
 
 		const candidateFiles = [
@@ -22,20 +23,18 @@ describe("style-onboarding client helpers", () => {
 			{ name: "too-big.mp4", size: 101 * 1024 * 1024, type: "video/mp4" },
 			{ name: "clip2.mov", size: 15 * 1024 * 1024, type: "video/quicktime" },
 			{ name: "notes.txt", size: 1024, type: "text/plain" },
-			{ name: "clip3.webm", size: 8 * 1024 * 1024, type: "video/webm" },
-			{ name: "clip4.mkv", size: 12 * 1024 * 1024, type: "" },
-			{ name: "clip5.mp4", size: 5 * 1024 * 1024, type: "video/mp4" },
-			{ name: "clip6.mp4", size: 4 * 1024 * 1024, type: "video/mp4" },
+			...Array.from({ length: 8 }, (_, idx) => ({
+				name: `clip${idx + 3}.mp4`,
+				size: 6 * 1024 * 1024,
+				type: "video/mp4",
+			})),
+			{ name: "clip11.mp4", size: 4 * 1024 * 1024, type: "video/mp4" },
 		];
 
 		const res = validateCandidateVideoFiles(candidateFiles, 0);
-		expect(res.accepted.map((f) => f.name)).toEqual([
-			"clip1.mp4",
-			"clip2.mov",
-			"clip3.webm",
-			"clip4.mkv",
-			"clip5.mp4",
-		]);
+		expect(res.accepted.length).toBe(10);
+		expect(res.accepted[0]?.name).toBe("clip1.mp4");
+		expect(res.accepted[9]?.name).toBe("clip10.mp4");
 		expect(res.rejected).toEqual([
 			{
 				name: "too-big.mp4",
@@ -46,8 +45,8 @@ describe("style-onboarding client helpers", () => {
 				reason: "Unsupported file type. Upload MP4, MOV, WebM, MKV, or AVI.",
 			},
 			{
-				name: "clip6.mp4",
-				reason: "Maximum 5 reference videos allowed.",
+				name: "clip11.mp4",
+				reason: "Maximum 10 reference videos allowed.",
 			},
 		]);
 	});
@@ -56,8 +55,9 @@ describe("style-onboarding client helpers", () => {
 		expect(canStartStyleAnalysis(0)).toBe(false);
 		expect(canStartStyleAnalysis(2)).toBe(false);
 		expect(canStartStyleAnalysis(3)).toBe(true);
-		expect(canStartStyleAnalysis(5)).toBe(true);
-		expect(canStartStyleAnalysis(6)).toBe(false);
+		expect(canStartStyleAnalysis(6)).toBe(true);
+		expect(canStartStyleAnalysis(10)).toBe(true);
+		expect(canStartStyleAnalysis(11)).toBe(false);
 	});
 
 	it("validates video extensions and formats byte labels", () => {
@@ -108,7 +108,7 @@ describe("style-onboarding client helpers", () => {
 		});
 	});
 
-	it("requires completed status and at least one saved skill to pass onboarding gate", () => {
+	it("allows skipped, learning, or completed onboarding states into workspace while blocking pending", () => {
 		expect(isOnboardingComplete(null)).toBe(false);
 		expect(isOnboardingComplete(undefined)).toBe(false);
 		expect(isOnboardingComplete({ status: "pending", skillsCount: 0 })).toBe(
@@ -123,5 +123,19 @@ describe("style-onboarding client helpers", () => {
 		expect(isOnboardingComplete({ status: "completed", skillsCount: 1 })).toBe(
 			true,
 		);
+
+		expect(hasSatisfiedOnboardingGate(null)).toBe(false);
+		expect(hasSatisfiedOnboardingGate({ status: "pending", skillsCount: 0 })).toBe(
+			false,
+		);
+		expect(hasSatisfiedOnboardingGate({ status: "skipped", skillsCount: 0 })).toBe(
+			true,
+		);
+		expect(hasSatisfiedOnboardingGate({ status: "learning", skillsCount: 0 })).toBe(
+			true,
+		);
+		expect(
+			hasSatisfiedOnboardingGate({ status: "completed", skillsCount: 1 }),
+		).toBe(true);
 	});
 });

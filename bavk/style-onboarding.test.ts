@@ -36,7 +36,7 @@ describe("style-onboarding backend pipeline", () => {
     ).toBe(false);
   });
 
-  it("enforces 3 to 5 videos, under 100 MB each, owned by the caller", () => {
+  it("enforces 3 to 10 videos, under 100 MB each, owned by the caller", () => {
     const mkSample = (i: number, sizeBytes = 12 * 1024 * 1024) => ({
       storageKey: buildUserStyleSampleKey({
         userId: "user_1",
@@ -57,7 +57,13 @@ describe("style-onboarding backend pipeline", () => {
     ).toBe(true);
     expect(
       validateOnboardingVideos(
-        [mkSample(1), mkSample(2), mkSample(3), mkSample(4), mkSample(5), mkSample(6)],
+        Array.from({ length: 10 }, (_, idx) => mkSample(idx + 1)),
+        "user_1",
+      ).ok,
+    ).toBe(true);
+    expect(
+      validateOnboardingVideos(
+        Array.from({ length: 11 }, (_, idx) => mkSample(idx + 1)),
         "user_1",
       ).ok,
     ).toBe(false);
@@ -246,5 +252,33 @@ describe("style-onboarding backend pipeline", () => {
       },
     );
     expect(crossUserAnalyzeRes.status).toBe(403);
+
+    const jobUnauthRes = await onboardingRoutes.request("/onboarding/jobs/latest");
+    expect(jobUnauthRes.status).toBe(401);
+
+    const jobLatestRes = await onboardingRoutes.request("/onboarding/jobs/latest", {
+      headers: authHeaders,
+    });
+    expect(jobLatestRes.status).toBe(200);
+    const jobLatestJson = (await jobLatestRes.json()) as { ok: boolean; job: unknown };
+    expect(jobLatestJson.ok).toBe(true);
+    expect(jobLatestJson.job).toBeNull();
+
+    const crossUserJobStartRes = await onboardingRoutes.request(
+      "/onboarding/jobs/start",
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({
+          videos: [1, 2, 3].map((i) => ({
+            storageKey: `users/user_bob/onboarding/style-samples/s${i}/clip${i}.mp4`,
+            fileName: `clip${i}.mp4`,
+            mimeType: "video/mp4",
+            sizeBytes: 5_000_000,
+          })),
+        }),
+      },
+    );
+    expect(crossUserJobStartRes.status).toBe(403);
   });
 });
