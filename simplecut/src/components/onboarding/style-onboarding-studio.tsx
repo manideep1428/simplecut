@@ -25,7 +25,6 @@ import { SimpleCutWordmark } from "@/components/simple-cut-logo";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { UserAccountMenu } from "@/components/auth/user-account-menu";
 import { Button } from "@/components/editor-ui/button";
-import { Textarea } from "@/components/editor-ui/textarea";
 import { Progress } from "@/components/editor-ui/progress";
 import { Badge } from "@/components/ui/badge";
 import { StyleProfileSummary } from "@/components/onboarding/style-profile-summary";
@@ -57,15 +56,6 @@ interface UploadItem {
 type OnboardingStage = "welcome" | "upload" | "journey";
 
 const STEP_EASE = [0.22, 1, 0.36, 1] as const;
-
-const BUILTIN_SKILL_LABELS = [
-	"cinematic-veo-prompt",
-	"doodle-video-editing",
-	"video-captions-and-sfx",
-	"video-effects",
-	"vertical-short-video",
-	"studio-motion-layers",
-];
 
 function TopStepper({
 	current,
@@ -240,7 +230,6 @@ export function StyleOnboardingStudio() {
 		Array<{ name: string; reason: string }>
 	>([]);
 	const [isDragOver, setIsDragOver] = useState(false);
-	const [userNotes, setUserNotes] = useState("");
 	const [isStartingJob, setIsStartingJob] = useState(false);
 	const [isSkipping, setIsSkipping] = useState(false);
 	const [startedJobId, setStartedJobId] = useState<string | null>(null);
@@ -389,16 +378,13 @@ export function StyleOnboardingStudio() {
 		setIsStartingJob(true);
 
 		try {
-			const cleanNotes = userNotes.trim() || undefined;
 			const created = await startStyleLearningJobMutation({
 				sourceVideos: readyVideos,
-				userNotes: cleanNotes,
 			});
 
 			await startBackgroundStyleJob({
 				jobId: created.jobId,
 				videos: readyVideos,
-				userNotes: cleanNotes,
 			});
 
 			setStartedJobId(created.jobId);
@@ -783,36 +769,6 @@ export function StyleOnboardingStudio() {
 									))}
 								</div>
 							)}
-
-							<div className="grid grid-cols-1 gap-4 md:grid-cols-12">
-								<div className="space-y-1.5 md:col-span-8">
-									<label htmlFor="style-notes" className="text-xs font-medium">
-										Optional notes on what makes these edits yours
-									</label>
-									<Textarea
-										id="style-notes"
-										rows={3}
-										value={userNotes}
-										onChange={(e) => setUserNotes(e.target.value)}
-										placeholder="Example: Punchy 1.5s cuts on sentences, subtle film look, bright 2-word captions in bottom-center, whoosh sound before B-roll..."
-										className="text-xs"
-									/>
-								</div>
-								<div className="border-border/60 bg-background/50 flex flex-col justify-between rounded-xl border p-3.5 text-xs md:col-span-4">
-									<p className="font-medium">Paired SimpleCut Skills:</p>
-									<div className="mt-2 flex flex-wrap gap-1">
-										{BUILTIN_SKILL_LABELS.map((skillName) => (
-											<Badge
-												key={skillName}
-												variant="outline"
-												className="text-[10px]"
-											>
-												{skillName}
-											</Badge>
-										))}
-									</div>
-								</div>
-							</div>
 
 							<div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-5">
 								<div className="flex items-center gap-2">
