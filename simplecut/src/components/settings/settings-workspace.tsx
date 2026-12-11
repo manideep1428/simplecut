@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
@@ -93,6 +93,15 @@ export function SettingsWorkspace() {
 	const [activeTab, setActiveTab] = useState<"personality" | "account">(
 		requestedTab,
 	);
+	const requestedTabParam = searchParams.get("tab");
+
+	useEffect(() => {
+		if (requestedTabParam === "account") {
+			setActiveTab("account");
+		} else if (requestedTabParam === "personality") {
+			setActiveTab("personality");
+		}
+	}, [requestedTabParam]);
 	const [editingSkillId, setEditingSkillId] = useState<string | null>(null);
 	const [editName, setEditName] = useState("");
 	const [editDescription, setEditDescription] = useState("");
@@ -651,12 +660,21 @@ export function SettingsWorkspace() {
 								<p className="mb-2 text-xs font-semibold">
 									Default Editing Mode
 								</p>
-								<div className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-background/60 p-1">
+								<div
+									role="tablist"
+									aria-label="Default editing mode"
+									className="inline-flex items-center gap-1 rounded-full border border-border/70 bg-background/60 p-1"
+								>
 									<button
 										type="button"
-										onClick={() => setWorkspaceMode("chat")}
+										role="tab"
+										aria-selected={workspaceMode === "chat"}
+										onClick={() => {
+											setWorkspaceMode("chat");
+											toast.success("Default mode set to Agent Mode.");
+										}}
 										className={cn(
-											"inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors",
+											"inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors",
 											workspaceMode === "chat"
 												? "bg-primary text-black"
 												: "text-muted-foreground hover:text-foreground",
@@ -667,9 +685,14 @@ export function SettingsWorkspace() {
 									</button>
 									<button
 										type="button"
-										onClick={() => setWorkspaceMode("studio")}
+										role="tab"
+										aria-selected={workspaceMode === "studio"}
+										onClick={() => {
+											setWorkspaceMode("studio");
+											toast.success("Default mode set to Studio Mode.");
+										}}
 										className={cn(
-											"inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors",
+											"inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors",
 											workspaceMode === "studio"
 												? "bg-primary text-black"
 												: "text-muted-foreground hover:text-foreground",

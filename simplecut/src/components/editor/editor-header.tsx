@@ -34,12 +34,26 @@ import { GeminiContextMeter } from "@/gemini/components/gemini-context-meter";
 import { GeminiIconAction } from "@/gemini/components/gemini-icon-action";
 import { startNewChat } from "@/gemini/chat-actions";
 import { useGeminiChatStore } from "@/gemini/chat-store";
-import { useWorkspaceStore } from "@/editor/workspace-store";
+import { useWorkspaceStore, type WorkspaceMode } from "@/editor/workspace-store";
 import { cn } from "@/utils/ui";
 
-export function EditorHeader() {
-	const workspaceMode = useWorkspaceStore((state) => state.workspaceMode);
+export function EditorHeader({
+	activeMode,
+	onModeChange,
+}: {
+	activeMode?: WorkspaceMode;
+	onModeChange?: (mode: WorkspaceMode) => void;
+} = {}) {
+	const storeMode = useWorkspaceStore((state) => state.workspaceMode);
+	const workspaceMode = activeMode ?? storeMode;
 	const setWorkspaceMode = useWorkspaceStore((state) => state.setWorkspaceMode);
+	const handleSelectMode = (mode: WorkspaceMode) => {
+		if (onModeChange) {
+			onModeChange(mode);
+		} else {
+			setWorkspaceMode(mode);
+		}
+	};
 	const isChatPreviewOpen = useWorkspaceStore((state) => state.isChatPreviewOpen);
 	const toggleChatPreview = useWorkspaceStore((state) => state.toggleChatPreview);
 	const editor = useEditor();
@@ -71,12 +85,16 @@ export function EditorHeader() {
 
 			<div
 				data-testid="workspace-mode-switcher"
+				role="tablist"
+				aria-label="Workspace mode"
 				className="flex shrink-0 items-center rounded-full border border-border/70 bg-muted/40 p-0.5"
 			>
 				<button
 					type="button"
+					role="tab"
+					aria-selected={workspaceMode === "chat"}
 					data-testid="mode-chat-btn"
-					onClick={() => setWorkspaceMode("chat")}
+					onClick={() => handleSelectMode("chat")}
 					className={cn(
 						"flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors cursor-pointer",
 						workspaceMode === "chat"
@@ -85,12 +103,14 @@ export function EditorHeader() {
 					)}
 				>
 					<HugeiconsIcon icon={GoogleGeminiIcon} className="size-3.5" />
-					<span>Agent Chat</span>
+					<span>Agent</span>
 				</button>
 				<button
 					type="button"
+					role="tab"
+					aria-selected={workspaceMode === "studio"}
 					data-testid="mode-studio-btn"
-					onClick={() => setWorkspaceMode("studio")}
+					onClick={() => handleSelectMode("studio")}
 					className={cn(
 						"flex h-7 items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors cursor-pointer",
 						workspaceMode === "studio"
@@ -99,7 +119,7 @@ export function EditorHeader() {
 					)}
 				>
 					<HugeiconsIcon icon={LayoutTopIcon} className="size-3.5" />
-					<span>Open in Studio</span>
+					<span>Studio</span>
 				</button>
 			</div>
 

@@ -36,5 +36,8 @@ describe("Dual-mode workspace store (Agent Chat <-> Open in Studio)", () => {
 
 		useWorkspaceStore.getState().setWorkspaceMode("studio");
 		expect(useWorkspaceStore.getState().workspaceMode).toBe("studio");
+
+		useWorkspaceStore.getState().syncModeFromUrl("chat");
+		expect(useWorkspaceStore.getState().workspaceMode).toBe("chat");
 	});
 });

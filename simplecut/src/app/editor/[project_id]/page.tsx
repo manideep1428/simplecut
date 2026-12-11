@@ -3,7 +3,11 @@
 import { useParams, useSearchParams } from "next/navigation";
 import { RequireAuthGate } from "@/components/auth/require-auth-gate";
 import { RequireOnboardingGate } from "@/components/onboarding/require-onboarding-gate";
-import { isValidWorkspaceMode } from "@/lib/workspace-navigation";
+import {
+	isValidWorkspaceMode,
+	resolveEditorActiveMode,
+	syncEditorModeInBrowserUrl,
+} from "@/lib/workspace-navigation";
 import {
 	ResizablePanelGroup,
 	ResizablePanel,
@@ -19,9 +23,9 @@ import { MigrationDialog } from "@/project/components/migration-dialog";
 import { usePanelStore } from "@/editor/panel-store";
 import { usePasteMedia } from "@/media/use-paste-media";
 import { MobileGate } from "@/components/editor/mobile-gate";
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { useEditor } from "@/editor/use-editor";
-import { useWorkspaceStore } from "@/editor/workspace-store";
+import { useWorkspaceStore, type WorkspaceMode } from "@/editor/workspace-store";
 import { Cancel01Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Button } from "@/components/editor-ui/button";
@@ -63,17 +67,51 @@ function EditorPageContent() {
 	const projectId = params.project_id as string;
 	const workspaceMode = useWorkspaceStore((state) => state.workspaceMode);
 	const setWorkspaceMode = useWorkspaceStore((state) => state.setWorkspaceMode);
+	const syncModeFromUrl = useWorkspaceStore((state) => state.syncModeFromUrl);
 	const requestedMode = searchParams.get("mode");
+	const [hasSyncedInitialUrl, setHasSyncedInitialUrl] = useState(false);
+	const lastHandledRouteKeyRef = useRef<string | null>(null);
 
 	useEffect(() => {
-		if (isValidWorkspaceMode(requestedMode)) {
-			setWorkspaceMode(requestedMode);
-		}
-	}, [requestedMode, setWorkspaceMode]);
+		const liveUrlMode =
+			typeof window !== "undefined"
+				? new URLSearchParams(window.location.search).get("mode")
+				: requestedMode;
 
-	const activeMode = isValidWorkspaceMode(requestedMode)
-		? requestedMode
-		: workspaceMode;
+		// Ignore stale async useSearchParams updates that lag behind window.location.search after tab switches
+		if (requestedMode !== liveUrlMode) {
+			setHasSyncedInitialUrl(true);
+			return;
+		}
+
+		if (isValidWorkspaceMode(requestedMode)) {
+			const routeKey = `${projectId}:${requestedMode}`;
+			const currentStoreMode = useWorkspaceStore.getState().workspaceMode;
+			if (
+				lastHandledRouteKeyRef.current !== routeKey &&
+				requestedMode !== currentStoreMode
+			) {
+				syncModeFromUrl(requestedMode);
+			}
+			lastHandledRouteKeyRef.current = routeKey;
+		} else {
+			syncEditorModeInBrowserUrl(useWorkspaceStore.getState().workspaceMode);
+		}
+
+		setHasSyncedInitialUrl(true);
+	}, [projectId, requestedMode, syncModeFromUrl]);
+
+	const activeMode = resolveEditorActiveMode({
+		hasSyncedInitialUrl,
+		requestedMode,
+		storeMode: workspaceMode,
+	});
+
+	const handleModeSwitch = (nextMode: WorkspaceMode) => {
+		lastHandledRouteKeyRef.current = `${projectId}:${nextMode}`;
+		setHasSyncedInitialUrl(true);
+		setWorkspaceMode(nextMode);
+	};
 
 	return (
 		<RequireAuthGate
@@ -85,18 +123,30 @@ function EditorPageContent() {
 				<EditorProvider projectId={projectId}>
 					<GeminiChatProvider>
 						{activeMode === "chat" ? (
-							<div className="bg-background flex h-screen min-h-0 w-full flex-1 flex-col overflow-hidden">
+							<div
+								data-testid="agent-workspace-shell"
+								className="bg-background flex h-screen min-h-0 w-full flex-1 flex-col overflow-hidden"
+							>
 								<DegradedRendererBanner />
-								<EditorHeader />
+								<EditorHeader
+									activeMode={activeMode}
+									onModeChange={handleModeSwitch}
+								/>
 								<AgentChatWorkspace projectId={projectId} />
 								<MigrationDialog />
 							</div>
 						) : (
 							<>
-								<SidebarInset className="min-w-0 overflow-hidden">
+								<SidebarInset
+									data-testid="studio-workspace-shell"
+									className="min-w-0 overflow-hidden"
+								>
 									<div className="bg-background flex min-h-0 w-full flex-1 flex-col overflow-hidden">
 										<DegradedRendererBanner />
-										<EditorHeader />
+										<EditorHeader
+											activeMode={activeMode}
+											onModeChange={handleModeSwitch}
+										/>
 										<div className="min-h-0 min-w-0 flex-1">
 											<EditorLayout />
 										</div>
