@@ -1,0 +1,562 @@
+"use client";
+
+import { useState } from "react";
+import { toast } from "sonner";
+import {
+	Download04Icon,
+	SparklesIcon,
+	Video01Icon,
+	ArrowDown01Icon,
+	ArrowUp01Icon,
+	MusicNote03Icon,
+} from "@hugeicons/core-free-icons";
+import { HugeiconsIcon } from "@hugeicons/react";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { EditorCore } from "@/core";
+import { captionActions } from "@/captions/commands";
+import { insertLyriaMusicTrack } from "@/gemini/music-insert";
+import { insertOpenverseSoundEffect } from "@/sound-effects/timeline-insert";
+import type { OpenverseSoundEffect } from "@/sound-effects/types";
+import type { GeminiTransformResult } from "@/gemini/chat-store";
+import { insertRenderedVideoLayer } from "@/studio-layers/timeline";
+
+function formatSrtTime(seconds: number): string {
+	const hrs = Math.floor(seconds / 3600);
+	const mins = Math.floor((seconds % 3600) / 60);
+	const secs = Math.floor(seconds % 60);
+	const ms = Math.floor((seconds % 1) * 1000);
+	return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+
+function formatShortTime(seconds: number): string {
+	const mins = Math.floor(seconds / 60);
+	const secs = (seconds % 60).toFixed(1);
+	return `${mins}:${secs.padStart(4, "0")}`;
+}
+
+export function GeminiTransformCard({
+	transform,
+}: {
+	transform: GeminiTransformResult;
+}) {
+	const [showLogs, setShowLogs] = useState(false);
+	const isCaption = transform.mode === "caption" || transform.decision === "caption";
+	const isMusic = transform.mode === "create_music" || transform.decision === "create_music";
+	const isSoundEffects = transform.mode === "sound_effects" || transform.decision === "sound_effects";
+	const isRemoveAudio = transform.mode === "remove_audio" || transform.decision === "remove_audio";
+	const isFaceswap = transform.mode === "colab_faceswap" || transform.decision === "colab_faceswap";
+	const isVeo = transform.mode === "veo_generate" || transform.decision === "veo" || transform.veoStarted;
+	const isVideoEffects = transform.mode === "video_effects";
+
+	const [cues, setCues] = useState(transform.captions || []);
+	const [applied, setApplied] = useState(Boolean(transform.details?.trackId));
+	const [musicApplied, setMusicApplied] = useState(false);
+	const [playbackError, setPlaybackError] = useState<string | null>(null);
+	const [addingVideoLayer, setAddingVideoLayer] = useState(false);
+
+	const addVideoLayer = async (url: string) => {
+		setAddingVideoLayer(true);
+		try {
+			await insertRenderedVideoLayer(EditorCore.getInstance(), url);
+			toast.success("Added rendered video as a layer.");
+		} catch (error) {
+			toast.error(error instanceof Error ? error.message : "Could not add the video layer.");
+		} finally {
+			setAddingVideoLayer(false);
+		}
+	};
+
+	const handleTextChange = (index: number, newText: string) => {
+		const next = [...cues];
+		next[index] = { ...next[index], text: newText };
+		setCues(next);
+		setApplied(false);
+	};
+
+	const handleApplyToTimeline = () => {
+		try {
+			const editor = EditorCore.getInstance();
+			if (!editor) {
+				toast.error("Editor is not ready yet.");
+				return;
+			}
+			const trackId = captionActions.replaceFromCues({ editor, cues });
+			if (trackId) {
+				setApplied(true);
+				toast.success(`Updated ${cues.length} captions on timeline!`);
+			}
+		} catch (err: any) {
+			toast.error("Failed to apply captions: " + (err?.message || String(err)));
+		}
+	};
+
+	const handleApplyMusicToTimeline = () => {
+		try {
+			const editor = EditorCore.getInstance();
+			if (!editor) {
+				toast.error("Editor is not ready yet.");
+				return;
+			}
+			if (!transform.audioUrl) {
+				toast.error("No audio track available.");
+				return;
+			}
+			const trackId = insertLyriaMusicTrack({
+				editor,
+				audioUrl: transform.audioUrl,
+				title: `${transform.genre || "AI"} Music (${transform.mood || "BGM"})`,
+				durationSeconds: transform.durationSeconds || 15,
+			});
+			if (trackId) {
+				setMusicApplied(true);
+				toast.success("Added AI music track to timeline!");
+			}
+		} catch (err: any) {
+			toast.error("Failed to add music track: " + (err?.message || String(err)));
+		}
+	};
+
+	const handleCopyTranscript = () => {
+		const full = cues.map((c) => c.text).join(" ");
+		void navigator.clipboard.writeText(full);
+		toast.success("Transcript copied to clipboard!");
+	};
+
+	const handleDownloadSrt = () => {
+		let srt = "";
+		cues.forEach((c, idx) => {
+			const start = formatSrtTime(c.startTime);
+			const end = formatSrtTime(c.startTime + c.duration);
+			srt += `${idx + 1}\n${start} --> ${end}\n${c.text}\n\n`;
+		});
+		const blob = new Blob([srt], { type: "text/plain;charset=utf-8" });
+		const url = URL.createObjectURL(blob);
+		const a = document.createElement("a");
+		a.href = url;
+		a.download = "captions.srt";
+		a.click();
+		URL.revokeObjectURL(url);
+		toast.success("Downloaded captions.srt");
+	};
+
+	const title = isCaption
+		? "AI Captions & Subtitles Layer"
+		: isMusic
+			? "AI Music Generation"
+			: isRemoveAudio
+				? "Audio Stripped (Silent Video)"
+				: isVeo
+					? "AI Video Generation"
+					: isFaceswap
+						? "Human-Depth Mask & Face Swap Pipeline"
+						: isVideoEffects
+							? "Face-Tracking Effects"
+							: "Edited Video Output";
+
+	const icon = isCaption
+		? MusicNote03Icon
+		: isMusic
+			? MusicNote03Icon
+			: isRemoveAudio
+				? Video01Icon
+				: isVeo
+					? SparklesIcon
+					: isFaceswap
+						? SparklesIcon
+						: Video01Icon;
+
+	const iconColor = isCaption
+		? "size-4 text-amber-500"
+		: isMusic
+			? "size-4 text-indigo-400"
+			: isRemoveAudio
+				? "size-4 text-rose-400"
+				: isVeo
+					? "size-4 text-sky-400"
+					: isFaceswap
+						? "size-4 text-purple-500"
+						: "size-4 text-emerald-500";
+
+	const details = transform.details as Record<string, any> | undefined;
+
+	return (
+		<div className="w-full min-w-0 overflow-hidden rounded-xl border border-border bg-card p-3.5 shadow-xs">
+			<div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-2.5">
+				<div className="flex min-w-0 items-center gap-2">
+					<HugeiconsIcon icon={icon} className={`${iconColor} shrink-0`} />
+					<span className="truncate text-xs font-semibold">{title}</span>
+				</div>
+				<div className="shrink-0">
+					{isCaption ? (
+						<Badge className="border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-300">
+							📝 AI Audio • Editable
+						</Badge>
+					) : isMusic ? (
+						<Badge className="border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-300">
+							🎵 AI Music • 192kbps
+						</Badge>
+					) : isRemoveAudio ? (
+						<Badge className="border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300">
+							🔇 Audio Stripped • Silent
+						</Badge>
+					) : isVeo ? (
+						<Badge className="border-sky-500/30 bg-sky-500/10 text-sky-600 dark:text-sky-300">
+							🎬 AI Video
+						</Badge>
+					) : isFaceswap ? (
+						<Badge className="border-purple-500/30 bg-purple-500/10 text-purple-600 dark:text-purple-300">
+							🎭 Face Swap Active
+						</Badge>
+					) : isVideoEffects ? (
+						<Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300">
+							Effects Rendered
+						</Badge>
+					) : (
+						<Badge className="border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300">
+							Rendered Output
+						</Badge>
+					)}
+				</div>
+			</div>
+
+			<div className="mt-2 text-xs text-muted-foreground">
+				{transform.status === "error" ? (
+					<div className="rounded-lg border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-destructive">
+						{transform.message}
+					</div>
+				) : (
+					<p>{transform.message}</p>
+				)}
+				{isVeo &&
+					transform.status !== "error" &&
+					(transform.durationSeconds || transform.segmentsProcessed) && (
+						<div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[0.65rem] text-sky-400/90">
+							{transform.durationSeconds && (
+								<span>Duration: {Math.round(transform.durationSeconds)}s</span>
+							)}
+							{transform.segmentsProcessed && transform.segmentsProcessed > 1 && (
+								<>
+									<span>•</span>
+									<span>{transform.segmentsProcessed} merged segments</span>
+								</>
+							)}
+						</div>
+					)}
+				{transform.reasoning && (
+					<p className="mt-1 text-[0.7rem] text-foreground/80 italic">
+						💡 <strong>Agent Decision:</strong> {transform.reasoning}
+					</p>
+				)}
+				{transform.jobId && (
+					<div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[0.65rem] text-muted-foreground/80">
+						<span>Job ID: {transform.jobId}</span>
+						<span>•</span>
+						<span className="capitalize">{transform.status || "completed"}</span>
+						{details?.compositeMode && (
+							<>
+								<span>•</span>
+								<span>Mode: {String(details.compositeMode)}</span>
+							</>
+						)}
+						{details?.colormap && (
+							<>
+								<span>•</span>
+								<span>Colormap: {String(details.colormap)}</span>
+							</>
+						)}
+					</div>
+				)}
+			</div>
+
+			{/* Interactive Editable Captions Layer */}
+			{isCaption && cues.length > 0 && (
+				<div className="mt-3 space-y-2">
+					<div className="flex items-center justify-between text-[0.7rem] font-medium text-foreground/90">
+						<span>Editable Caption Cues ({cues.length}):</span>
+						<span className="text-[0.65rem] text-muted-foreground">
+							Click to correct misspellings
+						</span>
+					</div>
+
+					<div className="max-h-56 overflow-y-auto space-y-1.5 rounded-lg border border-border/80 bg-background/50 p-2">
+						{cues.map((cue, idx) => (
+							<div
+								key={cue.id || idx}
+								className="flex items-center gap-2 rounded border border-border/60 bg-muted/20 px-2 py-1.5 transition-colors focus-within:border-primary/60"
+							>
+								<span className="shrink-0 font-mono text-[0.65rem] text-muted-foreground/80">
+									[{formatShortTime(cue.startTime)} → {formatShortTime(cue.startTime + cue.duration)}]
+								</span>
+								<input
+									type="text"
+									value={cue.text}
+									onChange={(e) => handleTextChange(idx, e.target.value)}
+									className="flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
+									placeholder="Caption text..."
+								/>
+							</div>
+						))}
+					</div>
+
+					<div className="flex flex-wrap items-center justify-between gap-1.5 pt-1">
+						<div className="flex items-center gap-1.5">
+							<Button
+								type="button"
+								variant="default"
+								size="sm"
+								onClick={handleApplyToTimeline}
+								className="h-7 text-xs bg-amber-600 hover:bg-amber-700 text-white"
+							>
+								<HugeiconsIcon icon={SparklesIcon} className="mr-1 size-3.5" />
+								{applied ? "Re-apply to Timeline" : "Add to Timeline"}
+							</Button>
+							<Button
+								type="button"
+								variant="outline"
+								size="sm"
+								onClick={handleCopyTranscript}
+								className="h-7 text-xs"
+							>
+								Copy
+							</Button>
+						</div>
+						<Button
+							type="button"
+							variant="ghost"
+							size="sm"
+							onClick={handleDownloadSrt}
+							className="h-7 text-xs text-muted-foreground hover:text-foreground"
+						>
+							<HugeiconsIcon icon={Download04Icon} className="mr-1 size-3" />
+							.SRT
+						</Button>
+					</div>
+				</div>
+			)}
+
+			{/* Interactive Openverse Sound Effects Card */}
+			{isSoundEffects && (transform.soundEffects?.length ?? 0) > 0 && (
+				<div className="mt-3 space-y-2 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3">
+					<div className="flex items-center justify-between text-[0.7rem] font-medium text-foreground">
+						<span>
+							Openverse Sound Effects{transform.query ? ` · "${transform.query}"` : ""}
+						</span>
+						<span className="text-[0.65rem] text-muted-foreground">
+							{transform.soundEffects!.length} match(es)
+						</span>
+					</div>
+					<div className="max-h-60 space-y-1.5 overflow-y-auto">
+						{transform.soundEffects!.map((sfx: OpenverseSoundEffect) => (
+							<div
+								key={sfx.id}
+								className="rounded border border-border/70 bg-background/60 p-2 space-y-1.5"
+							>
+								<div className="flex items-center justify-between gap-2">
+									<div className="min-w-0">
+										<p className="truncate text-xs font-medium text-foreground">
+											{sfx.title}
+										</p>
+										<p className="text-[0.65rem] text-muted-foreground truncate">
+											{sfx.durationSeconds}s · {sfx.license?.toUpperCase() || "CC"}
+											{sfx.creator ? ` · by ${sfx.creator}` : ""}
+										</p>
+									</div>
+									<Button
+										type="button"
+										size="sm"
+										variant="secondary"
+										className="h-6 px-2 text-[11px] shrink-0"
+										onClick={() => {
+											try {
+												const editor = EditorCore.getInstance();
+												insertOpenverseSoundEffect({
+													editor,
+													effect: sfx,
+													startTimeSeconds: transform.startSeconds,
+													gainDb: transform.gainDb,
+												});
+												toast.success(`Added "${sfx.title}" to timeline`, {
+													action: { label: "Undo", onClick: () => editor.command.undo() },
+												});
+											} catch (err: any) {
+												toast.error(err?.message || "Failed to add sound effect.");
+											}
+										}}
+									>
+										+ Timeline
+									</Button>
+								</div>
+								<audio
+									controls
+									preload="none"
+									src={sfx.streamUrl || sfx.url}
+									className="h-7 w-full"
+								/>
+							</div>
+						))}
+					</div>
+				</div>
+			)}
+
+			{/* Interactive Music Player Card */}
+			{isMusic && (
+				<div className="mt-3 space-y-2 rounded-lg border border-indigo-500/20 bg-indigo-500/5 p-3">
+					<div className="flex flex-wrap items-center gap-1.5">
+						{transform.genre && (
+							<span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[0.65rem] font-medium text-indigo-400 capitalize">
+								Genre: {transform.genre}
+							</span>
+						)}
+						{transform.mood && (
+							<span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[0.65rem] font-medium text-indigo-400 capitalize">
+								Mood: {transform.mood}
+							</span>
+						)}
+						{transform.tempo && (
+							<span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[0.65rem] font-medium text-indigo-400">
+								{transform.tempo} BPM
+							</span>
+						)}
+						{transform.durationSeconds && (
+							<span className="rounded bg-indigo-500/15 px-2 py-0.5 font-mono text-[0.65rem] font-medium text-indigo-400">
+								{transform.durationSeconds}s
+							</span>
+						)}
+					</div>
+
+					{transform.audioUrl && (
+						<div className="mt-1">
+							<audio controls src={transform.audioUrl} className="h-8 w-full" />
+						</div>
+					)}
+
+					<div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+						<Button
+							type="button"
+							variant="default"
+							size="sm"
+							onClick={handleApplyMusicToTimeline}
+							className="h-7 text-xs bg-indigo-600 hover:bg-indigo-700 text-white"
+						>
+							<HugeiconsIcon icon={SparklesIcon} className="mr-1 size-3.5" />
+							{musicApplied ? "Re-add to Timeline" : "Add to Timeline"}
+						</Button>
+
+						{transform.downloadUrl && (
+							<Button
+								variant="outline"
+								size="sm"
+								nativeButton={false}
+								className="h-7 text-xs"
+								render={
+									<a
+										href={transform.downloadUrl}
+										target="_blank"
+										rel="noreferrer"
+										download="ai_music.mp3"
+									/>
+								}
+							>
+								<HugeiconsIcon icon={Download04Icon} className="mr-1 size-3" />
+								Download .MP3
+							</Button>
+						)}
+					</div>
+				</div>
+			)}
+
+			{transform.videoUrl && transform.status !== "error" && (
+				<div className="mt-2.5 overflow-hidden rounded-lg border border-border bg-black">
+					{isFaceswap && (
+						<div className="bg-purple-950/40 px-2.5 py-1 text-[0.65rem] font-medium text-purple-300 flex items-center justify-between border-b border-purple-900/30">
+							<span>Human-Depth Masked Video</span>
+							<span className="text-[0.6rem] text-purple-400">Depth Masking</span>
+						</div>
+					)}
+					{isRemoveAudio && (
+						<div className="bg-rose-950/40 px-2.5 py-1 text-[0.65rem] font-medium text-rose-300 flex items-center justify-between border-b border-rose-900/30">
+							<span>Silent Video (Audio Stripped)</span>
+							<span className="text-[0.6rem] text-rose-400">Lossless Stream Copy</span>
+						</div>
+					)}
+					{playbackError ? (
+						<div className="p-3 text-xs text-rose-300">{playbackError}</div>
+					) : (
+						<video
+							key={transform.videoUrl}
+							controls
+							playsInline
+							preload="metadata"
+							src={transform.videoUrl}
+							onError={() =>
+								setPlaybackError(
+									"Video stream could not be decoded in this browser. Use Download Media or retry.",
+								)
+							}
+							className="max-h-56 w-full object-contain"
+						/>
+					)}
+					<div className="flex justify-end border-t border-border bg-card p-2">
+						<Button type="button" size="sm" variant="secondary" disabled={addingVideoLayer}
+							onClick={() => { if (transform.videoUrl) void addVideoLayer(transform.videoUrl); }}>
+							{addingVideoLayer ? "Importing video" : "Add as video layer"}
+						</Button>
+					</div>
+				</div>
+			)}
+
+			{!isMusic && !isSoundEffects && transform.audioUrl && (
+				<div className="mt-2">
+					<label className="text-[0.65rem] font-medium text-muted-foreground">
+						Extracted Audio Track
+					</label>
+					<audio controls src={transform.audioUrl} className="mt-1 h-8 w-full" />
+				</div>
+			)}
+
+			{/* Pipeline Execution Logs */}
+			{transform.logs && transform.logs.length > 0 && (
+				<div className="mt-2.5">
+					<button
+						type="button"
+						onClick={() => setShowLogs(!showLogs)}
+						className="flex items-center gap-1 text-[0.68rem] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
+					>
+						<span>{showLogs ? "Hide" : "View"} Execution Logs ({transform.logs.length})</span>
+						<HugeiconsIcon icon={showLogs ? ArrowUp01Icon : ArrowDown01Icon} className="size-3" />
+					</button>
+					{showLogs && (
+						<div className="mt-1.5 max-h-36 overflow-y-auto rounded bg-black/60 p-2 font-mono text-[0.62rem] text-emerald-400/90 space-y-0.5">
+							{transform.logs.map((log, idx) => (
+								<div key={idx} className="whitespace-pre-wrap [overflow-wrap:anywhere]">{log}</div>
+							))}
+						</div>
+					)}
+				</div>
+			)}
+
+			{transform.downloadUrl && (
+				<div className="mt-3 flex justify-end">
+					<Button
+						variant="outline"
+						size="sm"
+						nativeButton={false}
+						className="h-7 text-xs"
+						render={
+							<a
+								href={transform.downloadUrl}
+								target="_blank"
+								rel="noreferrer"
+								download
+							/>
+						}
+					>
+						<HugeiconsIcon icon={Download04Icon} className="mr-1 size-3" />
+						Download {isFaceswap ? "Masked Video" : "Media"}
+					</Button>
+				</div>
+			)}
+		</div>
+	);
+}
