@@ -1530,12 +1530,14 @@ describe("Hono Media Backend Tests", () => {
         expect(res12.model).toBe("gemini-omni-1.2-flash");
         expect(existsSync(join(tempDir, res12.videoFilename))).toBe(true);
 
-        // 2) Automatic fallback from Omni Flash 1.2 -> 1.1 (clamped to 10s max on 1.1)
-        const fallbackModels: string[] = [];
-        const fallbackDurations: string[] = [];
-        const res11 = await generateVeoVideo(
+        // 2) Retries transient internal errors on Omni Flash 1.2 ONLY and upgrades deprecated 1.1 requests -> 1.2 (15s cap)
+        const retriedModels: string[] = [];
+        const retriedDurations: string[] = [];
+        let internalAttempt = 0;
+        const resRetry12 = await generateVeoVideo(
           {
             prompt: "Fast camera pan across city",
+            model: "gemini-omni-1.1-flash",
             durationSeconds: 14,
             aspectRatio: "9:16",
             targetDir: tempDir,
@@ -1544,18 +1546,19 @@ describe("Hono Media Backend Tests", () => {
             ({
               interactions: {
                 create: async (params: any) => {
-                  fallbackModels.push(params.model);
-                  fallbackDurations.push(params.response_format?.duration);
-                  if (params.model === "gemini-omni-1.2-flash") {
-                    throw new Error("404 gemini-omni-1.2-flash unavailable");
+                  retriedModels.push(params.model);
+                  retriedDurations.push(params.response_format?.duration);
+                  internalAttempt++;
+                  if (internalAttempt === 1) {
+                    throw new Error("Internal error encountered.");
                   }
                   return {
-                    id: "int_omni_11",
+                    id: "int_omni_12_retry",
                     status: "completed",
                     outputs: [
                       {
                         type: "video",
-                        data: Buffer.from("mock-mp4-omni-11").toString("base64"),
+                        data: Buffer.from("mock-mp4-omni-12-retry").toString("base64"),
                       },
                     ],
                   };
@@ -1563,10 +1566,10 @@ describe("Hono Media Backend Tests", () => {
               },
             }) as any
         );
-        expect(fallbackModels).toEqual(["gemini-omni-1.2-flash", "gemini-omni-1.1-flash"]);
-        expect(fallbackDurations).toEqual(["14s", "10s"]);
-        expect(res11.model).toBe("gemini-omni-1.1-flash");
-        expect(existsSync(join(tempDir, res11.videoFilename))).toBe(true);
+        expect(retriedModels).toEqual(["gemini-omni-1.2-flash", "gemini-omni-1.2-flash"]);
+        expect(retriedDurations).toEqual(["14s", "14s"]);
+        expect(resRetry12.model).toBe("gemini-omni-1.2-flash");
+        expect(existsSync(join(tempDir, resRetry12.videoFilename))).toBe(true);
 
         // 3) Guaranteed FFmpeg fallback when prompt contains colons/quotes (zero 404 on stream)
         const fallbackLocal = await generateVeoVideo({

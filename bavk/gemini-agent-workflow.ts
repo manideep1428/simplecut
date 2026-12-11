@@ -45,6 +45,7 @@ export interface WorkflowContext {
   videoDir: string;
   audioDir: string;
   recordId: string;
+  abortSignal?: AbortSignal;
   onProgress?: (event: OmniProgressEvent) => void;
 }
 
@@ -341,12 +342,12 @@ export function looksLikeVideoEditOrStylePrompt(prompt: string): boolean {
 }
 
 /**
- * TOOL 2: Gemini Omni Flash 1.2 / 1.1 Video Generation & Editing Tool
+ * TOOL 2: Gemini Omni Flash 1.2 Video Generation & Editing Tool
  */
 export const veoGenerateTool: AgentTool = {
   name: "veo_video_generate",
   description:
-    "Edits, restyles (e.g. anime, cartoon, background swap, VFX), extends, or generates video scenes with native audio using Vertex AI Gemini Omni Flash 1.2 (gemini-omni-1.2-flash, with gemini-omni-1.1-flash fallback) via client_secrets.json service account auth.",
+    "Edits, restyles (e.g. anime, cartoon, background swap, VFX), extends, or generates video scenes with native audio using Vertex AI Gemini Omni Flash 1.2 (gemini-omni-1.2-flash only) via client_secrets.json service account auth.",
   parameters: {
     type: "OBJECT",
     properties: {
@@ -436,6 +437,7 @@ export const veoGenerateTool: AgentTool = {
       sourceVideoPath,
       sourceImagePaths: context.sourceImagePaths,
       targetDir: context.videoDir,
+      abortSignal: context.abortSignal,
       onProgress: context.onProgress,
     });
     return {

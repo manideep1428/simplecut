@@ -44,7 +44,6 @@ export const GEMINI_IMAGE_EDIT_MODEL = "gemini-nano-banana-2.1";
 export const GEMINI_IMAGE_EDIT_MODEL_LABEL = "Nano Banana 2.1";
 
 export const GEMINI_VIDEO_EDIT_MODEL = "gemini-omni-1.2-flash";
-export const GEMINI_VIDEO_EDIT_FALLBACK_MODEL = "gemini-omni-1.1-flash";
 export const GEMINI_VIDEO_EDIT_MODEL_LABEL = "Omni Flash 1.2";
 export const GEMINI_VIDEO_EDIT_MAX_SECONDS = 15;
 

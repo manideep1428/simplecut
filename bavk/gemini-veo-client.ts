@@ -21,7 +21,6 @@ import {
 
 export const OMNI_FLASH_MODELS = [
   "gemini-omni-1.2-flash",
-  "gemini-omni-1.1-flash",
 ] as const;
 
 export type OmniFlashModel = (typeof OMNI_FLASH_MODELS)[number];
@@ -554,9 +553,8 @@ Respond ONLY with valid JSON in this exact structure:
   };
 }
 
-function clampOmniDuration(model: string, requestedSeconds: number): number {
-  const maxSeconds = model === "gemini-omni-1.1-flash" ? 10 : 15;
-  return Math.max(3, Math.min(maxSeconds, Math.round(requestedSeconds)));
+function clampOmniDuration(_model: string, requestedSeconds: number): number {
+  return Math.max(3, Math.min(15, Math.round(requestedSeconds)));
 }
 
 /**
@@ -922,7 +920,13 @@ function extractReadableVertexError(errOrMessage: unknown): string {
 }
 
 function isNonRetryablePolicyError(message: string): boolean {
-  return /prohibited_content|responsible\s+ai|safety|policy|blocked|invalid_argument|malformed|corrupted|could\s+not\s+be\s+decoded/i.test(
+  return /prohibited_content|responsible\s+ai|safety|policy|blocked|invalid_argument|malformed|corrupted|could\s+not\s+be\s+decoded|not\s+supported\s+by\s+the\s+interactions\s+api/i.test(
+    message
+  );
+}
+
+function isTransientOmniError(message: string): boolean {
+  return /internal\s+error|unavailable|resource_exhausted|quota|rate\s*limit|too\s+many\s+requests|deadline_exceeded|timed\s*out|timeout|429|500|502|503|504|network|econnreset|socket|fetch\s+failed|did\s+not\s+return\s+a\s+playable\s+video/i.test(
     message
   );
 }
@@ -1378,15 +1382,18 @@ async function runSingleOmniClip({
   tag: string;
   runFfmpeg: typeof runFfmpegArgs;
 }): Promise<{ model: string; task: VeoTask; durationSeconds: number }> {
-  let lastError = "Gemini Omni Flash did not return a playable video.";
-  let primaryModelError: string | undefined;
+  let lastError = "Gemini Omni Flash 1.2 did not return a playable video.";
+  const isTestEnv = process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test";
+  const maxTransientAttempts = 3;
 
-  for (const candidateModel of requestedModels) {
+  for (const rawModel of requestedModels) {
+    const candidateModel =
+      rawModel === "gemini-omni-1.1-flash" ? "gemini-omni-1.2-flash" : rawModel;
     if (abortSignal?.aborted) {
       throw new Error("Video editing was cancelled.");
     }
 
-    const maxModelSeconds = candidateModel === "gemini-omni-1.1-flash" ? 10 : 15;
+    const maxModelSeconds = 15;
     let videoBase64 = inlineVideoBase64;
     let videoMimeType = inlineVideoMimeType || "video/mp4";
     let audioSourcePath: string | undefined;
@@ -1463,141 +1470,163 @@ async function runSingleOmniClip({
       }
     };
 
-    let retriedSilent = false;
-    try {
-      let interaction: any = await invokeOmni(built.payload);
-      const initialCheck = extractOmniVideoData(interaction);
-      if (initialCheck.errorMessage) {
-        if (
-          isSpeechEditRejection(initialCheck.errorMessage) &&
-          audioSourcePath &&
-          (built.task === "edit" || built.task === "extend")
-        ) {
-          const silentBase64 = await stripAudioToSilentBase64(audioSourcePath, workDir, runFfmpeg);
-          if (silentBase64) {
-            retriedSilent = true;
-            const silentBuilt = buildOmniVideoCreatePayload({
-              model: candidateModel,
-              prompt,
-              task: built.task,
-              aspectRatio,
-              durationSeconds,
-              resolution,
-              sourceVideoBase64: silentBase64,
-              sourceVideoMimeType: "video/mp4",
-              sourceImages,
-            });
-            interaction = await invokeOmni(silentBuilt.payload);
+    for (let attempt = 1; attempt <= maxTransientAttempts; attempt++) {
+      if (abortSignal?.aborted) {
+        throw new Error("Video editing was cancelled.");
+      }
+
+      let retriedSilent = false;
+      try {
+        let interaction: any = await invokeOmni(built.payload);
+        const initialCheck = extractOmniVideoData(interaction);
+        if (initialCheck.errorMessage) {
+          if (
+            isSpeechEditRejection(initialCheck.errorMessage) &&
+            audioSourcePath &&
+            (built.task === "edit" || built.task === "extend")
+          ) {
+            const silentBase64 = await stripAudioToSilentBase64(audioSourcePath, workDir, runFfmpeg);
+            if (silentBase64) {
+              retriedSilent = true;
+              const silentBuilt = buildOmniVideoCreatePayload({
+                model: candidateModel,
+                prompt,
+                task: built.task,
+                aspectRatio,
+                durationSeconds,
+                resolution,
+                sourceVideoBase64: silentBase64,
+                sourceVideoMimeType: "video/mp4",
+                sourceImages,
+              });
+              interaction = await invokeOmni(silentBuilt.payload);
+            } else {
+              throw new Error(initialCheck.errorMessage);
+            }
           } else {
             throw new Error(initialCheck.errorMessage);
           }
-        } else {
-          throw new Error(initialCheck.errorMessage);
         }
-      }
 
-      const extracted = extractOmniVideoData(interaction);
-      if (extracted.errorMessage) {
-        throw new Error(extracted.errorMessage);
-      }
+        const extracted = extractOmniVideoData(interaction);
+        if (extracted.errorMessage) {
+          throw new Error(extracted.errorMessage);
+        }
 
-      let wroteOutput = false;
-      if (extracted.base64) {
-        await Bun.write(outputPath, Buffer.from(extracted.base64, "base64"));
-        wroteOutput = true;
-      } else if (extracted.uri && /^https?:\/\//i.test(extracted.uri)) {
-        const res = await fetch(extracted.uri, { signal: abortSignal });
-        if (res.ok) {
-          await Bun.write(outputPath, await res.arrayBuffer());
+        let wroteOutput = false;
+        if (extracted.base64) {
+          await Bun.write(outputPath, Buffer.from(extracted.base64, "base64"));
           wroteOutput = true;
+        } else if (extracted.uri && /^https?:\/\//i.test(extracted.uri)) {
+          const res = await fetch(extracted.uri, { signal: abortSignal });
+          if (res.ok) {
+            await Bun.write(outputPath, await res.arrayBuffer());
+            wroteOutput = true;
+          }
         }
-      }
 
-      if (wroteOutput) {
-        if (built.task === "edit" && audioSourcePath && hasAudio) {
-          await restoreOriginalAudioIfNeeded({
-            outputPath,
-            originalVideoPath: audioSourcePath,
-            workDir,
-            forceRestore: retriedSilent,
-            runFfmpeg,
-          });
-        }
-        return {
-          model: candidateModel,
-          task: built.task,
-          durationSeconds: built.durationSeconds,
-        };
-      }
-    } catch (err: any) {
-      if (
-        isSpeechEditRejection(err) &&
-        audioSourcePath &&
-        !retriedSilent &&
-        (built.task === "edit" || built.task === "extend")
-      ) {
-        try {
-          const silentBase64 = await stripAudioToSilentBase64(audioSourcePath, workDir, runFfmpeg);
-          if (silentBase64) {
-            retriedSilent = true;
-            const silentBuilt = buildOmniVideoCreatePayload({
-              model: candidateModel,
-              prompt,
-              task: built.task,
-              aspectRatio,
-              durationSeconds,
-              resolution,
-              sourceVideoBase64: silentBase64,
-              sourceVideoMimeType: "video/mp4",
-              sourceImages,
+        if (wroteOutput) {
+          if (built.task === "edit" && audioSourcePath && hasAudio) {
+            await restoreOriginalAudioIfNeeded({
+              outputPath,
+              originalVideoPath: audioSourcePath,
+              workDir,
+              forceRestore: retriedSilent,
+              runFfmpeg,
             });
-            const retryInteraction = await invokeOmni(silentBuilt.payload);
-            const extractedRetry = extractOmniVideoData(retryInteraction);
-            if (extractedRetry.errorMessage) {
-              throw new Error(extractedRetry.errorMessage);
-            }
-            if (extractedRetry.base64) {
-              await Bun.write(outputPath, Buffer.from(extractedRetry.base64, "base64"));
-              if (built.task === "edit" && audioSourcePath && hasAudio) {
-                await restoreOriginalAudioIfNeeded({
-                  outputPath,
-                  originalVideoPath: audioSourcePath,
-                  workDir,
-                  forceRestore: true,
-                  runFfmpeg,
-                });
-              }
-              return {
+          }
+          return {
+            model: candidateModel,
+            task: built.task,
+            durationSeconds: built.durationSeconds,
+          };
+        }
+
+        throw new Error("Gemini Omni Flash 1.2 did not return a playable video.");
+      } catch (err: any) {
+        if (
+          isSpeechEditRejection(err) &&
+          audioSourcePath &&
+          !retriedSilent &&
+          (built.task === "edit" || built.task === "extend")
+        ) {
+          try {
+            const silentBase64 = await stripAudioToSilentBase64(audioSourcePath, workDir, runFfmpeg);
+            if (silentBase64) {
+              retriedSilent = true;
+              const silentBuilt = buildOmniVideoCreatePayload({
                 model: candidateModel,
+                prompt,
                 task: built.task,
-                durationSeconds: built.durationSeconds,
-              };
+                aspectRatio,
+                durationSeconds,
+                resolution,
+                sourceVideoBase64: silentBase64,
+                sourceVideoMimeType: "video/mp4",
+                sourceImages,
+              });
+              const retryInteraction = await invokeOmni(silentBuilt.payload);
+              const extractedRetry = extractOmniVideoData(retryInteraction);
+              if (extractedRetry.errorMessage) {
+                throw new Error(extractedRetry.errorMessage);
+              }
+              if (extractedRetry.base64) {
+                await Bun.write(outputPath, Buffer.from(extractedRetry.base64, "base64"));
+                if (built.task === "edit" && audioSourcePath && hasAudio) {
+                  await restoreOriginalAudioIfNeeded({
+                    outputPath,
+                    originalVideoPath: audioSourcePath,
+                    workDir,
+                    forceRestore: true,
+                    runFfmpeg,
+                  });
+                }
+                return {
+                  model: candidateModel,
+                  task: built.task,
+                  durationSeconds: built.durationSeconds,
+                };
+              }
+            }
+          } catch (retryErr: any) {
+            lastError = extractReadableVertexError(retryErr);
+            console.error(
+              `[GeminiVeoClient] Omni Flash (${candidateModel}, tag=${tag}) speech retry failed:`,
+              lastError,
+              { status: retryErr?.status, code: retryErr?.code }
+            );
+            if (abortSignal?.aborted || isNonRetryablePolicyError(lastError)) {
+              throw new Error(lastError);
             }
           }
-        } catch (retryErr: any) {
-          lastError = extractReadableVertexError(retryErr);
+        } else {
+          lastError = extractReadableVertexError(err);
           console.error(
-            `[GeminiVeoClient] Omni Flash (${candidateModel}, tag=${tag}) speech retry failed:`,
+            `[GeminiVeoClient] Omni Flash (${candidateModel}, tag=${tag}, attempt=${attempt}/${maxTransientAttempts}) failed:`,
             lastError,
-            { status: retryErr?.status, code: retryErr?.code }
+            { status: err?.status, code: err?.code, vertexai: Boolean((ai as any)?.vertexai) }
           );
-          if (isNonRetryablePolicyError(lastError)) throw new Error(lastError);
+          if (abortSignal?.aborted || isNonRetryablePolicyError(lastError)) {
+            throw new Error(lastError);
+          }
+        }
+
+        if (attempt < maxTransientAttempts && isTransientOmniError(lastError)) {
+          const delayMs = isTestEnv ? 5 : 1400 * attempt;
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delayMs);
+            abortSignal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true }
+            );
+          });
           continue;
         }
-      }
-
-      lastError = extractReadableVertexError(err);
-      if (!primaryModelError) primaryModelError = lastError;
-      console.error(
-        `[GeminiVeoClient] Omni Flash (${candidateModel}, tag=${tag}) failed:`,
-        lastError,
-        { status: err?.status, code: err?.code, vertexai: Boolean((ai as any)?.vertexai) }
-      );
-      if (/not supported by the interactions api/i.test(lastError) && primaryModelError !== lastError) {
-        throw new Error(primaryModelError);
-      }
-      if (isNonRetryablePolicyError(lastError)) {
-        throw new Error(lastError);
+        break;
       }
     }
   }
@@ -1619,12 +1648,12 @@ function sanitizeDrawtextLabel(text: string): string {
 const defaultClientFactory = () => getGoogleGenAiClient();
 
 /**
- * Generates or edits video via Vertex AI Gemini Omni Flash 1.2 (`gemini-omni-1.2-flash`)
- * with `gemini-omni-1.1-flash` fallback using `client_secrets.json` Interactions API auth:
+ * Generates or edits video via Vertex AI Gemini Omni Flash 1.2 (`gemini-omni-1.2-flash` only)
+ * using `client_secrets.json` Interactions API auth:
  * - Probes exact input video duration (never defaults source video edits to 5s)
  * - Automatically splits clips > 15s (e.g. 30s -> 15s + 15s, 57s -> 4 chunks) in sandbox,
- *   transforms each chunk cleanly with Omni Flash, and combines all edited segments in sandbox
- *   with normalized codecs & `+faststart` for instant HTML5 playback
+ *   transforms each chunk cleanly with Omni Flash 1.2 (with automatic transient retries),
+ *   and combines all edited segments in sandbox with normalized codecs & `+faststart` for instant HTML5 playback.
  * - Emits live progress steps and surfaces real Vertex AI errors instead of returning a blank 5s box.
  */
 export async function generateVeoVideo(
@@ -1644,12 +1673,13 @@ export async function generateVeoVideo(
   const videoFilename = `veo_${videoId}.mp4`;
   const destination = join(targetDir, videoFilename);
 
-  const requestedModels: string[] = request.model
-    ? [
-        request.model,
-        ...OMNI_FLASH_MODELS.filter((m) => m !== request.model),
-      ]
-    : [...OMNI_FLASH_MODELS];
+  const requestedModels: string[] =
+    request.model && request.model !== "gemini-omni-1.1-flash"
+      ? [
+          request.model,
+          ...OMNI_FLASH_MODELS.filter((m) => m !== request.model),
+        ]
+      : [...OMNI_FLASH_MODELS];
 
   const sourceImages = collectSourceImages(request);
   const hasFileVideo = Boolean(request.sourceVideoPath && existsSync(request.sourceVideoPath));
@@ -1706,7 +1736,7 @@ export async function generateVeoVideo(
         ) {
           try {
             const totalDur = sourceProbe.durationSeconds ?? effectiveRequestedDuration;
-            const maxSegLen = requestedModels[0] === "gemini-omni-1.1-flash" ? 10 : 15;
+            const maxSegLen = 15;
             const plan = computeVideoSegmentPlan(totalDur, maxSegLen);
 
             let inputSegments: string[] = [request.sourceVideoPath];
