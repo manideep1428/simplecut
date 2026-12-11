@@ -1,6 +1,6 @@
 export const MAX_ONBOARDING_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
 export const MIN_ONBOARDING_VIDEOS = 3;
-export const MAX_ONBOARDING_VIDEOS = 5;
+export const MAX_ONBOARDING_VIDEOS = 10;
 
 export const ALLOWED_ONBOARDING_VIDEO_EXTENSIONS = [
 	".mp4",
@@ -184,6 +184,14 @@ export function isOnboardingComplete(
 			typeof state.skillsCount === "number" &&
 			state.skillsCount > 0,
 	);
+}
+
+export function hasSatisfiedOnboardingGate(
+	state: { status?: string; skillsCount?: number } | null | undefined,
+): boolean {
+	if (!state) return false;
+	if (state.status === "skipped" || state.status === "learning") return true;
+	return isOnboardingComplete(state);
 }
 
 export function extractUserSkillForChat(
@@ -413,4 +421,82 @@ export async function analyzeOnboardingStyle({
 		throw new Error("AI style analyzer finished without returning a skill.");
 	}
 	return finalSkill;
+}
+
+export interface BackgroundStyleJobRecord {
+	jobId: string;
+	ownerId: string;
+	status: "queued" | "running" | "completed" | "failed";
+	stage: string;
+	message: string;
+	progress: number;
+	videoCount: number;
+	videoNames: string[];
+	thoughts?: string[];
+	skill?: GeneratedUserSkillDraft;
+	savedSkillId?: string;
+	error?: string;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export async function startBackgroundStyleJob({
+	jobId,
+	videos,
+	userNotes,
+	signal,
+}: {
+	jobId?: string;
+	videos: OnboardingSourceVideo[];
+	userNotes?: string;
+	signal?: AbortSignal;
+}): Promise<BackgroundStyleJobRecord> {
+	if (!canStartStyleAnalysis(videos.length)) {
+		throw new Error(
+			`Upload between ${MIN_ONBOARDING_VIDEOS} and ${MAX_ONBOARDING_VIDEOS} reference videos before learning your style.`,
+		);
+	}
+
+	const response = await fetch("/api/onboarding/jobs/start", {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify({
+			...(jobId ? { jobId } : {}),
+			videos,
+			userNotes,
+		}),
+		signal,
+	});
+
+	const payload = await response.json().catch(() => null);
+	if (!response.ok || !payload?.ok || !payload.job) {
+		throw new Error(
+			payload?.error || `Failed to start background style job (${response.status}).`,
+		);
+	}
+	return payload.job as BackgroundStyleJobRecord;
+}
+
+export async function fetchBackgroundStyleJob(
+	jobId: string,
+): Promise<BackgroundStyleJobRecord | null> {
+	const res = await fetch(
+		`/api/onboarding/jobs/${encodeURIComponent(jobId)}`,
+		{ cache: "no-store" },
+	);
+	if (res.status === 404) return null;
+	const payload = await res.json().catch(() => null);
+	if (!res.ok || !payload?.ok) {
+		throw new Error(payload?.error || `Unable to read style job (${res.status}).`);
+	}
+	return (payload.job as BackgroundStyleJobRecord | null) ?? null;
+}
+
+export async function fetchLatestBackgroundStyleJob(): Promise<BackgroundStyleJobRecord | null> {
+	const res = await fetch("/api/onboarding/jobs/latest", {
+		cache: "no-store",
+	});
+	const payload = await res.json().catch(() => null);
+	if (!res.ok || !payload?.ok) return null;
+	return (payload.job as BackgroundStyleJobRecord | null) ?? null;
 }

@@ -28,6 +28,7 @@ import {
 	getConvexReactClient,
 	setConvexHttpTokenFetcher,
 } from "@/lib/convex";
+import { BackgroundStyleJobSync } from "@/components/onboarding/background-style-job-sync";
 
 // Used only while rendering on the server. ConvexReactClient doesn't open a
 // connection until a hook runs, and hooks only run in the browser.
@@ -190,6 +191,7 @@ export function ConvexClientProvider({
 		<AuthKitProvider initialAuth={initialAuth}>
 			<ConvexProviderWithAuth client={client} useAuth={useAuthFromWorkOS}>
 				<ConvexHttpAndUserSync />
+				<BackgroundStyleJobSync />
 				{children}
 			</ConvexProviderWithAuth>
 		</AuthKitProvider>

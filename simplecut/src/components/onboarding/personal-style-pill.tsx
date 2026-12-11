@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useConvexAuth, useMutation, useQuery } from "convex/react";
-import { Check, Lock, Sparkles, SlidersHorizontal } from "lucide-react";
+import { Check, Loader2, Lock, Sparkles, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@convex/_generated/api";
 import {
@@ -23,17 +23,40 @@ export function PersonalStylePill() {
 		api.userSkills.getOnboardingState,
 		isAuthenticated ? {} : "skip",
 	);
+	const latestJob = useQuery(
+		api.userSkills.getLatestStyleJob,
+		isAuthenticated ? {} : "skip",
+	);
 	const setActiveSkill = useMutation(api.userSkills.setActiveSkill);
 
 	if (!isAuthenticated || onboardingState === undefined) {
 		return null;
 	}
 
+	const isLearning =
+		latestJob?.status === "queued" || latestJob?.status === "running";
 	const skills = (onboardingState.skills ?? []) as UserStyleSkillRecord[];
 	const activeSkill = onboardingState.activeSkill as UserStyleSkillRecord | null;
 	const latestSkill = activeSkill ?? skills[0] ?? null;
 
 	if (!latestSkill) {
+		if (isLearning && latestJob) {
+			return (
+				<Link href="/settings?tab=personality">
+					<InputGroupButton
+						type="button"
+						variant="outline"
+						size="sm"
+						aria-label={`Learning style (${latestJob.progress}%)`}
+						title={latestJob.message}
+						className="border-primary/40 bg-primary/10 text-primary h-8 shrink-0 gap-1.5 rounded-lg px-2 text-xs"
+					>
+						<Loader2 className="size-3.5 animate-spin" />
+						<span>Learning {latestJob.progress}%</span>
+					</InputGroupButton>
+				</Link>
+			);
+		}
 		return (
 			<Link href="/onboarding">
 				<InputGroupButton
@@ -41,7 +64,7 @@ export function PersonalStylePill() {
 					variant="outline"
 					size="sm"
 					aria-label="Bring your editing style"
-					title="Upload 3-5 videos to teach Gemini AI your personal editing style"
+					title="Upload 3–10 videos to teach Gemini AI your personal editing style"
 					className="h-8 shrink-0 gap-1.5 rounded-lg border-dashed px-2 text-xs text-muted-foreground hover:text-foreground"
 				>
 					<Sparkles className="size-3.5 text-primary" />
@@ -159,11 +182,16 @@ export function PersonalStylePill() {
 						</div>
 					)}
 
-					<div className="border-border/60 flex justify-end border-t pt-2.5">
-						<Button variant="outline" size="sm" asChild className="h-7 gap-1.5 text-xs">
+					<div className="border-border/60 flex items-center justify-between gap-2 border-t pt-2.5">
+						<Button variant="ghost" size="sm" asChild className="h-7 px-2 text-xs">
 							<Link href="/onboarding">
+								New Clips (3–10)
+							</Link>
+						</Button>
+						<Button variant="outline" size="sm" asChild className="h-7 gap-1.5 text-xs">
+							<Link href="/settings?tab=personality">
 								<SlidersHorizontal className="size-3" />
-								Manage / Re-analyze Videos
+								Personality Settings
 							</Link>
 						</Button>
 					</div>

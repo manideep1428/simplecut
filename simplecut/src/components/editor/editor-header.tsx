@@ -2,6 +2,8 @@
 
 import { Button } from "@/components/editor-ui/button";
 import { useRef, useState } from "react";
+import Link from "next/link";
+import { Settings } from "lucide-react";
 import {
 	DropdownMenu,
 	DropdownMenuContent,
@@ -126,6 +128,18 @@ export function EditorHeader() {
 					</>
 				)}
 				<ThemeToggle />
+				<Button
+					variant="outline"
+					size="icon"
+					asChild
+					aria-label="Settings and AI Personality"
+					title="Settings · AI Personality"
+					className="size-8 rounded-full"
+				>
+					<Link href="/settings?tab=personality">
+						<Settings className="size-3.5" />
+					</Link>
+				</Button>
 				<UserAccountMenu />
 			</nav>
 		</header>

@@ -5,7 +5,7 @@ import {
 	isWorkOSServerConfigured,
 } from "@/lib/workos-env";
 
-const PROTECTED_PREFIXES = ["/projects", "/editor", "/onboarding"];
+const PROTECTED_PREFIXES = ["/projects", "/editor", "/onboarding", "/settings"];
 const AUTH_PAGES = ["/sign-in", "/sign-up"];
 
 function matchesPrefix(pathname: string, prefixes: string[]): boolean {

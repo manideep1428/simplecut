@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useConvexAuth, useQuery } from "convex/react";
-import { ArrowRight, LayoutPanelTop, Lock, Sparkles } from "lucide-react";
+import { ArrowRight, LayoutPanelTop, Loader2, Lock, Settings, Sparkles } from "lucide-react";
 import { api } from "@convex/_generated/api";
 import { SimpleCutWordmark } from "@/components/simple-cut-logo";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -42,6 +42,10 @@ function AuthenticatedDashboard() {
 	const { isAuthenticated } = useConvexAuth();
 	const onboardingState = useQuery(
 		api.userSkills.getOnboardingState,
+		isAuthenticated ? {} : "skip",
+	);
+	const latestJob = useQuery(
+		api.userSkills.getLatestStyleJob,
 		isAuthenticated ? {} : "skip",
 	);
 	const { viewMode, isHydrated, setViewMode } = useProjectsStore();
@@ -97,6 +101,18 @@ function AuthenticatedDashboard() {
 							<span className="text-sm font-medium block md:hidden">New</span>
 						</NewProjectButton>
 						<ThemeToggle />
+						<Button
+							variant="outline"
+							size="icon"
+							asChild
+							aria-label="Settings and AI Personality"
+							title="Settings · AI Personality"
+							className="size-9 rounded-full"
+						>
+							<Link href="/settings?tab=personality">
+								<Settings className="size-4" />
+							</Link>
+						</Button>
 						<UserAccountMenu />
 					</div>
 				</div>
@@ -104,52 +120,90 @@ function AuthenticatedDashboard() {
 			</header>
 
 			<main className="mx-auto max-w-7xl px-4 sm:px-8 pt-6 pb-8">
-				{/* Personal Editing Style Status Strip */}
-				{onboardingState && onboardingState.status !== "pending" && (
-					<div className="border-border/70 bg-card/50 mb-4 flex flex-col justify-between gap-3 rounded-2xl border px-4 py-3 sm:flex-row sm:items-center">
+				{/* Live Background Learning Banner OR Personal Editing Style Strip */}
+				{latestJob &&
+				(latestJob.status === "queued" || latestJob.status === "running") ? (
+					<div className="border-primary/40 bg-primary/5 mb-4 flex flex-col justify-between gap-3 rounded-2xl border px-4 py-3 sm:flex-row sm:items-center">
 						<div className="flex items-center gap-3 min-w-0">
-							<div className="bg-primary/10 text-primary flex size-8 shrink-0 items-center justify-center rounded-xl">
-								<Sparkles className="size-4" />
+							<div className="bg-primary/15 text-primary flex size-8 shrink-0 items-center justify-center rounded-xl">
+								<Loader2 className="size-4 animate-spin" />
 							</div>
 							<div className="min-w-0">
-								{onboardingState.activeSkill ? (
-									<>
-										<div className="flex flex-wrap items-center gap-2">
-											<span className="text-xs font-semibold">
-												Personal AI Style: {onboardingState.activeSkill.name}
-											</span>
-											<span className="text-muted-foreground inline-flex items-center gap-1 text-[11px]">
-												<Lock className="size-3" />
-												Active only in your chats
-											</span>
-										</div>
-										<p className="text-muted-foreground truncate text-xs">
-											{onboardingState.activeSkill.description}
-										</p>
-									</>
-								) : (
-									<>
-										<p className="text-xs font-semibold">
-											Bring your editing style to SimpleCut AI
-										</p>
-										<p className="text-muted-foreground text-xs">
-											Upload 3–5 reference clips (&lt; 100 MB each) so Gemini builds a private skill for your chats.
-										</p>
-									</>
-								)}
+								<div className="flex flex-wrap items-center gap-2">
+									<span className="text-xs font-semibold">
+										Background Job: Learning your style ({latestJob.progress}%)
+									</span>
+									<span className="text-muted-foreground text-[11px]">
+										{latestJob.videoCount} clips · Running in background
+									</span>
+								</div>
+								<p className="text-muted-foreground truncate text-xs">
+									{latestJob.message}
+								</p>
 							</div>
 						</div>
 						<Button variant="outline" size="sm" asChild className="shrink-0 gap-1.5 text-xs">
-							<Link href="/onboarding">
-								<span>
-									{onboardingState.skillsCount > 0
-										? "Manage My Style"
-										: "Set Up Style"}
-								</span>
+							<Link href="/settings?tab=personality">
+								<span>View in Personality</span>
 								<ArrowRight className="size-3.5" />
 							</Link>
 						</Button>
 					</div>
+				) : (
+					onboardingState && (
+						<div className="border-border/70 bg-card/50 mb-4 flex flex-col justify-between gap-3 rounded-2xl border px-4 py-3 sm:flex-row sm:items-center">
+							<div className="flex items-center gap-3 min-w-0">
+								<div className="bg-primary/10 text-primary flex size-8 shrink-0 items-center justify-center rounded-xl">
+									<Sparkles className="size-4" />
+								</div>
+								<div className="min-w-0">
+									{onboardingState.activeSkill ? (
+										<>
+											<div className="flex flex-wrap items-center gap-2">
+												<span className="text-xs font-semibold">
+													Personal AI Style: {onboardingState.activeSkill.name}
+												</span>
+												<span className="text-muted-foreground inline-flex items-center gap-1 text-[11px]">
+													<Lock className="size-3" />
+													Active only in your chats
+												</span>
+											</div>
+											<p className="text-muted-foreground truncate text-xs">
+												{onboardingState.activeSkill.description}
+											</p>
+										</>
+									) : (
+										<>
+											<p className="text-xs font-semibold">
+												Bring your editing style to SimpleCut AI
+											</p>
+											<p className="text-muted-foreground text-xs">
+												Upload 3–10 reference clips (&lt; 100 MB each) so Gemini learns your personal editing skill in the background.
+											</p>
+										</>
+									)}
+								</div>
+							</div>
+							<div className="flex items-center gap-2 shrink-0">
+								<Button variant="outline" size="sm" asChild className="gap-1.5 text-xs">
+									<Link
+										href={
+											onboardingState.skillsCount > 0
+												? "/settings?tab=personality"
+												: "/onboarding"
+										}
+									>
+										<span>
+											{onboardingState.skillsCount > 0
+												? "Settings · Personality"
+												: "Set Up Style"}
+										</span>
+										<ArrowRight className="size-3.5" />
+									</Link>
+								</Button>
+							</div>
+						</div>
+					)
 				)}
 
 				{/* Dashboard Account + First-Mode Selector Bar */}

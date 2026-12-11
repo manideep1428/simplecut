@@ -9,7 +9,7 @@ import { ArrowRight, Lock, RefreshCw, Sparkles } from "lucide-react";
 import { api } from "@convex/_generated/api";
 import { SimpleCutWordmark } from "@/components/simple-cut-logo";
 import { Button } from "@/components/editor-ui/button";
-import { isOnboardingComplete } from "@/lib/style-onboarding";
+import { hasSatisfiedOnboardingGate } from "@/lib/style-onboarding";
 
 export function RequireOnboardingGate({
 	children,
@@ -31,13 +31,13 @@ export function RequireOnboardingGate({
 		isConvexAuthenticated ? {} : "skip",
 	);
 
-	const onboardingCompleted = isOnboardingComplete(onboardingState);
+	const onboardingAllowed = hasSatisfiedOnboardingGate(onboardingState);
 	const needsRedirectToOnboarding =
 		workosClientConfigured &&
 		Boolean(user) &&
 		isConvexAuthenticated &&
 		onboardingState !== undefined &&
-		!onboardingCompleted;
+		!onboardingAllowed;
 
 	useEffect(() => {
 		if (needsRedirectToOnboarding) {
@@ -113,8 +113,8 @@ export function RequireOnboardingGate({
 						Complete style onboarding first
 					</h2>
 					<p className="text-muted-foreground text-xs leading-relaxed">
-						Upload 3–5 reference clips so SimpleCut builds your personal editing
-						style before unlocking your projects and editor.
+						Upload 3–10 reference clips so SimpleCut learns your editing style
+						(or choose Skip inside onboarding) before entering your workspace.
 					</p>
 					<Button asChild size="sm" className="gap-1.5">
 						<Link href="/onboarding">
