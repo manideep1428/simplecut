@@ -13,6 +13,13 @@ function getBrowserConvexAddress(): string {
 	if (typeof window === "undefined") {
 		throw new Error("The Convex client can only be used in the browser");
 	}
+	const publicUrl = process.env.NEXT_PUBLIC_CONVEX_URL?.trim();
+	if (
+		publicUrl &&
+		!/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(publicUrl)
+	) {
+		return publicUrl.replace(/\/+$/, "");
+	}
 	return `${window.location.origin}${CONVEX_PROXY_PATH}`;
 }
 

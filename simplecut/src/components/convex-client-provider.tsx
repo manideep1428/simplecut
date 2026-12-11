@@ -37,7 +37,15 @@ type InitialAuth = Omit<UserInfo | NoUserInfo, "accessToken">;
 
 function useAuthFromWorkOS() {
 	const { user, loading: authLoading } = useAuth();
-	const { getAccessToken, refresh, loading: tokenLoading } = useAccessToken();
+	const { getAccessToken, refresh } = useAccessToken();
+	const userId = user?.id ?? null;
+
+	const getAccessTokenRef = useRef(getAccessToken);
+	getAccessTokenRef.current = getAccessToken;
+	const refreshRef = useRef(refresh);
+	refreshRef.current = refresh;
+	const inFlightRef = useRef<Promise<string | null> | null>(null);
+	const lastForcedRefreshAtRef = useRef(0);
 
 	const fetchAccessToken = useCallback(
 		async ({
@@ -45,26 +53,46 @@ function useAuthFromWorkOS() {
 		}: {
 			forceRefreshToken?: boolean;
 		} = {}) => {
-			if (!user) return null;
-			try {
-				if (forceRefreshToken) {
-					return (await refresh()) ?? null;
-				}
-				return (await getAccessToken()) ?? null;
-			} catch {
-				return null;
+			if (!userId) return null;
+			if (inFlightRef.current) {
+				return inFlightRef.current;
 			}
+
+			const pending = (async () => {
+				try {
+					if (forceRefreshToken) {
+						const now = Date.now();
+						// Guard against rapid consecutive forced-refresh loops
+						if (now - lastForcedRefreshAtRef.current < 10_000) {
+							return (await getAccessTokenRef.current()) ?? null;
+						}
+						lastForcedRefreshAtRef.current = now;
+						return (await refreshRef.current()) ?? null;
+					}
+					return (await getAccessTokenRef.current()) ?? null;
+				} catch {
+					return null;
+				} finally {
+					inFlightRef.current = null;
+				}
+			})();
+
+			inFlightRef.current = pending;
+			return pending;
 		},
-		[user, refresh, getAccessToken],
+		[userId],
 	);
 
+	// IMPORTANT: Never include tokenLoading from useAccessToken() in isLoading here.
+	// Toggling isLoading during refresh() causes ConvexProviderWithAuth to tear down
+	// and re-run setAuth(), creating an infinite refreshAccessTokenAction() loop.
 	return useMemo(
 		() => ({
-			isLoading: authLoading || tokenLoading,
-			isAuthenticated: Boolean(user),
+			isLoading: authLoading,
+			isAuthenticated: Boolean(userId),
 			fetchAccessToken,
 		}),
-		[authLoading, tokenLoading, user, fetchAccessToken],
+		[authLoading, userId, fetchAccessToken],
 	);
 }
 
@@ -74,11 +102,16 @@ function ConvexHttpAndUserSync() {
 	const { isAuthenticated } = useConvexAuth();
 	const syncSignedInUser = useMutation(api.auth.syncSignedInUser);
 	const syncedUserIdRef = useRef<string | null>(null);
+	const userId = user?.id ?? null;
+	const userRef = useRef(user);
+	userRef.current = user;
+	const getAccessTokenRef = useRef(getAccessToken);
+	getAccessTokenRef.current = getAccessToken;
 
 	useEffect(() => {
 		if (typeof window === "undefined") return;
 		const httpClient = getConvexHttpClient();
-		if (!user) {
+		if (!userId) {
 			setConvexHttpTokenFetcher(null);
 			httpClient.clearAuth();
 			syncedUserIdRef.current = null;
@@ -87,7 +120,7 @@ function ConvexHttpAndUserSync() {
 
 		setConvexHttpTokenFetcher(async () => {
 			try {
-				return (await getAccessToken()) ?? null;
+				return (await getAccessTokenRef.current()) ?? null;
 			} catch {
 				return null;
 			}
@@ -95,37 +128,34 @@ function ConvexHttpAndUserSync() {
 
 		if (accessToken) {
 			httpClient.setAuth(accessToken);
-		} else {
-			void getAccessToken().then((token) => {
-				if (token) {
-					httpClient.setAuth(token);
-				}
-			});
 		}
-	}, [user, accessToken, getAccessToken]);
+	}, [userId, accessToken]);
 
 	useEffect(() => {
-		if (!isAuthenticated || !user) return;
-		if (syncedUserIdRef.current === user.id) return;
-		syncedUserIdRef.current = user.id;
+		const currentUser = userRef.current;
+		if (!isAuthenticated || !currentUser || !userId) return;
+		if (syncedUserIdRef.current === userId) return;
+		syncedUserIdRef.current = userId;
 
-		const fullName = [user.firstName, user.lastName]
+		const fullName = [currentUser.firstName, currentUser.lastName]
 			.filter(Boolean)
 			.join(" ")
 			.trim();
 		void syncSignedInUser({
-			email: user.email,
+			email: currentUser.email,
 			...(fullName ? { name: fullName } : {}),
-			...(user.firstName ? { firstName: user.firstName } : {}),
-			...(user.lastName ? { lastName: user.lastName } : {}),
-			...(user.profilePictureUrl ? { avatarUrl: user.profilePictureUrl } : {}),
+			...(currentUser.firstName ? { firstName: currentUser.firstName } : {}),
+			...(currentUser.lastName ? { lastName: currentUser.lastName } : {}),
+			...(currentUser.profilePictureUrl
+				? { avatarUrl: currentUser.profilePictureUrl }
+				: {}),
 		}).catch(() => {
 			// Reset ref so a future re-render can retry if initial token race occurred
-			if (syncedUserIdRef.current === user.id) {
+			if (syncedUserIdRef.current === userId) {
 				syncedUserIdRef.current = null;
 			}
 		});
-	}, [isAuthenticated, user, syncSignedInUser]);
+	}, [isAuthenticated, userId, syncSignedInUser]);
 
 	return null;
 }
