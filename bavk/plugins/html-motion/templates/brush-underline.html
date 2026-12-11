@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Hand-drawn underline</title>
+  <style>html,body{margin:0;background:transparent}canvas{display:block}</style>
+</head>
+<body>
+  <canvas id="stage" width="512" height="288"></canvas>
+  <script>
+    const ctx = document.querySelector("#stage").getContext("2d");
+    window.renderFrame = ({ time, duration, color, speed, parameters }) => {
+      ctx.clearRect(0, 0, 512, 288);
+      ctx.strokeStyle = color;
+      ctx.lineCap = "round";
+      const progress = Math.max(0, Math.min(1, time * speed / (duration * 0.7)));
+      const steps = Math.floor(progress * 180);
+      for (let index = 1; index <= steps; index++) {
+        const t = index / 180;
+        const previous = (index - 1) / 180;
+        const y = (position) => 186 + Math.sin(position * 5.1) * 10 + Math.sin(position * 27) * 2;
+        ctx.lineWidth = (3 + 9 * Math.sin(t * Math.PI)) * parameters.weight;
+        ctx.beginPath();
+        ctx.moveTo(44 + previous * 424, y(previous));
+        ctx.lineTo(44 + t * 424, y(t));
+        ctx.stroke();
+      }
+    };
+  </script>
+</body>
+</html>
