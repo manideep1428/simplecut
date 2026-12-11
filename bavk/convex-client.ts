@@ -172,6 +172,46 @@ const getActiveUserSkillRef = makeFunctionReference<
   ConvexUserSkill | null
 >("userSkills:getActiveForUser");
 
+const updateStyleLearningJobRef = makeFunctionReference<
+  "mutation",
+  {
+    jobId: string;
+    status?: "queued" | "running" | "completed" | "failed";
+    stage?: string;
+    message?: string;
+    progress?: number;
+    resultSkillId?: string;
+    resultSkillName?: string;
+    error?: string;
+  },
+  { jobId: string }
+>("userSkills:updateStyleLearningJob");
+
+const saveGeneratedUserSkillRef = makeFunctionReference<
+  "mutation",
+  {
+    skillId?: string;
+    jobId?: string;
+    name: string;
+    description: string;
+    instructions: string;
+    triggers: string[];
+    styleProfile: ConvexUserStyleProfile;
+    sourceVideos: Array<{
+      storageKey: string;
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      durationSeconds?: number;
+      cdnUrl?: string;
+      videoSummary?: string;
+    }>;
+    userNotes?: string;
+    activate?: boolean;
+  },
+  { skillId: string; ownerId: string }
+>("userSkills:saveGeneratedSkill");
+
 export async function checkConvexConnection(): Promise<ConvexHealthInfo> {
   const url = getConvexUrl();
   const siteUrl = getConvexSiteUrl();
@@ -649,6 +689,65 @@ export async function convexGetActiveUserSkill(
     return skill ?? null;
   } catch (err) {
     console.warn("[convex-sync] userSkills:getActiveForUser failed:", err);
+    return null;
+  }
+}
+
+export async function convexUpdateStyleLearningJob(
+  authToken: string | undefined,
+  args: {
+    jobId: string;
+    status?: "queued" | "running" | "completed" | "failed";
+    stage?: string;
+    message?: string;
+    progress?: number;
+    resultSkillId?: string;
+    resultSkillName?: string;
+    error?: string;
+  },
+): Promise<void> {
+  if (isConvexSyncDisabled() || !authToken?.trim()) return;
+  const client = getBavkConvexClientForUser(authToken);
+  if (!client) return;
+
+  try {
+    await client.mutation(updateStyleLearningJobRef, args);
+  } catch (err) {
+    console.warn("[convex-sync] userSkills:updateStyleLearningJob failed:", err);
+  }
+}
+
+export async function convexSaveGeneratedUserSkill(
+  authToken: string | undefined,
+  args: {
+    skillId?: string;
+    jobId?: string;
+    name: string;
+    description: string;
+    instructions: string;
+    triggers: string[];
+    styleProfile: ConvexUserStyleProfile;
+    sourceVideos: Array<{
+      storageKey: string;
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      durationSeconds?: number;
+      cdnUrl?: string;
+      videoSummary?: string;
+    }>;
+    userNotes?: string;
+    activate?: boolean;
+  },
+): Promise<{ skillId: string; ownerId: string } | null> {
+  if (isConvexSyncDisabled() || !authToken?.trim()) return null;
+  const client = getBavkConvexClientForUser(authToken);
+  if (!client) return null;
+
+  try {
+    return await client.mutation(saveGeneratedUserSkillRef, args);
+  } catch (err) {
+    console.warn("[convex-sync] userSkills:saveGeneratedSkill failed:", err);
     return null;
   }
 }

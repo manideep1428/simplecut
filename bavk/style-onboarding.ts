@@ -18,6 +18,10 @@ import { extname, join } from "node:path";
 import { z } from "zod";
 import { getRequestUserContext } from "./auth-context";
 import {
+  convexSaveGeneratedUserSkill,
+  convexUpdateStyleLearningJob,
+} from "./convex-client";
+import {
   listSkills,
   type AgentSkill,
 } from "./agent-skills";
@@ -31,7 +35,7 @@ import { getStorageProvider, sanitizeStorageSegment } from "./storage/provider";
 
 export const MAX_ONBOARDING_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB per video
 export const MIN_ONBOARDING_VIDEOS = 3;
-export const MAX_ONBOARDING_VIDEOS = 5;
+export const MAX_ONBOARDING_VIDEOS = 10;
 export const ONBOARDING_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks
 
 const MAX_COMBINED_INLINE_BYTES = 17 * 1024 * 1024;
@@ -321,7 +325,7 @@ export function buildEditorStyleAnalysisPrompt(
 
   return `You are a Senior Video Editor, Creative Director, and SimpleCut AI Skill Architect.
 
-A creator has uploaded ${videoSpecs.length || "3-5"} reference videos showcasing their signature editing style.
+A creator has uploaded ${videoSpecs.length || "3-10"} reference videos showcasing their signature editing style.
 Your job:
 1. Carefully watch AND listen to ALL of the uploaded videos as a practicing video editor — study every cut, hook timing, beat-sync, camera/B-roll rhythm, color palette & contrast, caption styling & placement, SFX/music layering, motion graphics/overlays, and storytelling arc.
 2. Combine what you observe across ALL the videos with SimpleCut's FULL library of existing built-in skills and editing tools shown below.
@@ -1036,6 +1040,7 @@ const uploadCompleteSchema = z.object({
 });
 
 const analyzeStyleSchema = z.object({
+  jobId: z.string().trim().min(1).max(120).optional(),
   videos: z
     .array(
       z.object({
@@ -1051,6 +1056,129 @@ const analyzeStyleSchema = z.object({
     .max(MAX_ONBOARDING_VIDEOS),
   userNotes: z.string().trim().max(2000).optional(),
 });
+
+export interface BackgroundStyleJobRecord {
+  jobId: string;
+  ownerId: string;
+  status: "queued" | "running" | "completed" | "failed";
+  stage: string;
+  message: string;
+  progress: number;
+  videoCount: number;
+  videoNames: string[];
+  thoughts: string[];
+  skill?: GeneratedUserSkill;
+  savedSkillId?: string;
+  error?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+const styleLearningJobs = new Map<string, BackgroundStyleJobRecord>();
+
+async function executeStyleAnalysisPipeline({
+  videos,
+  userNotes,
+  emit,
+}: {
+  videos: StyleSampleInput[];
+  userNotes?: string;
+  emit: SseEmit;
+}): Promise<GeneratedUserSkill> {
+  const devClient = getGeminiClient();
+  const hasVertex = Boolean(getServiceAccountPath());
+  const workDir = mkdtempSync(join(tmpdir(), "simplecut-style-analysis-"));
+
+  try {
+    emit({
+      type: "status",
+      stage: "downloading",
+      message: `Loading ${videos.length} reference videos from ${getStorageProvider().name} storage...`,
+      progress: 12,
+    });
+
+    const storage = getStorageProvider();
+    const localFiles: Array<{ video: StyleSampleInput; localPath: string }> = [];
+    for (let i = 0; i < videos.length; i++) {
+      const video = videos[i]!;
+      const ext = extname(video.fileName) || ".mp4";
+      const localPath = join(workDir, `sample_${i}${ext}`);
+      await storage.getObjectToFile({
+        key: video.storageKey,
+        destPath: localPath,
+      });
+      localFiles.push({ video, localPath });
+    }
+
+    emit({
+      type: "status",
+      stage: "inspecting",
+      message: "Inspecting resolution, frame cadence & audio tracks across all clips...",
+      progress: 30,
+    });
+
+    const specs: ProbedVideoSpec[] = [];
+    for (const item of localFiles) {
+      const probed = await runFfprobe(item.localPath);
+      specs.push({
+        fileName: item.video.fileName,
+        storageKey: item.video.storageKey,
+        sizeBytes: statSync(item.localPath).size,
+        ...probed,
+        durationSeconds: probed.durationSeconds ?? item.video.durationSeconds,
+      });
+    }
+
+    const existingSkills = listSkills();
+    let generatedSkill: GeneratedUserSkill | null = null;
+
+    if (hasVertex) {
+      try {
+        const vertexAi = getGoogleGenAiClient();
+        generatedSkill = await analyzeViaVertexFallback({
+          vertexAi,
+          workDir,
+          localFiles,
+          specs,
+          existingSkills,
+          sourceVideos: videos,
+          userNotes,
+          emit,
+        });
+      } catch (vertexErr) {
+        if (!devClient) throw vertexErr;
+        console.warn(
+          "[style-onboarding] Vertex AI path failed, falling back to Gemini Files API:",
+          vertexErr,
+        );
+      }
+    }
+
+    if (!generatedSkill && devClient) {
+      generatedSkill = await analyzeViaGeminiFilesApi({
+        ai: devClient,
+        localFiles,
+        specs,
+        existingSkills,
+        sourceVideos: videos,
+        userNotes,
+        emit,
+      });
+    }
+
+    if (!generatedSkill) {
+      throw new Error("Style analyzer finished without producing a skill.");
+    }
+
+    return generatedSkill;
+  } finally {
+    try {
+      rmSync(workDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+  }
+}
 
 export const onboardingRoutes = new Hono();
 
@@ -1310,83 +1438,12 @@ onboardingRoutes.post("/onboarding/analyze-style", async (c) => {
         }
       };
 
-      const workDir = mkdtempSync(join(tmpdir(), "simplecut-style-analysis-"));
       try {
-        emit({
-          type: "status",
-          stage: "downloading",
-          message: `Loading ${videos.length} reference videos from ${getStorageProvider().name} storage...`,
-          progress: 12,
+        const generatedSkill = await executeStyleAnalysisPipeline({
+          videos,
+          userNotes,
+          emit,
         });
-
-        const storage = getStorageProvider();
-        const localFiles: Array<{ video: StyleSampleInput; localPath: string }> = [];
-        for (let i = 0; i < videos.length; i++) {
-          const video = videos[i]!;
-          const ext = extname(video.fileName) || ".mp4";
-          const localPath = join(workDir, `sample_${i}${ext}`);
-          await storage.getObjectToFile({
-            key: video.storageKey,
-            destPath: localPath,
-          });
-          localFiles.push({ video, localPath });
-        }
-
-        emit({
-          type: "status",
-          stage: "inspecting",
-          message: "Inspecting resolution, frame cadence & audio tracks across all clips...",
-          progress: 30,
-        });
-
-        const specs: ProbedVideoSpec[] = [];
-        for (const item of localFiles) {
-          const probed = await runFfprobe(item.localPath);
-          specs.push({
-            fileName: item.video.fileName,
-            storageKey: item.video.storageKey,
-            sizeBytes: statSync(item.localPath).size,
-            ...probed,
-            durationSeconds: probed.durationSeconds ?? item.video.durationSeconds,
-          });
-        }
-
-        const existingSkills = listSkills();
-        let generatedSkill: GeneratedUserSkill | null = null;
-
-        if (hasVertex) {
-          try {
-            const vertexAi = getGoogleGenAiClient();
-            generatedSkill = await analyzeViaVertexFallback({
-              vertexAi,
-              workDir,
-              localFiles,
-              specs,
-              existingSkills,
-              sourceVideos: videos,
-              userNotes,
-              emit,
-            });
-          } catch (vertexErr) {
-            if (!devClient) throw vertexErr;
-            console.warn(
-              "[style-onboarding] Vertex AI path failed, falling back to Gemini Files API:",
-              vertexErr,
-            );
-          }
-        }
-
-        if (!generatedSkill && devClient) {
-          generatedSkill = await analyzeViaGeminiFilesApi({
-            ai: devClient,
-            localFiles,
-            specs,
-            existingSkills,
-            sourceVideos: videos,
-            userNotes,
-            emit,
-          });
-        }
 
         emit({
           type: "result",
@@ -1397,14 +1454,9 @@ onboardingRoutes.post("/onboarding/analyze-style", async (c) => {
         const message = describeGeminiError({
           error: err,
           fallback: "Failed to analyze your reference videos.",
-        });
+        }).message;
         emit({ type: "error", message });
       } finally {
-        try {
-          rmSync(workDir, { recursive: true, force: true });
-        } catch {
-          // Ignore temp cleanup failure
-        }
         try {
           controller.close();
         } catch {
@@ -1421,4 +1473,186 @@ onboardingRoutes.post("/onboarding/analyze-style", async (c) => {
       Connection: "keep-alive",
     },
   });
+});
+
+onboardingRoutes.post("/onboarding/jobs/start", async (c) => {
+  const userCtx = getRequestUserContext(c);
+  if (!userCtx.userId) {
+    return c.json({ ok: false, error: "Authentication required." }, 401);
+  }
+
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = analyzeStyleSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json(
+      {
+        ok: false,
+        error: parsed.error.issues[0]?.message || "Invalid background style job payload.",
+      },
+      400,
+    );
+  }
+
+  const { videos, userNotes, jobId: requestedJobId } = parsed.data;
+  const ownershipCheck = validateOnboardingVideos(videos, userCtx.userId);
+  if (!ownershipCheck.ok) {
+    return c.json({ ok: false, error: ownershipCheck.error }, 403);
+  }
+
+  const devClient = getGeminiClient();
+  const hasVertex = Boolean(getServiceAccountPath());
+  if (!devClient && !hasVertex) {
+    return c.json(
+      {
+        ok: false,
+        error:
+          "Neither Gemini API key nor Vertex AI credentials are configured on the backend.",
+      },
+      503,
+    );
+  }
+
+  const now = Date.now();
+  const jobId = requestedJobId || `style-job-${now}-${randomUUID().slice(0, 8)}`;
+  const record: BackgroundStyleJobRecord = {
+    jobId,
+    ownerId: userCtx.userId,
+    status: "queued",
+    stage: "queued",
+    message: `Queued ${videos.length} clips for background AI style learning...`,
+    progress: 8,
+    videoCount: videos.length,
+    videoNames: videos.map((v) => v.fileName),
+    thoughts: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  styleLearningJobs.set(jobId, record);
+
+  const authToken = userCtx.authToken;
+  void (async () => {
+    record.status = "running";
+    record.updatedAt = Date.now();
+    await convexUpdateStyleLearningJob(authToken, {
+      jobId,
+      status: "running",
+      stage: "downloading",
+      message: record.message,
+      progress: 10,
+    });
+
+    try {
+      const generatedSkill = await executeStyleAnalysisPipeline({
+        videos,
+        userNotes,
+        emit: (event) => {
+          if (event.type === "status") {
+            const stage = String(event.stage || "analyzing");
+            const message = String(event.message || "Learning editing style...");
+            const progress =
+              typeof event.progress === "number" ? event.progress : record.progress;
+            record.stage = stage;
+            record.message = message;
+            record.progress = progress;
+            record.updatedAt = Date.now();
+            void convexUpdateStyleLearningJob(authToken, {
+              jobId,
+              status: "running",
+              stage,
+              message,
+              progress,
+            });
+          } else if (event.type === "thought" && typeof event.text === "string") {
+            record.thoughts.push(event.text);
+          }
+        },
+      });
+
+      const saved = await convexSaveGeneratedUserSkill(authToken, {
+        jobId,
+        name: generatedSkill.name,
+        description: generatedSkill.description,
+        instructions: generatedSkill.instructions,
+        triggers: generatedSkill.triggers,
+        styleProfile: generatedSkill.styleProfile,
+        sourceVideos: generatedSkill.sourceVideos,
+        userNotes: generatedSkill.userNotes,
+        activate: true,
+      });
+
+      record.status = "completed";
+      record.stage = "completed";
+      record.progress = 100;
+      record.message = `Learned "${generatedSkill.name}" from ${videos.length} clips!`;
+      record.skill = generatedSkill;
+      if (saved?.skillId) {
+        record.savedSkillId = saved.skillId;
+      }
+      record.updatedAt = Date.now();
+
+      if (!saved) {
+        await convexUpdateStyleLearningJob(authToken, {
+          jobId,
+          status: "completed",
+          stage: "completed",
+          message: record.message,
+          progress: 100,
+          resultSkillName: generatedSkill.name,
+        });
+      }
+    } catch (err) {
+      const message = describeGeminiError({
+        error: err,
+        fallback: "Background style learning failed.",
+      }).message;
+      record.status = "failed";
+      record.stage = "failed";
+      record.message = message;
+      record.error = message;
+      record.updatedAt = Date.now();
+
+      await convexUpdateStyleLearningJob(authToken, {
+        jobId,
+        status: "failed",
+        stage: "failed",
+        message,
+        error: message,
+      });
+    }
+  })();
+
+  return c.json({ ok: true, job: record }, 202);
+});
+
+onboardingRoutes.get("/onboarding/jobs/latest", (c) => {
+  const userCtx = getRequestUserContext(c);
+  if (!userCtx.userId) {
+    return c.json({ ok: false, error: "Authentication required." }, 401);
+  }
+
+  let latest: BackgroundStyleJobRecord | null = null;
+  for (const job of styleLearningJobs.values()) {
+    if (job.ownerId !== userCtx.userId) continue;
+    if (!latest || job.createdAt > latest.createdAt) {
+      latest = job;
+    }
+  }
+  return c.json({ ok: true, job: latest });
+});
+
+onboardingRoutes.get("/onboarding/jobs/:jobId", (c) => {
+  const userCtx = getRequestUserContext(c);
+  if (!userCtx.userId) {
+    return c.json({ ok: false, error: "Authentication required." }, 401);
+  }
+
+  const jobId = c.req.param("jobId");
+  const job = styleLearningJobs.get(jobId);
+  if (!job) {
+    return c.json({ ok: false, error: "Style job not found." }, 404);
+  }
+  if (job.ownerId !== userCtx.userId) {
+    return c.json({ ok: false, error: "Forbidden." }, 403);
+  }
+  return c.json({ ok: true, job });
 });
