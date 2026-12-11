@@ -6,7 +6,8 @@
     "start": "bun run index.ts",
     "dev": "bun --watch index.ts",
     "test": "bun test",
-    "effects:setup": "bun run plugins/video-effects/setup.ts"
+    "effects:setup": "bun run plugins/video-effects/setup.ts",
+    "e2b:build-template": "bun run scripts/build-e2b-template.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.132",

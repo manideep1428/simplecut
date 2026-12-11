@@ -82,7 +82,7 @@ export async function renderHtmlMotion(recipe: HtmlMotionRecipe, destination: st
     ...Object.fromEntries(template.controls?.map((control) => [control.key, control.initial]) ?? []),
     ...recipe.parameters,
   };
-  const setup = "python3 -m venv --system-site-packages /workspace/html-venv || " +
+  const setup = "[ -x /workspace/html-venv/bin/python ] || python3 -m venv --system-site-packages /workspace/html-venv || " +
     "(sudo -n apt-get update -qq && sudo -n apt-get install -y -qq --no-install-recommends python3-venv " +
     "&& python3 -m venv --clear --system-site-packages /workspace/html-venv)";
   const result = await runMediaTaskInE2B({
@@ -96,9 +96,10 @@ export async function renderHtmlMotion(recipe: HtmlMotionRecipe, destination: st
       setup,
       python + " -c 'import playwright.sync_api, PIL' 2>/dev/null || " +
         python + " -m pip install --quiet --no-input playwright Pillow",
-      "command -v chromium >/dev/null || command -v chromium-browser >/dev/null || " +
-        "command -v google-chrome >/dev/null || " + python + " -m playwright install --with-deps chromium",
-      python + " /workspace/scripts/render.py",
+      "command -v chromium >/dev/null || command -v chromium-browser >/dev/null || command -v google-chrome >/dev/null || " +
+        "PLAYWRIGHT_BROWSERS_PATH=/ms-playwright " + python + " -c 'import os; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); exe=p.chromium.executable_path; p.stop(); raise SystemExit(0 if os.path.exists(exe) else 1)' 2>/dev/null || " +
+        "PLAYWRIGHT_BROWSERS_PATH=/ms-playwright " + python + " -m playwright install --with-deps chromium",
+      "PLAYWRIGHT_BROWSERS_PATH=/ms-playwright " + python + " /workspace/scripts/render.py",
     ],
     outputRemotePath: "/workspace/out/atlas.png",
     outputLocalPath: destination,

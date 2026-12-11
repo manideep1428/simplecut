@@ -14,7 +14,7 @@ import { basename, dirname, posix } from "node:path";
 import { randomUUID } from "node:crypto";
 import { CommandExitError, Sandbox, type SandboxOpts } from "e2b";
 
-export const DEFAULT_E2B_TEMPLATE = "base";
+export const DEFAULT_E2B_TEMPLATE = "simplecut-media";
 /** Keep sandboxes idle up to 1 hour (Hobby limit & per-activity renewal window). */
 export const DEFAULT_E2B_TIMEOUT_MS = 3_600_000;
 export const MIN_E2B_TIMEOUT_MS = 10_000;
@@ -178,6 +178,7 @@ interface PooledSandboxEntry {
 const idleSandboxPool = new Map<string, PooledSandboxEntry[]>();
 const fixedSizeTemplates = new Set<string>();
 const hobbyCapTemplates = new Set<string>();
+const missingCustomTemplates = new Set<string>();
 
 function parsePositiveIntEnv(value: string | undefined): number | undefined {
   if (!value) return undefined;
@@ -303,7 +304,8 @@ function isHobbyTimeoutRejection(message: string): boolean {
 }
 
 const defaultCreateSandbox: CreateSandboxHandleFn = async (template, opts) => {
-  const cacheKey = `${template}|${opts.domain ?? ""}`;
+  let activeTemplate = missingCustomTemplates.has(template) ? "base" : template;
+  let cacheKey = `${activeTemplate}|${opts.domain ?? ""}`;
   let currentOpts: SandboxOpts = { ...opts };
 
   if (fixedSizeTemplates.has(cacheKey)) {
@@ -318,12 +320,21 @@ const defaultCreateSandbox: CreateSandboxHandleFn = async (template, opts) => {
     currentOpts.timeoutMs = 3_600_000;
   }
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const sandbox = await Sandbox.create(template, currentOpts);
+      const sandbox = await Sandbox.create(activeTemplate, currentOpts);
       return wrapSdkSandbox(sandbox);
     } catch (error: any) {
       const msg = error?.message || String(error);
+      if (
+        activeTemplate !== "base" &&
+        /template.*not found|not found|404/i.test(msg)
+      ) {
+        missingCustomTemplates.add(template);
+        activeTemplate = "base";
+        cacheKey = `${activeTemplate}|${opts.domain ?? ""}`;
+        continue;
+      }
       if (
         (currentOpts.cpuCount !== undefined || currentOpts.memoryMB !== undefined) &&
         isFixedComputeRejection(msg)
@@ -346,7 +357,7 @@ const defaultCreateSandbox: CreateSandboxHandleFn = async (template, opts) => {
     }
   }
 
-  const sandbox = await Sandbox.create(template, currentOpts);
+  const sandbox = await Sandbox.create(activeTemplate, currentOpts);
   return wrapSdkSandbox(sandbox);
 }
 

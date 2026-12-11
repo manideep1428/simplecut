@@ -24,3 +24,9 @@ export {
   type RunMultiOutputTaskInE2BResult,
   type SandboxExecutionHandle,
 } from "./client";
+export {
+  SIMPLECUT_MEDIA_TEMPLATE_NAME,
+  buildSimpleCutE2BTemplate,
+  buildSimpleCutMediaTemplateDefinition,
+  type SimpleCutTemplateBuildOptions,
+} from "./template";

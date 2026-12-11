@@ -156,7 +156,7 @@ export interface SpokenWord {
 }
 
 const SANDBOX_PYTHON = "/workspace/venv/bin/python";
-const SETUP_SANDBOX_PYTHON = "python3 -m venv --system-site-packages /workspace/venv || " +
+const SETUP_SANDBOX_PYTHON = "[ -x /workspace/venv/bin/python ] || python3 -m venv --system-site-packages /workspace/venv || " +
   "(sudo -n apt-get update -qq && sudo -n apt-get install -y -qq --no-install-recommends python3-venv " +
   "&& python3 -m venv --clear --system-site-packages /workspace/venv)";
 
@@ -172,8 +172,8 @@ export async function getSpokenWords(videoPath: string): Promise<SpokenWord[]> {
       ],
       commands: [
         SETUP_SANDBOX_PYTHON,
-        SANDBOX_PYTHON + " -m pip install -q --no-input faster-whisper 'av<19'",
-        "WHISPER_MODEL=" + model + " " + SANDBOX_PYTHON + " /workspace/scripts/words.py /workspace/in/source.mp4",
+        SANDBOX_PYTHON + " -c 'import faster_whisper' 2>/dev/null || " + SANDBOX_PYTHON + " -m pip install -q --no-input faster-whisper 'av<19'",
+        "HF_HOME=/workspace/.cache/huggingface WHISPER_MODEL=" + model + " " + SANDBOX_PYTHON + " /workspace/scripts/words.py /workspace/in/source.mp4",
       ],
       outputRemotePath: "/workspace/in/source.words.json",
       outputLocalPath: cache,

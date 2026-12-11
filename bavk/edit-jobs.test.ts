@@ -156,17 +156,20 @@ describe("persistent server background edit jobs", () => {
 
 describe("E2B 24h session limit, 1h idle reuse & resilient video retries", () => {
   it("supports 1h idle TTL, 24h Pro max session, compute normalization, and request timeouts", () => {
+    const prevTemplate = process.env.E2B_TEMPLATE;
     const prevTimeout = process.env.E2B_TIMEOUT_MS;
     const prevMax = process.env.E2B_MAX_SESSION_MS;
     const prevCpu = process.env.E2B_CPU_COUNT;
     const prevMem = process.env.E2B_MEMORY_MB;
     try {
+      delete process.env.E2B_TEMPLATE;
       delete process.env.E2B_TIMEOUT_MS;
       delete process.env.E2B_MAX_SESSION_MS;
       process.env.E2B_CPU_COUNT = "4";
       process.env.E2B_MEMORY_MB = "4096";
 
       const cfg = getE2BConfig();
+      expect(cfg.defaultTemplate).toBe("simplecut-media");
       expect(cfg.defaultTimeoutMs).toBe(DEFAULT_E2B_TIMEOUT_MS);
       expect(DEFAULT_E2B_TIMEOUT_MS).toBe(3_600_000);
       expect(MAX_E2B_TIMEOUT_MS).toBe(86_400_000);
@@ -177,6 +180,8 @@ describe("E2B 24h session limit, 1h idle reuse & resilient video retries", () =>
       expect(normalizeE2BTimeoutMs(86_400_000)).toBe(86_400_000);
       expect(normalizeE2BTimeoutMs(999_999_999)).toBe(86_400_000);
     } finally {
+      if (prevTemplate === undefined) delete process.env.E2B_TEMPLATE;
+      else process.env.E2B_TEMPLATE = prevTemplate;
       if (prevTimeout === undefined) delete process.env.E2B_TIMEOUT_MS;
       else process.env.E2B_TIMEOUT_MS = prevTimeout;
       if (prevMax === undefined) delete process.env.E2B_MAX_SESSION_MS;
