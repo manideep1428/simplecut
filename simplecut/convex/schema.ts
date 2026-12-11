@@ -126,12 +126,37 @@ export default defineSchema({
     ownerId: v.string(),
     status: v.union(
       v.literal("pending"),
+      v.literal("learning"),
       v.literal("completed"),
       v.literal("skipped"),
     ),
     activeSkillId: v.optional(v.string()),
     updatedAt: v.number(),
   }).index("by_ownerId", ["ownerId"]),
+
+  styleJobs: defineTable({
+    jobId: v.string(),
+    ownerId: v.string(),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("running"),
+      v.literal("completed"),
+      v.literal("failed"),
+    ),
+    stage: v.string(),
+    message: v.string(),
+    progress: v.number(),
+    videoCount: v.number(),
+    videoNames: v.array(v.string()),
+    userNotes: v.optional(v.string()),
+    resultSkillId: v.optional(v.string()),
+    resultSkillName: v.optional(v.string()),
+    error: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index("by_ownerId", ["ownerId"])
+    .index("by_jobId", ["jobId"]),
 
   userSkills: defineTable({
     skillId: v.string(),

@@ -4,7 +4,7 @@ import { requireAuthenticatedUser } from "./auth";
 
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB per reference clip
 const MIN_SOURCE_VIDEOS = 3;
-const MAX_SOURCE_VIDEOS = 5;
+const MAX_SOURCE_VIDEOS = 10;
 
 const styleProfileValidator = v.object({
   pacing: v.string(),
@@ -112,6 +112,7 @@ export const getActiveForUser = query({
 export const saveGeneratedSkill = mutation({
   args: {
     skillId: v.optional(v.string()),
+    jobId: v.optional(v.string()),
     name: v.string(),
     description: v.string(),
     instructions: v.string(),
@@ -232,6 +233,25 @@ export const saveGeneratedSkill = mutation({
         activeSkillId: shouldActivate ? resolvedSkillId : undefined,
         updatedAt: now,
       });
+    }
+
+    if (args.jobId?.trim()) {
+      const targetJob = await ctx.db
+        .query("styleJobs")
+        .withIndex("by_jobId", (q) => q.eq("jobId", args.jobId!.trim()))
+        .unique();
+      if (targetJob && targetJob.ownerId === user.userId) {
+        await ctx.db.patch(targetJob._id, {
+          status: "completed",
+          stage: "completed",
+          message: `Personal skill "${name}" saved and active in your chats.`,
+          progress: 100,
+          resultSkillId: resolvedSkillId,
+          resultSkillName: name,
+          error: undefined,
+          updatedAt: now,
+        });
+      }
     }
 
     return { skillId: resolvedSkillId, ownerId: user.userId };
@@ -447,5 +467,147 @@ export const deleteMySkill = mutation({
     }
 
     return { deleted: true, skillId: existing.skillId };
+  },
+});
+
+export const getLatestStyleJob = query({
+  args: {},
+  handler: async (ctx) => {
+    const user = await requireAuthenticatedUser(ctx);
+    const jobs = await ctx.db
+      .query("styleJobs")
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", user.userId))
+      .collect();
+    if (jobs.length === 0) return null;
+    return [...jobs].sort((a, b) => b.createdAt - a.createdAt)[0] ?? null;
+  },
+});
+
+export const listMyStyleJobs = query({
+  args: {},
+  handler: async (ctx) => {
+    const user = await requireAuthenticatedUser(ctx);
+    const jobs = await ctx.db
+      .query("styleJobs")
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", user.userId))
+      .collect();
+    return [...jobs].sort((a, b) => b.createdAt - a.createdAt).slice(0, 8);
+  },
+});
+
+export const startStyleLearningJob = mutation({
+  args: {
+    jobId: v.optional(v.string()),
+    sourceVideos: v.array(sourceVideoValidator),
+    userNotes: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const user = await requireAuthenticatedUser(ctx);
+    if (
+      args.sourceVideos.length < MIN_SOURCE_VIDEOS ||
+      args.sourceVideos.length > MAX_SOURCE_VIDEOS
+    ) {
+      throw new Error(
+        `Please provide between ${MIN_SOURCE_VIDEOS} and ${MAX_SOURCE_VIDEOS} reference videos.`,
+      );
+    }
+    for (const video of args.sourceVideos) {
+      if (video.sizeBytes <= 0 || video.sizeBytes > MAX_VIDEO_BYTES) {
+        throw new Error(
+          `Video "${video.fileName}" exceeds the 100 MB size limit.`,
+        );
+      }
+    }
+
+    const now = Date.now();
+    const resolvedJobId =
+      args.jobId?.trim() ||
+      `style-job-${now}-${Math.random().toString(36).slice(2, 8)}`;
+
+    await ctx.db.insert("styleJobs", {
+      jobId: resolvedJobId,
+      ownerId: user.userId,
+      status: "queued",
+      stage: "queued",
+      message: `Queued ${args.sourceVideos.length} reference clips for AI editor analysis...`,
+      progress: 5,
+      videoCount: args.sourceVideos.length,
+      videoNames: args.sourceVideos.map((v) => v.fileName),
+      ...(args.userNotes?.trim()
+        ? { userNotes: args.userNotes.trim().slice(0, 2000) }
+        : {}),
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const onboarding = await ctx.db
+      .query("userOnboarding")
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", user.userId))
+      .unique();
+
+    if (onboarding) {
+      await ctx.db.patch(onboarding._id, {
+        status: onboarding.status === "completed" ? "completed" : "learning",
+        updatedAt: now,
+      });
+    } else {
+      await ctx.db.insert("userOnboarding", {
+        ownerId: user.userId,
+        status: "learning",
+        updatedAt: now,
+      });
+    }
+
+    return { jobId: resolvedJobId };
+  },
+});
+
+export const updateStyleLearningJob = mutation({
+  args: {
+    jobId: v.string(),
+    status: v.optional(
+      v.union(
+        v.literal("queued"),
+        v.literal("running"),
+        v.literal("completed"),
+        v.literal("failed"),
+      ),
+    ),
+    stage: v.optional(v.string()),
+    message: v.optional(v.string()),
+    progress: v.optional(v.number()),
+    resultSkillId: v.optional(v.string()),
+    resultSkillName: v.optional(v.string()),
+    error: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const user = await requireAuthenticatedUser(ctx);
+    const existing = await ctx.db
+      .query("styleJobs")
+      .withIndex("by_jobId", (q) => q.eq("jobId", args.jobId))
+      .unique();
+
+    if (!existing || existing.ownerId !== user.userId) {
+      throw new Error("Style job not found.");
+    }
+
+    await ctx.db.patch(existing._id, {
+      ...(args.status !== undefined ? { status: args.status } : {}),
+      ...(args.stage !== undefined ? { stage: args.stage } : {}),
+      ...(args.message !== undefined ? { message: args.message.slice(0, 500) } : {}),
+      ...(args.progress !== undefined
+        ? { progress: Math.max(0, Math.min(100, Math.round(args.progress))) }
+        : {}),
+      ...(args.resultSkillId !== undefined
+        ? { resultSkillId: args.resultSkillId }
+        : {}),
+      ...(args.resultSkillName !== undefined
+        ? { resultSkillName: args.resultSkillName }
+        : {}),
+      ...(args.error !== undefined ? { error: args.error.slice(0, 1000) } : {}),
+      updatedAt: Date.now(),
+    });
+
+    return { jobId: existing.jobId };
   },
 });
