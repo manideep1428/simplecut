@@ -1,0 +1,2087 @@
+/**
+ * Hono routes for Gemini multimodal chat, canvas element editing (plan + generate),
+ * and Gemini Files API upload/poll/delete/content streaming.
+ */
+import { Hono } from "hono";
+import { randomUUID } from "node:crypto";
+import { open, readFile, rm, stat } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, extname, join, normalize } from "node:path";
+import {
+  FileState,
+  HarmBlockThreshold,
+  HarmCategory,
+  ThinkingLevel,
+  type Content,
+  type File as GeminiFile,
+  type GoogleGenAI,
+  type Part,
+} from "@google/genai";
+import { generateImage } from "ai";
+import { z } from "zod";
+import {
+  DEFAULT_GEMINI_MODEL,
+  GEMINI_EDIT_ELEMENT_TYPES,
+  GEMINI_FILE_NAME_PATTERN,
+  GEMINI_IMAGE_EDIT_MODEL,
+  GEMINI_IMAGE_EDIT_MODEL_LABEL,
+  GEMINI_MAX_ATTACHMENTS,
+  GEMINI_MAX_FILE_BYTES,
+  GEMINI_MAX_PROMPT_CHARS,
+  GEMINI_MODEL_LABEL,
+  GEMINI_MODELS,
+  GEMINI_REQUEST_TIMEOUT_MS,
+  GEMINI_THINKING_LEVELS,
+  GEMINI_VIDEO_EDIT_FALLBACK_MODEL,
+  GEMINI_VIDEO_EDIT_MAX_SECONDS,
+  GEMINI_VIDEO_EDIT_MODEL,
+  GEMINI_VIDEO_EDIT_MODEL_LABEL,
+  describeGeminiError,
+  getGeminiApiKey,
+  getGeminiBaseUrl,
+  getGeminiClient,
+  getGoogleProvider,
+  hasGeminiCredentials,
+  isGeminiUploadMimeType,
+  jsonError,
+  jsonResponse,
+  missingKeyResponse,
+  type GeminiChatAttachment,
+  type GeminiEditArea,
+  type GeminiEditEvent,
+  type GeminiEditPlan,
+  type GeminiFileInfo,
+  type GeminiModelId,
+  type GeminiStreamEvent,
+  type GeminiUsage,
+} from "./gemini-studio";
+import {
+  generateVeoVideo,
+  getGoogleGenAiClient,
+  getServiceAccountPath,
+} from "./gemini-veo-client";
+import {
+  GEMINI_AGENT_FALLBACK_MODELS,
+  getNeonToolBundle,
+  getTool,
+  type WorkflowContext,
+} from "./gemini-agent-workflow";
+import {
+  SKILL_ACTIVATION_TOOL_NAME,
+  getSkill,
+  matchSkillsByTrigger,
+  renderSkillContent,
+} from "./agent-skills";
+import {
+  convexGetActiveUserSkill,
+  convexListMediaRecords,
+  convexListProjectMediaJobs,
+  syncTransformJobToConvex,
+} from "./convex-client";
+import { getRequestUserContext } from "./auth-context";
+import { getStorageProvider } from "./storage/provider";
+
+const UPLOAD_ROOT = join(process.cwd(), "uploads");
+const VIDEO_UPLOAD_DIR = join(UPLOAD_ROOT, "video");
+const AUDIO_UPLOAD_DIR = join(UPLOAD_ROOT, "audio");
+const IMAGE_UPLOAD_DIR = join(UPLOAD_ROOT, "image");
+const MAX_INLINE_MEDIA_BYTES = 18 * 1024 * 1024;
+const MAX_TOOL_ROUNDS = 4;
+
+const chatSessions = new Map<string, Content[]>();
+const vertexModelCooldown = new Map<string, number>();
+const MODEL_COOLDOWN_MS = 5 * 60 * 1000;
+
+function isModelInCooldown(model: string): boolean {
+  const until = vertexModelCooldown.get(model);
+  if (!until) return false;
+  if (Date.now() > until) {
+    vertexModelCooldown.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function recordModelFailureCooldown(model: string, error: unknown) {
+  const msg = describeGeminiError({ error, fallback: "" }).message.toLowerCase();
+  if (msg.includes("paid billing account") || msg.includes("permission_denied")) {
+    vertexModelCooldown.set(model, Date.now() + MODEL_COOLDOWN_MS);
+  }
+}
+
+function rememberChatSession(id: string, contents: Content[]) {
+  if (chatSessions.size >= 50) {
+    const oldestKey = chatSessions.keys().next().value;
+    if (oldestKey) chatSessions.delete(oldestKey);
+  }
+  chatSessions.set(id, contents.slice(-24));
+}
+
+function tryGetVertexChatClient(): GoogleGenAI | null {
+  try {
+    if (getServiceAccountPath() || process.env.GOOGLE_CLOUD_PROJECT) {
+      return getGoogleGenAiClient();
+    }
+  } catch {
+    // Fall back to API key client below
+  }
+  return null;
+}
+
+function getLocalSubdirForMime(mimeType: string): "video" | "audio" | "image" {
+  if (mimeType.startsWith("audio/")) return "audio";
+  if (mimeType.startsWith("image/")) return "image";
+  return "video";
+}
+
+function getMimeFromFilename(filename: string): string {
+  const ext = extname(filename).toLowerCase();
+  const map: Record<string, string> = {
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+    ".mov": "video/mov",
+    ".avi": "video/avi",
+    ".mkv": "video/x-matroska",
+    ".mpeg": "video/mpeg",
+    ".mp3": "audio/mp3",
+    ".wav": "audio/wav",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+  };
+  return map[ext] || "application/octet-stream";
+}
+
+const remoteFileLocalMap = new Map<string, string>();
+
+function resolveBavkFilePath(name: string): {
+  subdir: "video" | "audio" | "image";
+  filename: string;
+  filePath: string;
+  mimeType: string;
+} | null {
+  const mappedName = name.startsWith("bavk-files/")
+    ? name
+    : remoteFileLocalMap.get(name);
+  if (!mappedName || !mappedName.startsWith("bavk-files/")) return null;
+  const parts = mappedName.split("/");
+  if (parts.length !== 3) return null;
+  const subdir = parts[1];
+  const filename = basename(parts[2] ?? "");
+  if (
+    (subdir !== "video" && subdir !== "audio" && subdir !== "image") ||
+    !filename
+  ) {
+    return null;
+  }
+  const baseDir = join(UPLOAD_ROOT, subdir);
+  const resolved = normalize(join(baseDir, filename));
+  if (!resolved.startsWith(normalize(baseDir))) return null;
+  return {
+    subdir,
+    filename,
+    filePath: resolved,
+    mimeType: getMimeFromFilename(filename),
+  };
+}
+
+function resolveUploadedMediaPath(filename?: string): {
+  filePath?: string;
+  filename?: string;
+} {
+  if (!filename) return {};
+  const safe = basename(filename);
+  if (!safe) return {};
+  const videoPath = join(VIDEO_UPLOAD_DIR, safe);
+  if (existsSync(videoPath)) return { filePath: videoPath, filename: safe };
+  const audioPath = join(AUDIO_UPLOAD_DIR, safe);
+  if (existsSync(audioPath)) return { filePath: audioPath, filename: safe };
+  return {};
+}
+
+async function resolveConvexRecordToLocalVideo(
+  rec: Record<string, unknown>
+): Promise<{ filePath?: string; filename?: string }> {
+  const fname = typeof rec.filename === "string" ? rec.filename : undefined;
+  const direct = resolveUploadedMediaPath(fname);
+  if (direct.filePath) return direct;
+
+  const storageKey =
+    typeof rec.storageKey === "string"
+      ? rec.storageKey
+      : typeof rec.originalKey === "string"
+        ? rec.originalKey
+        : undefined;
+  const cdnUrl =
+    typeof rec.cdnUrl === "string"
+      ? rec.cdnUrl
+      : typeof rec.originalUrl === "string"
+        ? rec.originalUrl
+        : undefined;
+  const mediaId = typeof rec.mediaId === "string" ? rec.mediaId : "convex";
+  const safeBase = basename(fname || storageKey || `${mediaId}.mp4`).replace(
+    /[^a-zA-Z0-9._-]/g,
+    "_"
+  );
+  const targetName = `cdn_${mediaId.slice(0, 8)}_${safeBase}`;
+  const destPath = join(VIDEO_UPLOAD_DIR, targetName);
+  if (existsSync(destPath)) {
+    return { filePath: destPath, filename: targetName };
+  }
+
+  mkdirSync(VIDEO_UPLOAD_DIR, { recursive: true });
+  if (storageKey) {
+    try {
+      const storage = getStorageProvider();
+      await storage.getObjectToFile({ key: storageKey, destPath });
+      if (existsSync(destPath)) {
+        return { filePath: destPath, filename: targetName };
+      }
+    } catch {
+      // Fall through to remote CDN URL fetch if needed
+    }
+  }
+
+  if (cdnUrl && (cdnUrl.startsWith("https://") || cdnUrl.startsWith("http://"))) {
+    try {
+      const res = await fetch(cdnUrl);
+      if (res.ok) {
+        await Bun.write(destPath, await res.arrayBuffer());
+        return { filePath: destPath, filename: targetName };
+      }
+    } catch {
+      // Ignore fetch failure
+    }
+  }
+
+  return {};
+}
+
+export const geminiRoutes = new Hono();
+
+// ============================================================================
+// 1. CHAT STREAMING (/api/gemini/chat)
+// ============================================================================
+
+const CHAT_SYSTEM_INSTRUCTION = `You are Simple Cut,  An AI video editor coordinating existing editing plugins, skills, and isolated cloud sandboxes.
+CORE RULES:
+- Keep responses and context lean: activate only the matching skill when needed and immediately invoke the matching tool—never output checklists of suggested manual steps instead of performing the edit.
+- Use "hono_media_transform" for rendered cuts, trims, speed adjustments, audio extraction, and basic filters. Use "remove_audio" for a rendered mute. The backend runs bounded work locally and routes heavier renders to E2B. Use "video_effects" for the face-tracking effects.
+- Use "veo_video_generate" with task="edit" and useSourceClip=true for ANY AI visual video editing or style transformation on an attached or active video (e.g. "make into anime style", cartoon, Pixar, Ghibli, cyberpunk, background swap, lighting/weather edit), or task="extend" to continue a clip. Never use FFmpeg filters for generative restyling and never force durationSeconds to 5s when editing a source clip—the workflow dynamically reads input video duration, splits clips > 15s (e.g. 30s -> 15s + 15s) inside an isolated sandbox, runs Omni Flash per segment, and combines all edited segments into one final playable video. If the tool returns success=false, clearly explain the exact error returned instead of claiming the video was transformed.
+- Use live timeline tools ("edit_timeline_timing", "apply_timeline_effect", "style_captions", "undo_last_edit") for non-destructive timeline edits, and "open_live_preview" / "open_studio_editor" to control the view.
+- For standard captions, use "caption" for editable speech cues or "style_captions" for native fonts, placement, and presets. Plain requests for captions use this standard path. If a request for stylized captions could mean either a built-in style or a custom animation, ask "Standard editable captions or custom animated captions?" once. When custom animation is requested, keep the words editable and use separate animation layers for supported accents. Use "create_music" or "face_swap" for AI music or masking.
+- For a composition with editable layers, call "compose_studio_layers" once. Use it for Paris animations, transparent overlays, hand-drawn underlines, and mixed text and sound compositions. When provided, inspect the reference video to identify placement and timing. Describe a returned animation as queued; Studio reports when it is ready.
+- Use "sound_effects" and the matching skill for named sounds, foley, or caption accents. For requests to place sound, use action="insert" and call once per requested cue with its timeline timestamp and gain. Use action="search" for previews and recommendations. When the user asks for both captions/effects and sound, call the matching tools for both.
+- NEVER narrate internal sandbox startup, sandbox IDs, container state, or staging plumbing. Report only what edit happened (with MM:SS timestamps) and the clean result.`;
+
+const chatRequestSchema = z
+  .object({
+    text: z.string().trim().max(GEMINI_MAX_PROMPT_CHARS),
+    attachments: z
+      .array(
+        z.object({
+          name: z.string().regex(GEMINI_FILE_NAME_PATTERN),
+          agentic: z.boolean().optional(),
+        })
+      )
+      .max(GEMINI_MAX_ATTACHMENTS),
+    previousInteractionId: z
+      .string()
+      .regex(/^[\w.:=-]{1,512}$/)
+      .optional(),
+    thinkingLevel: z.enum(GEMINI_THINKING_LEVELS),
+    model: z
+      .enum(GEMINI_MODELS.map((m) => m.id) as [GeminiModelId, ...GeminiModelId[]])
+      .optional(),
+    videoFilename: z.string().trim().max(260).optional(),
+    projectId: z.string().trim().max(120).optional(),
+    projectSkill: z.object({
+      name: z.string().trim().min(1).max(80),
+      instructions: z.string().trim().min(1).max(4000),
+    }).optional(),
+    userSkill: z
+      .object({
+        skillId: z.string().trim().min(1).max(120).optional(),
+        name: z.string().trim().min(1).max(80),
+        description: z.string().trim().max(500).optional(),
+        instructions: z.string().trim().min(1).max(12000),
+        triggers: z.array(z.string().trim().max(80)).max(20).optional(),
+        styleProfile: z.record(z.string(), z.unknown()).optional(),
+      })
+      .optional(),
+    usePersonalStyle: z.boolean().optional().default(true),
+  })
+  .refine((value) => value.text.length > 0 || value.attachments.length > 0, {
+    message: "Write a message or attach a clip.",
+  });
+
+class AttachmentError extends Error { }
+
+geminiRoutes.post("/chat", async (c) => {
+  const request = c.req.raw;
+  if (!hasGeminiCredentials()) return missingKeyResponse();
+  const apiClient = getGeminiClient();
+  const vertexClient = tryGetVertexChatClient();
+  if (!apiClient && !vertexClient) return missingKeyResponse();
+
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().startsWith("application/json")) {
+    return jsonError({ status: 415, message: "Send the message as JSON." });
+  }
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonError({ status: 400, message: "The request is not valid JSON." });
+  }
+
+  const parsed = chatRequestSchema.safeParse(body);
+  if (!parsed.success) {
+    return jsonError({
+      status: 400,
+      message: parsed.error.issues[0]?.message ?? "Invalid request.",
+    });
+  }
+
+  const {
+    text,
+    attachments,
+    previousInteractionId,
+    thinkingLevel,
+    model: requestedModel,
+    videoFilename,
+    projectId,
+    projectSkill,
+    userSkill: requestedUserSkill,
+    usePersonalStyle,
+  } = parsed.data;
+
+  const userCtx = getRequestUserContext(c);
+
+  const hasDeveloperAttachments = attachments.some(
+    (attachment) => !attachment.name.startsWith("bavk-files/")
+  );
+  const clientCandidates: GoogleGenAI[] = hasDeveloperAttachments
+    ? [apiClient, vertexClient].filter((v): v is GoogleGenAI => Boolean(v))
+    : [vertexClient, apiClient].filter((v): v is GoogleGenAI => Boolean(v));
+  const ai = clientCandidates[0];
+  if (!ai) return missingKeyResponse();
+
+  let resolvedMedia: Array<{ part: Part; localPath?: string; localFilename?: string; kind?: string }>;
+  try {
+    resolvedMedia = await Promise.all(
+      attachments.map((attachment) => toMediaPart({ ai, attachment }))
+    );
+  } catch (error) {
+    if (error instanceof AttachmentError) {
+      return jsonError({ status: 409, message: error.message });
+    }
+    return jsonError(
+      describeGeminiError({ error, fallback: "Could not read an attachment." })
+    );
+  }
+
+  let activeMedia = resolvedMedia.find(
+    (item) => item.localPath && (item.kind === "video" || item.kind === "audio")
+  );
+  if (!activeMedia && videoFilename) {
+    const localMatch = resolveUploadedMediaPath(videoFilename);
+    if (localMatch.filePath) {
+      activeMedia = {
+        part: { text: "" },
+        localPath: localMatch.filePath,
+        localFilename: localMatch.filename,
+        kind: "video",
+      };
+    }
+  }
+  if (!activeMedia && projectId) {
+    try {
+      const [records, jobs] = await Promise.all([
+        convexListMediaRecords(projectId).catch(() => []),
+        convexListProjectMediaJobs(projectId).catch(() => []),
+      ]);
+      for (const rec of [...records, ...jobs]) {
+        const resolved = await resolveConvexRecordToLocalVideo(rec);
+        if (resolved.filePath) {
+          activeMedia = {
+            part: { text: "" },
+            localPath: resolved.filePath,
+            localFilename: resolved.filename,
+            kind: "video",
+          };
+          break;
+        }
+      }
+    } catch {
+      // Optional Convex media resolution
+    }
+  }
+
+  const mediaParts = resolvedMedia.map((item) => item.part);
+
+  const abort = new AbortController();
+  const clientSignal = AbortSignal.any([request.signal, abort.signal]);
+  const timeout = AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS);
+
+  const userParts: Part[] = [...mediaParts];
+  if (projectSkill) {
+    userParts.push({ text: "Apply the selected project skill as editing guidance within the available tools.\n" +
+      JSON.stringify(projectSkill) });
+  }
+  if (text) {
+    userParts.push({ text });
+  }
+
+  const targetModel = requestedModel ?? DEFAULT_GEMINI_MODEL;
+  const modelCandidates = [
+    targetModel,
+    ...GEMINI_AGENT_FALLBACK_MODELS.filter((m) => m !== targetModel),
+  ];
+
+  const baseGenerationConfig = {
+    maxOutputTokens: 32768,
+    thinkingConfig: {
+      includeThoughts: true,
+      thinkingLevel:
+        thinkingLevel === "low"
+          ? ThinkingLevel.LOW
+          : thinkingLevel === "high"
+            ? ThinkingLevel.HIGH
+            : ThinkingLevel.MEDIUM,
+    },
+    safetySettings: [
+      {
+        category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        threshold: HarmBlockThreshold.OFF,
+      },
+      {
+        category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold: HarmBlockThreshold.OFF,
+      },
+      {
+        category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        threshold: HarmBlockThreshold.OFF,
+      },
+      {
+        category: HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold: HarmBlockThreshold.OFF,
+      },
+    ],
+  };
+
+  const interactionId = previousInteractionId || `interaction-${randomUUID()}`;
+  const priorHistory = previousInteractionId
+    ? chatSessions.get(previousInteractionId) ?? []
+    : [];
+
+  let resolvedUserSkill: {
+    skillId?: string;
+    name: string;
+    description?: string;
+    instructions: string;
+    styleProfile?: Record<string, unknown>;
+  } | null = null;
+
+  if (usePersonalStyle !== false) {
+    const convexSkill = userCtx.authToken
+      ? await convexGetActiveUserSkill(userCtx.authToken)
+      : null;
+    if (convexSkill && (!userCtx.userId || convexSkill.ownerId === userCtx.userId)) {
+      resolvedUserSkill = {
+        skillId: convexSkill.skillId,
+        name: convexSkill.name,
+        description: convexSkill.description,
+        instructions: convexSkill.instructions,
+        styleProfile: convexSkill.styleProfile as unknown as Record<string, unknown>,
+      };
+    } else if (requestedUserSkill && userCtx.userId) {
+      resolvedUserSkill = requestedUserSkill;
+    }
+  }
+
+  const baseInstruction = resolvedUserSkill
+    ? `${CHAT_SYSTEM_INSTRUCTION}\n\n<personal_user_style_skill user_only="true" name="${resolvedUserSkill.name.replace(/"/g, "'")}">\nApply this private personalized editing skill EXCLUSIVELY for this signed-in user across all edits, pacing, captions, effects, audio/SFX, and skill selections:\n${resolvedUserSkill.description ? `Summary: ${resolvedUserSkill.description}\n` : ""}${resolvedUserSkill.styleProfile ? `Structured Style Profile:\n${JSON.stringify(resolvedUserSkill.styleProfile, null, 2)}\n` : ""}Instructions:\n${resolvedUserSkill.instructions}\n</personal_user_style_skill>`
+    : CHAT_SYSTEM_INSTRUCTION;
+
+  return new Response(
+    toChatEventStream({
+      clientCandidates,
+      modelCandidates,
+      baseGenerationConfig,
+      baseInstruction,
+      initialContents: [...priorHistory, { role: "user", parts: userParts }],
+      promptText: text,
+      targetVideoPath: activeMedia?.localPath,
+      safeVideoFilename: activeMedia?.localFilename,
+      projectId,
+      interactionId,
+      abort,
+      clientSignal,
+      timeout,
+    }),
+    {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+      },
+    }
+  );
+});
+
+async function toMediaPart({
+  ai,
+  attachment,
+}: {
+  ai: GoogleGenAI;
+  attachment: GeminiChatAttachment;
+}): Promise<{ part: Part; localPath?: string; localFilename?: string; kind?: string }> {
+  const local = resolveBavkFilePath(attachment.name);
+  if (local) {
+    if (!existsSync(local.filePath)) {
+      throw new AttachmentError(`${local.filename} is no longer on the backend.`);
+    }
+    const info = await stat(local.filePath);
+    if (info.size <= MAX_INLINE_MEDIA_BYTES) {
+      const data = (await readFile(local.filePath)).toString("base64");
+      return {
+        part: {
+          inlineData: {
+            data,
+            mimeType: local.mimeType,
+          },
+        },
+        localPath: local.filePath,
+        localFilename: local.filename,
+        kind: local.subdir,
+      };
+    }
+    return {
+      part: {
+        text: `[Attached local media file on backend: ${local.filename} (${local.mimeType}, ${(info.size / (1024 * 1024)).toFixed(1)} MB)]`,
+      },
+      localPath: local.filePath,
+      localFilename: local.filename,
+      kind: local.subdir,
+    };
+  }
+
+  const file = await ai.files.get({ name: attachment.name });
+  const label = file.displayName ?? attachment.name;
+
+  if (file.state !== FileState.ACTIVE || !file.uri || !file.mimeType) {
+    throw new AttachmentError(
+      file.state === FileState.FAILED
+        ? `Gemini could not process ${label}.`
+        : `${label} is still processing. Try again in a moment.`
+    );
+  }
+
+  if (
+    file.mimeType.startsWith("video/") ||
+    file.mimeType.startsWith("audio/") ||
+    file.mimeType.startsWith("image/")
+  ) {
+    const mappedLocal = resolveBavkFilePath(attachment.name);
+    const subdirKind = file.mimeType.startsWith("video/")
+      ? "video"
+      : file.mimeType.startsWith("audio/")
+        ? "audio"
+        : "image";
+    return {
+      part: {
+        fileData: {
+          fileUri: file.uri,
+          mimeType: file.mimeType,
+        },
+      },
+      ...(mappedLocal && existsSync(mappedLocal.filePath)
+        ? {
+          localPath: mappedLocal.filePath,
+          localFilename: mappedLocal.filename,
+          kind: mappedLocal.subdir,
+        }
+        : { kind: subdirKind }),
+    };
+  }
+
+  throw new AttachmentError(`${label} is not a video or audio file.`);
+}
+
+function isRetryableModelFailure(error: unknown): boolean {
+  const info = describeGeminiError({ error, fallback: "" });
+  if (
+    info.status === 401 ||
+    info.status === 403 ||
+    info.status === 404 ||
+    info.status === 429 ||
+    info.status === 503
+  ) {
+    return true;
+  }
+  const msg = info.message.toLowerCase();
+  return (
+    msg.includes("permission_denied") ||
+    msg.includes("billing") ||
+    msg.includes("not found") ||
+    msg.includes("service_blocked") ||
+    msg.includes("resource exhausted")
+  );
+}
+
+function toChatEventStream({
+  clientCandidates,
+  modelCandidates,
+  baseGenerationConfig,
+  baseInstruction,
+  initialContents,
+  promptText,
+  targetVideoPath,
+  safeVideoFilename,
+  sourceImagePaths,
+  projectId,
+  interactionId,
+  abort,
+  clientSignal,
+  timeout,
+}: {
+  clientCandidates: GoogleGenAI[];
+  modelCandidates: string[];
+  baseGenerationConfig: Record<string, unknown>;
+  baseInstruction: string;
+  initialContents: Content[];
+  promptText: string;
+  targetVideoPath?: string;
+  safeVideoFilename?: string;
+  sourceImagePaths?: string[];
+  projectId?: string;
+  interactionId: string;
+  abort: AbortController;
+  clientSignal: AbortSignal;
+  timeout: AbortSignal;
+}): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let isOpen = true;
+      const send = (event: GeminiStreamEvent) => {
+        if (!isOpen) return;
+        try {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+        } catch {
+          isOpen = false;
+          abort.abort();
+        }
+      };
+
+      send({ type: "interaction", id: interactionId });
+
+      const keepaliveTimer = setInterval(() => {
+        if (!isOpen) return;
+        try {
+          controller.enqueue(encoder.encode(": keepalive\n\n"));
+        } catch {
+          isOpen = false;
+          abort.abort();
+        }
+      }, 5000);
+
+      let status = "completed";
+      let usage: GeminiUsage | undefined;
+      const activeSkills = matchSkillsByTrigger(promptText);
+      const contents: Content[] = [...initialContents];
+
+      try {
+        [VIDEO_UPLOAD_DIR, AUDIO_UPLOAD_DIR, IMAGE_UPLOAD_DIR].forEach((dir) => {
+          if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+        });
+
+        for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+          if (clientSignal.aborted) break;
+
+          const { functionDeclarations, systemInstruction } = getNeonToolBundle({
+            activeSkills,
+            baseInstruction,
+          });
+
+          const roundConfig = {
+            ...baseGenerationConfig,
+            tools: [{ functionDeclarations }, { googleSearch: {} }],
+            systemInstruction,
+          };
+
+          const collectedParts: Part[] = [];
+          const collectedCalls: Array<{
+            name: string;
+            args?: Record<string, unknown>;
+          }> = [];
+          let roundEmittedOutput = false;
+          let streamSucceeded = false;
+          let lastAttemptError: unknown;
+
+          for (const candidateClient of clientCandidates) {
+            const activeModels = modelCandidates.filter((m) => !isModelInCooldown(m));
+            const modelsToTry =
+              activeModels.length > 0 ? activeModels : modelCandidates;
+            for (const candidateModel of modelsToTry) {
+              if (clientSignal.aborted) break;
+              try {
+                const stream = await candidateClient.models.generateContentStream({
+                  model: candidateModel,
+                  contents,
+                  config: roundConfig,
+                });
+
+                for await (const chunk of stream) {
+                  if (clientSignal.aborted) break;
+
+                  const candidate = chunk.candidates?.[0];
+                  const parts = candidate?.content?.parts;
+
+                  if (Array.isArray(parts)) {
+                    for (const part of parts) {
+                      collectedParts.push(part as Part);
+                      if (part.thought && part.text) {
+                        roundEmittedOutput = true;
+                        send({ type: "thought", text: part.text });
+                      } else if (!part.thought && part.text) {
+                        roundEmittedOutput = true;
+                        send({ type: "text", text: part.text });
+                      }
+                      if (part.functionCall?.name) {
+                        collectedCalls.push({
+                          name: part.functionCall.name,
+                          args: part.functionCall.args as
+                            | Record<string, unknown>
+                            | undefined,
+                        });
+                      }
+                    }
+                  } else if (chunk.text) {
+                    roundEmittedOutput = true;
+                    collectedParts.push({ text: chunk.text });
+                    send({ type: "text", text: chunk.text });
+                  }
+
+                  if (candidate?.finishReason) {
+                    status = candidate.finishReason;
+                  }
+
+                  if (chunk.usageMetadata) {
+                    usage = {
+                      totalTokens: chunk.usageMetadata.totalTokenCount ?? 0,
+                      inputTokens: chunk.usageMetadata.promptTokenCount ?? 0,
+                      outputTokens: chunk.usageMetadata.candidatesTokenCount ?? 0,
+                      thoughtTokens: chunk.usageMetadata.thoughtsTokenCount ?? 0,
+                      cachedTokens: chunk.usageMetadata.cachedContentTokenCount ?? 0,
+                      toolUseTokens: chunk.usageMetadata.toolUsePromptTokenCount ?? 0,
+                    };
+                  }
+                }
+
+                streamSucceeded = true;
+                break;
+              } catch (attemptError) {
+                lastAttemptError = attemptError;
+                if (roundEmittedOutput || !isRetryableModelFailure(attemptError)) {
+                  throw attemptError;
+                }
+                recordModelFailureCooldown(candidateModel, attemptError);
+              }
+            }
+            if (streamSucceeded || clientSignal.aborted) break;
+          }
+
+          if (!streamSucceeded) {
+            throw lastAttemptError ?? new Error("Gemini stream failed.");
+          }
+
+          if (collectedCalls.length === 0) {
+            if (collectedParts.length > 0) {
+              contents.push({ role: "model", parts: collectedParts });
+            }
+            rememberChatSession(interactionId, contents);
+            break;
+          }
+
+          contents.push({
+            role: "model",
+            parts:
+              collectedParts.length > 0
+                ? collectedParts
+                : collectedCalls.map((call) => ({ functionCall: call })),
+          });
+
+          const responseParts: Part[] = [];
+          for (const call of collectedCalls) {
+            if (clientSignal.aborted) break;
+
+            if (call.name === SKILL_ACTIVATION_TOOL_NAME) {
+              const requested = String(call.args?.name ?? "");
+              const skill = getSkill(requested);
+              if (skill && !activeSkills.includes(skill)) {
+                activeSkills.push(skill);
+              }
+              responseParts.push({
+                functionResponse: {
+                  name: SKILL_ACTIVATION_TOOL_NAME,
+                  response: skill
+                    ? { content: renderSkillContent(skill) }
+                    : { error: `Unknown skill "${requested}".` },
+                },
+              });
+              continue;
+            }
+
+            const tool = getTool(call.name);
+            if (!tool) {
+              responseParts.push({
+                functionResponse: {
+                  name: call.name,
+                  response: { success: false, error: `Unknown tool: ${call.name}` },
+                },
+              });
+              continue;
+            }
+
+            send({ type: "processing" });
+
+            const requestedVideo =
+              typeof call.args?.videoFilename === "string"
+                ? resolveUploadedMediaPath(call.args.videoFilename)
+                : {};
+            const recordId = `neon_${randomUUID().slice(0, 10)}`;
+            const workflowContext: WorkflowContext = {
+              targetVideoPath: requestedVideo.filePath ?? targetVideoPath,
+              safeVideoFilename: requestedVideo.filename ?? safeVideoFilename,
+              sourceImagePaths: sourceImagePaths?.length ? sourceImagePaths : undefined,
+              videoDir: VIDEO_UPLOAD_DIR,
+              audioDir: AUDIO_UPLOAD_DIR,
+              recordId,
+              onProgress: (progress) => {
+                send({
+                  type: "progress",
+                  toolName: call.name,
+                  step: progress.step,
+                  ...(progress.detail ? { detail: progress.detail } : {}),
+                  ...(typeof progress.current === "number" ? { current: progress.current } : {}),
+                  ...(typeof progress.total === "number" ? { total: progress.total } : {}),
+                });
+              },
+            };
+
+            console.log("[GeminiRoutes] Executing agent tool:", {
+              tool: call.name,
+              targetVideoPath: workflowContext.targetVideoPath,
+              imageCount: workflowContext.sourceImagePaths?.length ?? 0,
+            });
+
+            const toolResult = await tool.execute(
+              { prompt: promptText, ...(call.args ?? {}) },
+              workflowContext
+            );
+
+            if ((toolResult as any)?.success === false) {
+              console.error("[GeminiRoutes] Agent tool failed:", {
+                tool: call.name,
+                error: (toolResult as any)?.error || (toolResult as any)?.message,
+              });
+            }
+
+            const now = new Date().toISOString();
+            void syncTransformJobToConvex({
+              jobId: recordId,
+              projectId,
+              mode: "neon_tool_call",
+              toolName: call.name,
+              prompt: promptText,
+              status: (toolResult as any)?.success !== false ? "completed" : "failed",
+              result: toolResult,
+              error: (toolResult as any)?.error,
+              createdAt: now,
+              updatedAt: now,
+            });
+
+            send({
+              type: "tool_result",
+              toolName: call.name,
+              result: {
+                ...(toolResult as Record<string, unknown>),
+                tool: call.name,
+                prompt: promptText,
+              },
+            });
+
+            responseParts.push({
+              functionResponse: {
+                name: call.name,
+                response: toolResult as Record<string, unknown>,
+              },
+            });
+          }
+
+          contents.push({ role: "user", parts: responseParts });
+          rememberChatSession(interactionId, contents);
+        }
+
+        send({ type: "done", status, usage });
+      } catch (error) {
+        const errInfo = describeGeminiError({
+          error,
+          fallback: "The reply was interrupted.",
+        });
+        console.error("[GeminiRoutes] /api/gemini/chat stream error:", {
+          status: errInfo.status,
+          message: errInfo.message,
+          rawError: error instanceof Error ? error.message : String(error),
+        });
+        if (!clientSignal.aborted) {
+          send({
+            type: "error",
+            message: timeout.aborted
+              ? "Gemini took longer than 15 minutes to answer."
+              : errInfo.message,
+          });
+        }
+      } finally {
+        clearInterval(keepaliveTimer);
+        if (isOpen) {
+          try {
+            controller.close();
+          } catch {
+            // Browser cancelled stream.
+          }
+        }
+      }
+    },
+    cancel() {
+      abort.abort();
+    },
+  });
+}
+
+// ============================================================================
+// 2. CANVAS ELEMENT EDITING (/api/gemini/edit)
+// ============================================================================
+
+const MAX_FRAME_BASE64_CHARS = 8_000_000;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
+const FILE_POLL_INTERVAL_MS = 3_000;
+const FILE_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+const HEARTBEAT_INTERVAL_MS = 15_000;
+
+const unitSchema = z.number().min(0).max(1);
+const frameSchema = z.string().max(MAX_FRAME_BASE64_CHARS).regex(BASE64_PATTERN);
+const propertyValueSchema = z.union([z.number(), z.string().max(5_000), z.boolean()]);
+const sizeSchema = z.number().int().min(1).max(16_384);
+const canvasSchema = z.object({ width: sizeSchema, height: sizeSchema });
+const areaSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("point"), x: unitSchema, y: unitSchema }),
+  z.object({
+    kind: z.literal("box"),
+    x: unitSchema,
+    y: unitSchema,
+    width: unitSchema,
+    height: unitSchema,
+  }),
+  z.object({ kind: z.literal("whole") }),
+]);
+
+const editRequestSchema = z.discriminatedUnion("mode", [
+  z.object({
+    mode: z.literal("plan"),
+    prompt: z.string().trim().min(1, "Describe the edit.").max(4_000),
+    element: z.object({
+      type: z.enum(GEMINI_EDIT_ELEMENT_TYPES),
+      name: z.string().max(300),
+      properties: z
+        .array(
+          z.object({
+            key: z.string().min(1).max(100),
+            label: z.string().max(100),
+            type: z.enum(["number", "boolean", "color", "select", "text", "font"]),
+            value: propertyValueSchema,
+            min: z.number().optional(),
+            max: z.number().optional(),
+            options: z.array(z.string().max(100)).max(50).optional(),
+          })
+        )
+        .max(60),
+    }),
+    canvas: canvasSchema,
+    area: areaSchema,
+    markedFrame: frameSchema.optional(),
+    contextFrame: frameSchema.optional(),
+  }),
+  z.object({
+    mode: z.literal("generate"),
+    elementType: z.enum(["image", "video"]),
+    editPrompt: z.string().trim().min(1).max(4_000),
+    canvas: canvasSchema,
+    area: areaSchema,
+    markedFrame: frameSchema.optional(),
+    source: z.object({
+      name: z.string().regex(GEMINI_FILE_NAME_PATTERN),
+      width: sizeSchema,
+      height: sizeSchema,
+      durationSeconds: z
+        .number()
+        .min(0)
+        .max(GEMINI_VIDEO_EDIT_MAX_SECONDS + 0.5)
+        .optional(),
+    }),
+  }),
+]);
+
+type EditRequest = z.infer<typeof editRequestSchema>;
+type PlanRequest = Extract<EditRequest, { mode: "plan" }>;
+type GenerateRequest = Extract<EditRequest, { mode: "generate" }>;
+
+const planSchema = z.object({
+  action: z.enum(["generate", "properties", "none"]),
+  target: z.string().max(500).nullish(),
+  summary: z.string().max(2_000).nullish(),
+  edit_prompt: z.string().max(4_000).nullish(),
+  editPrompt: z.string().max(4_000).nullish(),
+  changes: z
+    .array(z.object({ key: z.string().max(100), value: propertyValueSchema }))
+    .max(40)
+    .nullish(),
+});
+
+const PLANNER_INSTRUCTION = `You plan one edit in Simple Cut, a browser video editor. The person picked an element on the canvas and described a change. Decide how to make it and answer with JSON only.
+
+Actions:
+- "generate": repaint the pixels of the picked image or video clip with a generative model. Use it to add, remove, replace or restyle things inside the picture, recolor objects, change lighting, weather or background, or change text that is part of the picture. Only allowed when it is listed as allowed.
+- "properties": change the element's editor properties from the list provided: position, scale, rotation, opacity, blend mode, volume, and for text elements the content, font, size, color, alignment, weight, style and background. Use it to move, resize, rotate, fade, mute, rewrite or restyle text, and for similar layout changes.
+- "none": the request can't be done with these actions. Say why in summary.
+
+Images you may get:
+- "Canvas": the whole frame as it looks in the editor, with the picked element outlined in blue.
+- "Picked": the element's own picture with the picked area marked in red, a circle around a point or a rectangle around a box. There is no mark when the whole element was picked.
+
+Fields:
+- target: a few words naming what the person picked, by appearance and position, for example "the man in the blue jacket on the left".
+- summary: one short sentence for the person, in the language they wrote in, saying what will change.
+- edit_prompt (generate only): a short, direct instruction in English for the generative model. Name the target by appearance and position, describe only the change, and end with "Keep everything else the same." unless the change is meant for the whole picture, such as a style change. Example: "Make the red car on the left invisible. Keep everything else the same."
+- changes (properties only): an array of {"key": "<property_key>", "value": <new_value>} objects using keys from the list. Respect min, max and options. Positions are pixel offsets of the element's center from the canvas center, x to the right and y down. A scale of 1 fits the element inside the canvas. Rotation is in degrees, clockwise. Opacity goes from 0 to 1. Colors are hex such as "#ff3366".
+
+Exact JSON format:
+{"action":"properties","target":"...","summary":"...","changes":[{"key":"opacity","value":0.5}]}
+or
+{"action":"generate","target":"...","summary":"...","edit_prompt":"..."}
+or
+{"action":"none","target":"...","summary":"..."}`;
+
+class EditError extends Error { }
+
+geminiRoutes.post("/edit", async (c) => {
+  const request = c.req.raw;
+  if (!hasGeminiCredentials()) return missingKeyResponse();
+
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().startsWith("application/json")) {
+    return jsonError({ status: 415, message: "Send the edit as JSON." });
+  }
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonError({ status: 400, message: "The request is not valid JSON." });
+  }
+
+  const parsed = editRequestSchema.safeParse(body);
+  if (!parsed.success) {
+    return jsonError({
+      status: 400,
+      message: parsed.error.issues[0]?.message ?? "Invalid edit request.",
+    });
+  }
+
+  const abort = new AbortController();
+  const clientSignal = AbortSignal.any([request.signal, abort.signal]);
+  const timeout = AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS);
+  const signal = AbortSignal.any([clientSignal, timeout]);
+  const edit = parsed.data;
+
+  return new Response(
+    toEditEventStream({
+      run: (send) =>
+        edit.mode === "plan"
+          ? runPlan({ edit, signal, send })
+          : runGenerate({ edit, signal, send }),
+      abort,
+      clientSignal,
+      timeout,
+    }),
+    {
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+      },
+    }
+  );
+});
+
+async function runPlan({
+  edit,
+  signal,
+  send,
+}: {
+  edit: PlanRequest;
+  signal: AbortSignal;
+  send: (event: GeminiEditEvent) => void;
+}): Promise<void> {
+  send({ type: "status", stage: "planning", model: GEMINI_MODEL_LABEL });
+  const plan = await planEdit({ edit, signal });
+  send({ type: "plan", ...plan });
+  send({ type: "done" });
+}
+
+async function runGenerate({
+  edit,
+  signal,
+  send,
+}: {
+  edit: GenerateRequest;
+  signal: AbortSignal;
+  send: (event: GeminiEditEvent) => void;
+}): Promise<void> {
+  const sourceFile = await getActiveFile({ name: edit.source.name, signal });
+
+  if (edit.elementType === "image") {
+    send({
+      type: "status",
+      stage: "generating",
+      model: GEMINI_IMAGE_EDIT_MODEL_LABEL,
+    });
+    const image = await repaintImage({ edit, sourceFile, signal });
+    send({ type: "image", ...image });
+  } else {
+    send({
+      type: "status",
+      stage: "generating",
+      model: GEMINI_VIDEO_EDIT_MODEL_LABEL,
+    });
+    const video = await repaintVideo({ edit, signal });
+    if (video.fileName && video.fileName.startsWith("files/")) {
+      send({ type: "status", stage: "finishing" });
+      const ai = getGeminiClient();
+      if (ai) {
+        await waitForGeneratedFile({ ai, name: video.fileName, signal });
+      }
+    }
+    send({ type: "video", ...video });
+  }
+
+  send({ type: "done" });
+}
+
+async function getActiveFile({
+  name,
+  signal,
+}: {
+  name: string;
+  signal: AbortSignal;
+}): Promise<GeminiFile> {
+  const local = resolveBavkFilePath(name);
+  if (local) {
+    if (!existsSync(local.filePath)) {
+      throw new EditError("Uploaded file not found.");
+    }
+    return {
+      name,
+      uri: `bavk://${local.subdir}/${local.filename}`,
+      mimeType: local.mimeType,
+      state: FileState.ACTIVE,
+    } as GeminiFile;
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) {
+    throw new EditError("Gemini file client is not configured.");
+  }
+
+  const file = await ai.files.get({ name, config: { abortSignal: signal } });
+  if (file.state !== FileState.ACTIVE || !file.uri || !file.mimeType) {
+    throw new EditError(
+      file.state === FileState.FAILED
+        ? "Gemini could not process the upload."
+        : "The upload is still processing. Try again in a moment."
+    );
+  }
+  return file;
+}
+
+async function planEdit({
+  edit,
+  signal,
+}: {
+  edit: PlanRequest;
+  signal: AbortSignal;
+}): Promise<GeminiEditPlan> {
+  const canGenerate = edit.element.type === "image" || edit.element.type === "video";
+  const parts: Part[] = [];
+
+  if (edit.contextFrame) {
+    parts.push({ text: "Canvas:" });
+    parts.push({
+      inlineData: { mimeType: "image/jpeg", data: edit.contextFrame },
+    });
+  }
+  if (edit.markedFrame) {
+    parts.push({ text: "Picked:" });
+    parts.push({
+      inlineData: { mimeType: "image/jpeg", data: edit.markedFrame },
+    });
+  }
+  parts.push({
+    text: `${buildPlannerText({ edit, canGenerate })}\n\nRespond with valid JSON conforming to the requested schema. Do not include markdown code block formatting.`,
+  });
+
+  const vertexClient = tryGetVertexChatClient();
+  const apiClient = getGeminiClient();
+  const clientCandidates = [vertexClient, apiClient].filter((v): v is GoogleGenAI => Boolean(v));
+  const modelCandidates = [
+    DEFAULT_GEMINI_MODEL,
+    ...GEMINI_AGENT_FALLBACK_MODELS.filter((m) => m !== DEFAULT_GEMINI_MODEL),
+  ];
+
+  let responseText = "";
+  let lastError: unknown;
+  let succeeded = false;
+
+  for (const candidateClient of clientCandidates) {
+    const activeModels = modelCandidates.filter((m) => !isModelInCooldown(m));
+    const modelsToTry = activeModels.length > 0 ? activeModels : modelCandidates;
+    for (const candidateModel of modelsToTry) {
+      try {
+        const response = await candidateClient.models.generateContent({
+          model: candidateModel,
+          contents: [{ role: "user", parts }],
+          config: {
+            systemInstruction: PLANNER_INSTRUCTION,
+            responseMimeType: "application/json",
+            maxOutputTokens: 16_384,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            abortSignal: signal,
+          },
+        });
+        responseText = (response.text ?? "").trim();
+        if (responseText) {
+          succeeded = true;
+          break;
+        }
+      } catch (err) {
+        lastError = err;
+        if (signal.aborted || !isRetryableModelFailure(err)) {
+          throw err;
+        }
+        recordModelFailureCooldown(candidateModel, err);
+      }
+    }
+    if (succeeded || signal.aborted) break;
+  }
+
+  if (!succeeded) {
+    throw lastError ?? new EditError("Gemini returned an unreadable plan. Try again.");
+  }
+
+  let raw: unknown;
+  try {
+    const match = responseText.match(/```(?:json)?\s*([\s\S]*?)\s*```/) ?? [null, responseText];
+    raw = coerceRawEditPlan(JSON.parse(match[1] ?? responseText));
+  } catch {
+    throw new EditError("Gemini returned an unreadable plan. Try again.");
+  }
+
+  const plan = planSchema.safeParse(raw);
+  if (!plan.success) {
+    throw new EditError("Gemini returned an unexpected plan. Try again.");
+  }
+
+  return normalizePlan({ plan: plan.data, edit, canGenerate });
+}
+
+function coerceRawEditPlan(input: unknown): unknown {
+  let raw = input;
+  if (Array.isArray(raw)) {
+    raw = raw[0];
+  } else if (
+    typeof raw === "object" &&
+    raw !== null &&
+    "plan" in raw &&
+    typeof (raw as { plan?: unknown }).plan === "object" &&
+    (raw as { plan?: unknown }).plan !== null &&
+    !("action" in raw)
+  ) {
+    raw = (raw as { plan: unknown }).plan;
+  }
+
+  if (typeof raw !== "object" || raw === null) {
+    return raw;
+  }
+
+  const record = { ...(raw as Record<string, unknown>) };
+
+  // Normalize map-style changes or properties ({ volume: 0.5 }) into [{ key, value }].
+  const rawChanges = record.changes ?? record.properties;
+  if (rawChanges && typeof rawChanges === "object" && !Array.isArray(rawChanges)) {
+    record.changes = Object.entries(rawChanges as Record<string, unknown>)
+      .filter(([, value]) => {
+        const t = typeof value;
+        return t === "number" || t === "string" || t === "boolean";
+      })
+      .map(([key, value]) => ({ key, value }));
+  } else if (Array.isArray(rawChanges)) {
+    record.changes = rawChanges;
+  }
+
+  if (!record.action && Array.isArray(record.changes) && record.changes.length > 0) {
+    record.action = "properties";
+  }
+
+  return record;
+}
+
+function normalizePlan({
+  plan,
+  edit,
+  canGenerate,
+}: {
+  plan: z.infer<typeof planSchema>;
+  edit: PlanRequest;
+  canGenerate: boolean;
+}): GeminiEditPlan {
+  const properties = new Map(
+    edit.element.properties.map((property) => [property.key, property])
+  );
+  const changes = (plan.changes ?? []).filter((change) => {
+    const property = properties.get(change.key);
+    if (!property) return false;
+    const expected =
+      property.type === "number"
+        ? "number"
+        : property.type === "boolean"
+          ? "boolean"
+          : "string";
+    return typeof change.value === expected;
+  });
+  const target = plan.target?.trim() || edit.element.name;
+  const summary = plan.summary?.trim() ?? "";
+
+  if (plan.action === "generate" && canGenerate) {
+    return {
+      action: "generate",
+      target,
+      summary: summary || `Editing ${target}.`,
+      editPrompt: (plan.edit_prompt ?? plan.editPrompt)?.trim() || edit.prompt,
+    };
+  }
+
+  if (plan.action !== "none" && changes.length > 0) {
+    return {
+      action: "properties",
+      target,
+      summary: summary || `Updating ${target}.`,
+      changes,
+    };
+  }
+
+  return {
+    action: "none",
+    target,
+    summary:
+      plan.action === "generate"
+        ? "Gemini can only repaint images and video clips. Ask for a change to the text, color, size or position instead."
+        : summary || "Gemini couldn't find a way to make that change. Try describing it differently.",
+  };
+}
+
+function percent(value: number): string {
+  return `${Math.round(value * 100)}%`;
+}
+
+function describeArea({ area }: { area: GeminiEditArea }): string {
+  switch (area.kind) {
+    case "point":
+      return `a point ${percent(area.x)} from the left and ${percent(area.y)} from the top of the element`;
+    case "box":
+      return `a box from ${percent(area.x)} to ${percent(area.x + area.width)} across and ${percent(area.y)} to ${percent(area.y + area.height)} down the element`;
+    case "whole":
+      return "the whole element";
+  }
+}
+
+function buildPlannerText({
+  edit,
+  canGenerate,
+}: {
+  edit: PlanRequest;
+  canGenerate: boolean;
+}): string {
+  const lines = [
+    `Element: ${edit.element.type} "${edit.element.name}"`,
+    `Allowed actions: ${canGenerate ? "generate, properties, none" : "properties, none"}`,
+    `Canvas: ${edit.canvas.width}x${edit.canvas.height} pixels`,
+    `Picked area: ${describeArea({ area: edit.area })}`,
+  ];
+  if (edit.area.kind !== "whole") {
+    lines.push(
+      edit.markedFrame
+        ? "The picked area is marked in red on the Picked image."
+        : "The picked area is marked in red on the Canvas image."
+    );
+  }
+
+  lines.push("Properties and their current values:");
+  for (const property of edit.element.properties) {
+    const limits = [
+      property.min !== undefined ? `min ${property.min}` : null,
+      property.max !== undefined ? `max ${property.max}` : null,
+      property.options ? `options ${property.options.join(" | ")}` : null,
+    ]
+      .filter(Boolean)
+      .join(", ");
+    lines.push(
+      `- ${property.key} (${property.label}, ${property.type}${limits ? `, ${limits}` : ""}): ${JSON.stringify(property.value)}`
+    );
+  }
+
+  lines.push(`Request: ${edit.prompt}`);
+  return lines.join("\n");
+}
+
+function areaWords({ area }: { area: GeminiEditArea }): string {
+  switch (area.kind) {
+    case "point":
+      return `a circle around the point ${percent(area.x)} from the left and ${percent(area.y)} from the top`;
+    case "box":
+      return `a rectangle from ${percent(area.x)} to ${percent(area.x + area.width)} across and ${percent(area.y)} to ${percent(area.y + area.height)} down`;
+    case "whole":
+      return "the whole picture";
+  }
+}
+
+function withKeepInstruction({
+  prompt,
+  area,
+}: {
+  prompt: string;
+  area: GeminiEditArea;
+}): string {
+  if (area.kind === "whole" || /keep everything else/i.test(prompt)) {
+    return prompt;
+  }
+  return `${prompt.replace(/\s*$/, "")} Keep everything else the same.`;
+}
+
+async function fetchFileBuffer({ uri, name }: { uri: string; name?: string }): Promise<Buffer> {
+  if (uri.startsWith("bavk://") && name) {
+    const local = resolveBavkFilePath(name);
+    if (local && existsSync(local.filePath)) {
+      return Buffer.from(readFileSync(local.filePath));
+    }
+    throw new EditError("Local source media was not found.");
+  }
+  const apiKey = getGeminiApiKey();
+  const headers: Record<string, string> = {};
+  if (apiKey) headers["x-goog-api-key"] = apiKey;
+
+  const response = await fetch(uri, { headers });
+  if (!response.ok) {
+    throw new EditError(`Failed to fetch source image (HTTP ${response.status}).`);
+  }
+  const arrayBuffer = await response.arrayBuffer();
+  return Buffer.from(arrayBuffer);
+}
+
+async function repaintImage({
+  edit,
+  sourceFile,
+  signal,
+}: {
+  edit: GenerateRequest;
+  sourceFile: GeminiFile;
+  signal: AbortSignal;
+}): Promise<{ mimeType: string; data: string }> {
+  const isLocal = edit.area.kind !== "whole" && edit.markedFrame !== undefined;
+  const editPrompt = withKeepInstruction({
+    prompt: edit.editPrompt,
+    area: edit.area,
+  });
+
+  const promptText = isLocal
+    ? [
+      "Edit the first image.",
+      editPrompt,
+      `The second image is the same picture with the area to change marked in red (${areaWords({ area: edit.area })}). Use it only to find the area and do not draw any red marks.`,
+      "Keep everything outside that area exactly the same, preserving the original style, lighting, perspective and framing.",
+    ].join("\n")
+    : `${editPrompt}\nKeep the same framing and composition.`;
+
+  if (!sourceFile.uri) {
+    throw new EditError("The source upload has no file URI.");
+  }
+  const sourceBuffer = await fetchFileBuffer({ uri: sourceFile.uri, name: sourceFile.name });
+  const inputImages: Array<Buffer> = [sourceBuffer];
+  if (isLocal && edit.markedFrame) {
+    inputImages.push(Buffer.from(edit.markedFrame, "base64"));
+  }
+
+  const vertexClient = tryGetVertexChatClient();
+  if (vertexClient) {
+    for (const imageModel of [GEMINI_IMAGE_EDIT_MODEL, "gemini-2.5-flash-image"]) {
+      try {
+        const res = await vertexClient.models.generateContent({
+          model: imageModel,
+          contents: [
+            {
+              role: "user",
+              parts: [
+                ...inputImages.map((buf, idx) => ({
+                  inlineData: {
+                    mimeType:
+                      idx === 0 ? sourceFile.mimeType || "image/png" : "image/jpeg",
+                    data: buf.toString("base64"),
+                  },
+                })),
+                { text: promptText },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ["IMAGE", "TEXT"],
+            abortSignal: signal,
+          },
+        });
+        const imgPart = res.candidates?.[0]?.content?.parts?.find(
+          (p) => p.inlineData?.data
+        );
+        if (imgPart?.inlineData?.data) {
+          return {
+            mimeType: imgPart.inlineData.mimeType || "image/png",
+            data: imgPart.inlineData.data,
+          };
+        }
+      } catch (err) {
+        console.error("[GeminiRoutes] repaintImage Vertex attempt failed:", {
+          model: imageModel,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        if (signal.aborted || !isRetryableModelFailure(err)) {
+          break;
+        }
+      }
+    }
+  }
+
+  try {
+    const google = getGoogleProvider();
+    const { image } = await generateImage({
+      model: google.image(GEMINI_IMAGE_EDIT_MODEL),
+      prompt: {
+        text: promptText,
+        images: inputImages,
+      },
+      abortSignal: signal,
+    });
+
+    return {
+      mimeType: image.mediaType ?? "image/png",
+      data: image.base64,
+    };
+  } catch (error) {
+    const failure = describeGeminiError({
+      error,
+      fallback: "Image edit failed.",
+    });
+    throw new EditError(failure.message);
+  }
+}
+
+async function repaintVideo({
+  edit,
+  signal,
+}: {
+  edit: GenerateRequest;
+  signal: AbortSignal;
+}): Promise<{ mimeType: string; fileName?: string; data?: string }> {
+  const isPortrait = edit.source.height > edit.source.width;
+  const fallbackDuration = Math.min(
+    GEMINI_VIDEO_EDIT_MAX_SECONDS,
+    Math.max(3, Math.round(edit.source.durationSeconds ?? 5))
+  );
+  const prompt = withKeepInstruction({ prompt: edit.editPrompt, area: edit.area });
+
+  const localSource = resolveBavkFilePath(edit.source.name);
+  const sourceVideoPath =
+    localSource && existsSync(localSource.filePath) ? localSource.filePath : undefined;
+
+  const vertexClient = tryGetVertexChatClient();
+  const ai = getGeminiClient();
+  const videoClients = vertexClient
+    ? [vertexClient]
+    : [ai].filter((v): v is GoogleGenAI => Boolean(v));
+
+  console.log("[GeminiRoutes] repaintVideo start:", {
+    sourceName: edit.source.name,
+    sourceVideoPath: sourceVideoPath ?? null,
+    usingVertexClient: Boolean(vertexClient),
+    fallbackDuration,
+  });
+
+  if (videoClients.length === 0) {
+    throw new EditError(
+      "Vertex AI credentials (client_secrets.json) are required for Omni Flash video editing."
+    );
+  }
+
+  let lastError = "Gemini Omni Flash did not return a video.";
+  for (const client of videoClients) {
+    try {
+      const omniResult = await generateVeoVideo(
+        {
+          prompt,
+          task: sourceVideoPath ? "edit" : "text_to_video",
+          aspectRatio: isPortrait ? "9:16" : "16:9",
+          ...(sourceVideoPath ? {} : { durationSeconds: fallbackDuration }),
+          sourceVideoPath,
+          targetDir: VIDEO_UPLOAD_DIR,
+          abortSignal: signal,
+        },
+        () => client
+      );
+      if (omniResult.success && omniResult.videoFilename) {
+        const outPath = join(VIDEO_UPLOAD_DIR, omniResult.videoFilename);
+        if (existsSync(outPath)) {
+          const bytes = await readFile(outPath);
+          return {
+            mimeType: "video/mp4",
+            fileName: omniResult.videoFilename,
+            data: Buffer.from(bytes).toString("base64"),
+          };
+        }
+      }
+      lastError = omniResult.error || lastError;
+      console.error("[GeminiRoutes] repaintVideo Omni Flash returned failure:", {
+        sourceName: edit.source.name,
+        sourceVideoPath: sourceVideoPath ?? null,
+        error: lastError,
+      });
+    } catch (err) {
+      if (signal.aborted) throw err;
+      lastError = describeGeminiError({ error: err, fallback: "Video edit failed." }).message;
+      console.error("[GeminiRoutes] repaintVideo exception:", {
+        sourceName: edit.source.name,
+        error: lastError,
+        raw: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  throw new EditError(lastError);
+}
+
+function sleep({ ms, signal }: { ms: number; signal: AbortSignal }) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      },
+      { once: true }
+    );
+  });
+}
+
+async function waitForGeneratedFile({
+  ai,
+  name,
+  signal,
+}: {
+  ai: GoogleGenAI;
+  name: string;
+  signal: AbortSignal;
+}): Promise<void> {
+  const deadline = Date.now() + FILE_WAIT_TIMEOUT_MS;
+
+  for (; ;) {
+    const file = await ai.files.get({ name, config: { abortSignal: signal } });
+    if (file.state === FileState.ACTIVE) return;
+    if (file.state === FileState.FAILED) {
+      throw new EditError(
+        file.error?.message ?? "Gemini could not finish the edited video."
+      );
+    }
+    if (Date.now() > deadline) {
+      throw new EditError("Gemini is taking too long to finish the video.");
+    }
+    await sleep({ ms: FILE_POLL_INTERVAL_MS, signal });
+  }
+}
+
+function toEditEventStream({
+  run,
+  abort,
+  clientSignal,
+  timeout,
+}: {
+  run: (send: (event: GeminiEditEvent) => void) => Promise<void>;
+  abort: AbortController;
+  clientSignal: AbortSignal;
+  timeout: AbortSignal;
+}): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+
+  return new ReadableStream<Uint8Array>({
+    async start(controller) {
+      let isOpen = true;
+      const write = (chunk: string) => {
+        if (!isOpen) return;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          isOpen = false;
+          abort.abort();
+        }
+      };
+      const send = (event: GeminiEditEvent) =>
+        write(`data: ${JSON.stringify(event)}\n\n`);
+      const heartbeat = setInterval(
+        () => write(": keep-alive\n\n"),
+        HEARTBEAT_INTERVAL_MS
+      );
+
+      try {
+        await run(send);
+      } catch (error) {
+        if (!clientSignal.aborted) {
+          const message =
+            error instanceof EditError
+              ? error.message
+              : timeout.aborted
+                ? "Gemini took longer than 15 minutes."
+                : describeGeminiError({ error, fallback: "The edit failed." }).message;
+          console.error(`[GeminiRoutes] /api/gemini/edit failed: ${message}`, error);
+          send({ type: "error", message });
+        }
+      } finally {
+        clearInterval(heartbeat);
+        if (isOpen) {
+          try {
+            controller.close();
+          } catch {
+            // Browser cancelled stream.
+          }
+        }
+      }
+    },
+    cancel() {
+      abort.abort();
+    },
+  });
+}
+
+// ============================================================================
+// 3. GEMINI FILES API (/api/gemini/files & /api/gemini/files/content)
+// ============================================================================
+
+const MAX_DISPLAY_NAME_LENGTH = 512;
+
+class FileTooLargeError extends Error { }
+
+geminiRoutes.post("/files", async (c) => {
+  const request = c.req.raw;
+  const ai = getGeminiClient();
+  const hasVertex = Boolean(tryGetVertexChatClient());
+  if (!ai && !hasVertex) return missingKeyResponse();
+
+  const mimeType = (request.headers.get("content-type") ?? "")
+    .split(";")[0]!
+    .trim()
+    .toLowerCase();
+  if (!isGeminiUploadMimeType(mimeType)) {
+    return jsonError({
+      status: 415,
+      message: `Gemini can't read ${mimeType || "this file type"}.`,
+    });
+  }
+
+  const declaredSize = Number(request.headers.get("content-length"));
+  if (declaredSize > GEMINI_MAX_FILE_BYTES) {
+    return jsonError({
+      status: 413,
+      message: "Files must be 2 GB or smaller (Files API limit).",
+    });
+  }
+
+  if (!request.body) {
+    return jsonError({ status: 400, message: "The request has no file." });
+  }
+
+  const displayName = readDisplayName({
+    header: request.headers.get("x-file-name"),
+  });
+  const tempPath = join(tmpdir(), `simplecut-gemini-${randomUUID()}`);
+
+  const saveLocalFallback = async () => {
+    const subdir = getLocalSubdirForMime(mimeType);
+    const targetDir = join(UPLOAD_ROOT, subdir);
+    if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true });
+    const rawExt = extname(displayName) || (subdir === "audio" ? ".mp3" : subdir === "image" ? ".png" : ".mp4");
+    const safeBase = basename(displayName, extname(displayName)).replace(/[^A-Za-z0-9._-]/g, "_") || "media";
+    const safeFilename = `${safeBase.slice(0, 48)}_${randomUUID().slice(0, 8)}${rawExt.replace(/[^A-Za-z0-9.]/g, "")}`;
+    const destPath = join(targetDir, safeFilename);
+    writeFileSync(destPath, readFileSync(tempPath));
+    return {
+      name: `bavk-files/${subdir}/${safeFilename}`,
+      uri: `bavk://${subdir}/${safeFilename}`,
+      mimeType,
+      state: FileState.ACTIVE,
+    } satisfies GeminiFileInfo;
+  };
+
+  try {
+    const size = await writeBodyToFile({
+      body: request.body,
+      path: tempPath,
+      maxBytes: GEMINI_MAX_FILE_BYTES,
+    });
+    if (size === 0) {
+      return jsonError({ status: 400, message: "The file is empty." });
+    }
+
+    const localInfo = await saveLocalFallback();
+
+    if (ai) {
+      try {
+        const file = await ai.files.upload({
+          file: tempPath,
+          config: { mimeType, displayName, abortSignal: request.signal },
+        });
+        const remoteInfo = toFileInfo({ file });
+        remoteFileLocalMap.set(remoteInfo.name, localInfo.name);
+        return jsonResponse({ body: remoteInfo });
+      } catch (uploadError) {
+        if (!hasVertex || request.signal.aborted || !isRetryableModelFailure(uploadError)) {
+          throw uploadError;
+        }
+      }
+    }
+
+    return jsonResponse({ body: localInfo });
+  } catch (error) {
+    if (error instanceof FileTooLargeError) {
+      return jsonError({
+        status: 413,
+        message: "Files must be 2 GB or smaller (Files API limit).",
+      });
+    }
+
+    if (request.signal.aborted) {
+      return jsonError({ status: 400, message: "Upload cancelled." });
+    }
+
+    const failure = describeGeminiError({
+      error,
+      fallback: "Upload to Gemini failed.",
+    });
+    console.error(`Gemini upload failed (${failure.status}): ${failure.message}`);
+    return jsonError(failure);
+  } finally {
+    await rm(tempPath, { force: true });
+  }
+});
+
+geminiRoutes.get("/files", async (c) => {
+  const request = c.req.raw;
+  const name = readFileName({ request });
+  if (!name) return jsonError({ status: 400, message: "Invalid file name." });
+
+  const local = resolveBavkFilePath(name);
+  if (local) {
+    if (!existsSync(local.filePath)) {
+      return jsonError({ status: 404, message: "Uploaded file not found." });
+    }
+    return jsonResponse({
+      body: {
+        name,
+        uri: `bavk://${local.subdir}/${local.filename}`,
+        mimeType: local.mimeType,
+        state: FileState.ACTIVE,
+      } satisfies GeminiFileInfo,
+    });
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) return missingKeyResponse();
+
+  try {
+    const file = await ai.files.get({ name });
+    return jsonResponse({ body: toFileInfo({ file }) });
+  } catch (error) {
+    return jsonError(
+      describeGeminiError({ error, fallback: "Could not read the file." })
+    );
+  }
+});
+
+geminiRoutes.delete("/files", async (c) => {
+  const request = c.req.raw;
+  const name = readFileName({ request });
+  if (!name) return jsonError({ status: 400, message: "Invalid file name." });
+
+  const local = resolveBavkFilePath(name);
+  if (local) {
+    await rm(local.filePath, { force: true });
+    return new Response(null, { status: 204 });
+  }
+
+  const ai = getGeminiClient();
+  if (!ai) return missingKeyResponse();
+
+  try {
+    await ai.files.delete({ name });
+    return new Response(null, { status: 204 });
+  } catch (error) {
+    return jsonError(
+      describeGeminiError({ error, fallback: "Could not delete the file." })
+    );
+  }
+});
+
+geminiRoutes.get("/files/content", async (c) => {
+  const request = c.req.raw;
+  const name = new URL(request.url).searchParams.get("name") ?? "";
+  if (!GEMINI_FILE_NAME_PATTERN.test(name)) {
+    return jsonError({ status: 400, message: "Invalid file name." });
+  }
+
+  const local = resolveBavkFilePath(name);
+  if (local) {
+    if (!existsSync(local.filePath)) {
+      return jsonError({ status: 404, message: "Uploaded file not found." });
+    }
+    const bytes = readFileSync(local.filePath);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": local.mimeType,
+        "Content-Length": String(bytes.byteLength),
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) return missingKeyResponse();
+
+  let upstream: Response;
+  try {
+    upstream = await fetch(
+      `${getGeminiBaseUrl()}/v1beta/${name}:download?alt=media`,
+      {
+        headers: { "x-goog-api-key": apiKey },
+        signal: request.signal,
+        cache: "no-store",
+      }
+    );
+  } catch {
+    return jsonError({ status: 502, message: "Could not reach Gemini." });
+  }
+
+  if (!upstream.ok || !upstream.body) {
+    await upstream.body?.cancel().catch(() => { });
+    return jsonError({
+      status: upstream.status === 404 ? 404 : 502,
+      message:
+        upstream.status === 404
+          ? "The generated file has expired or doesn't exist."
+          : `Gemini could not send the file (HTTP ${upstream.status}).`,
+    });
+  }
+
+  const headers = new Headers({
+    "Content-Type":
+      upstream.headers.get("content-type") ?? "application/octet-stream",
+    "Cache-Control": "no-store",
+  });
+  const length = upstream.headers.get("content-length");
+  if (length) headers.set("Content-Length", length);
+
+  return new Response(upstream.body, { headers });
+});
+
+function readFileName({ request }: { request: Request }): string | null {
+  const name = new URL(request.url).searchParams.get("name") ?? "";
+  return GEMINI_FILE_NAME_PATTERN.test(name) ? name : null;
+}
+
+function readDisplayName({ header }: { header: string | null }): string {
+  let name = "";
+  try {
+    name = decodeURIComponent(header ?? "");
+  } catch {
+    // Malformed encoding: fall back to the default name below.
+  }
+
+  return name.trim().slice(0, MAX_DISPLAY_NAME_LENGTH) || "attachment";
+}
+
+async function writeBodyToFile({
+  body,
+  path,
+  maxBytes,
+}: {
+  body: ReadableStream<Uint8Array>;
+  path: string;
+  maxBytes: number;
+}): Promise<number> {
+  const handle = await open(path, "w");
+  const reader = body.getReader();
+  let size = 0;
+
+  try {
+    for (; ;) {
+      const { done, value } = await reader.read();
+      if (done) return size;
+
+      size += value.byteLength;
+      if (size > maxBytes) throw new FileTooLargeError();
+      await handle.write(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => { });
+    throw error;
+  } finally {
+    await handle.close();
+  }
+}
+
+function toFileInfo({ file }: { file: GeminiFile }): GeminiFileInfo {
+  return {
+    name: file.name ?? "",
+    uri: file.uri ?? "",
+    mimeType: file.mimeType ?? "",
+    state: file.state ?? FileState.STATE_UNSPECIFIED,
+    expirationTime: file.expirationTime,
+    error: file.error?.message,
+  };
+}
