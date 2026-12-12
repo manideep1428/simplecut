@@ -1,7 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
+import {
+  getBavkEnvironment,
+  getEnvScopedConvexSiteUrl,
+  getEnvScopedConvexUrl,
+} from "./env-config";
 
 export interface ConvexHealthInfo {
   ok: boolean;
@@ -75,20 +81,16 @@ function readSiblingSimplecutEnv(): { url: string | null; siteUrl: string | null
 }
 
 export function getConvexUrl(): string | null {
-  const fromEnv =
-    process.env.CONVEX_URL?.trim() ||
-    process.env.NEXT_PUBLIC_CONVEX_URL?.trim() ||
-    null;
+  const fromEnv = getEnvScopedConvexUrl();
   if (fromEnv) return fromEnv;
+  if (getBavkEnvironment() === "production") return null;
   return readSiblingSimplecutEnv().url;
 }
 
 export function getConvexSiteUrl(): string | null {
-  const fromEnv =
-    process.env.CONVEX_SITE_URL?.trim() ||
-    process.env.NEXT_PUBLIC_CONVEX_SITE_URL?.trim() ||
-    null;
+  const fromEnv = getEnvScopedConvexSiteUrl();
   if (fromEnv) return fromEnv;
+  if (getBavkEnvironment() === "production") return null;
   return readSiblingSimplecutEnv().siteUrl;
 }
 
@@ -99,7 +101,11 @@ export function isConvexSyncDisabled(): boolean {
   );
 }
 
+// Nested calls and detached workers inherit this request's authenticated client.
+export const requestConvexClient = new AsyncLocalStorage<ConvexHttpClient>();
 export function getBavkConvexClient(): ConvexHttpClient | null {
+  const scoped = requestConvexClient.getStore();
+  if (scoped) return scoped;
   const url = getConvexUrl();
   if (!url) return null;
   if (!cachedClient || cachedClientUrl !== url) {
@@ -215,6 +221,7 @@ const saveGeneratedUserSkillRef = makeFunctionReference<
 const startEditJobRef = makeFunctionReference<
   "mutation",
   {
+    workerKey: string;
     jobId?: string;
     projectId: string;
     userMessageId: string;
@@ -223,12 +230,13 @@ const startEditJobRef = makeFunctionReference<
     model?: string;
     step?: string;
   },
-  { jobId: string; ownerId: string }
+  { created: boolean; job: PersistedEditJob }
 >("editJobs:startEditJob");
 
 const updateEditJobRef = makeFunctionReference<
   "mutation",
   {
+    workerKey: string;
     jobId: string;
     status?: "queued" | "running" | "completed" | "failed" | "stopped";
     stage?: string;
@@ -252,17 +260,31 @@ const stopEditJobRef = makeFunctionReference<
   { jobId: string; status: string }
 >("editJobs:stopEditJob");
 
-const getEditJobByIdRef = makeFunctionReference<
-  "query",
-  { jobId: string },
-  {
-    jobId: string;
-    ownerId: string;
-    projectId: string;
-    status: "queued" | "running" | "completed" | "failed" | "stopped";
-    stopRequestedByUser?: boolean;
-  } | null
->("editJobs:getByJobId");
+interface PersistedEditJob {
+  jobId: string;
+  ownerId: string;
+  projectId: string;
+  status: "queued" | "running" | "completed" | "failed" | "stopped";
+  stopRequestedByUser?: boolean;
+}
+
+const getEditJobByIdRef = makeFunctionReference<"query", { jobId: string }, PersistedEditJob | null>("editJobs:getByJobId");
+const projectEditJobsRef = makeFunctionReference<"query", { projectId: string }, PersistedEditJob[]>("editJobs:listForProject");
+const latestEditJobRef = makeFunctionReference<"query", Record<string, never>, PersistedEditJob | null>("editJobs:latestForOwner");
+
+export async function convexReadEditJob(token: string | undefined, jobId: string) {
+  const client = getBavkConvexClientForUser(token);
+  if (!client) throw new Error("Convex is not configured.");
+  return client.query(getEditJobByIdRef, { jobId });
+}
+
+export function convexLatestEditJob(token: string | undefined) {
+  return getBavkConvexClientForUser(token)?.query(latestEditJobRef, {});
+}
+
+export function convexListEditJobs(token: string | undefined, projectId: string) {
+  return getBavkConvexClientForUser(token)?.query(projectEditJobsRef, { projectId });
+}
 
 export async function checkConvexConnection(): Promise<ConvexHealthInfo> {
   const url = getConvexUrl();
@@ -300,32 +322,13 @@ export async function checkConvexConnection(): Promise<ConvexHealthInfo> {
 export async function convexGetProjectOwner(projectId: string): Promise<string | null> {
   const client = getBavkConvexClient();
   if (!client || !projectId) return null;
-  try {
-    return await client.query(getProjectOwnerRef, { projectId });
-  } catch {
-    return null;
-  }
+  return client.query(getProjectOwnerRef, { projectId });
 }
 
 export async function convexListProjects(options?: { authToken?: string; ownerId?: string }): Promise<ConvexProjectMetadata[]> {
-  if (options?.authToken) {
-    const client = getBavkConvexClientForUser(options.authToken);
-    if (!client) throw new Error("Convex is not configured");
-    return await client.query(projectsListRef, {});
-  }
-  const siteUrl = getConvexSiteUrl();
-  if (siteUrl) {
-    const qs = options?.ownerId ? `?ownerId=${encodeURIComponent(options.ownerId)}` : "";
-    const res = await fetch(`${siteUrl.replace(/\/+$/, "")}/bavk/projects${qs}`);
-    if (!res.ok) {
-      throw new Error(`Convex HTTP projects failed (${res.status})`);
-    }
-    const json = (await res.json()) as { projects?: ConvexProjectMetadata[] };
-    return json.projects ?? [];
-  }
-  const client = getBavkConvexClient();
+  const client = getBavkConvexClientForUser(options?.authToken);
   if (!client) throw new Error("Convex is not configured");
-  return await client.query(projectsListRef, {});
+  return client.query(projectsListRef, {});
 }
 
 export async function convexGetProject(projectId: string, options?: { authToken?: string }) {
@@ -807,6 +810,7 @@ export async function convexSaveGeneratedUserSkill(
 export async function convexStartEditJob(
   authToken: string | undefined,
   args: {
+    workerKey: string;
     jobId?: string;
     projectId: string;
     userMessageId: string;
@@ -815,21 +819,15 @@ export async function convexStartEditJob(
     model?: string;
     step?: string;
   },
-): Promise<{ jobId: string; ownerId: string } | null> {
-  if (isConvexSyncDisabled() || !authToken?.trim()) return null;
+): Promise<{ created: boolean; job: PersistedEditJob }> {
   const client = getBavkConvexClientForUser(authToken);
-  if (!client) return null;
-  try {
-    return await client.mutation(startEditJobRef, args);
-  } catch (err) {
-    console.warn("[convex-sync] editJobs:startEditJob failed:", err);
-    return null;
-  }
+  if (!authToken || !client) throw new Error("Authenticated Convex connection required.");
+  return client.mutation(startEditJobRef, args);
 }
 
 export async function convexUpdateEditJob(
-  authToken: string | undefined,
   args: {
+    workerKey: string;
     jobId: string;
     status?: "queued" | "running" | "completed" | "failed" | "stopped";
     stage?: string;
@@ -845,22 +843,17 @@ export async function convexUpdateEditJob(
     error?: string;
   },
 ): Promise<{ jobId: string; stopped: boolean } | null> {
-  if (isConvexSyncDisabled() || !authToken?.trim()) return null;
-  const client = getBavkConvexClientForUser(authToken);
-  if (!client) return null;
-  try {
-    return await client.mutation(updateEditJobRef, args);
-  } catch (err) {
-    console.warn("[convex-sync] editJobs:updateEditJob failed:", err);
-    return null;
-  }
+  const url = getConvexUrl();
+  if (!url) throw new Error("Convex is not configured.");
+  // A scoped worker claim remains valid after the launching user's JWT expires.
+  return new ConvexHttpClient(url).mutation(updateEditJobRef, args);
 }
 
 export async function convexStopEditJob(
   authToken: string | undefined,
   jobId: string,
 ): Promise<boolean> {
-  if (isConvexSyncDisabled() || !authToken?.trim()) return false;
+  if (!authToken?.trim()) return false;
   const client = getBavkConvexClientForUser(authToken);
   if (!client) return false;
   try {
@@ -868,21 +861,6 @@ export async function convexStopEditJob(
     return true;
   } catch (err) {
     console.warn("[convex-sync] editJobs:stopEditJob failed:", err);
-    return false;
-  }
-}
-
-export async function convexIsEditJobStopped(
-  authToken: string | undefined,
-  jobId: string,
-): Promise<boolean> {
-  if (isConvexSyncDisabled() || !authToken?.trim()) return false;
-  const client = getBavkConvexClientForUser(authToken);
-  if (!client) return false;
-  try {
-    const job = await client.query(getEditJobByIdRef, { jobId });
-    return Boolean(job?.stopRequestedByUser || job?.status === "stopped");
-  } catch {
     return false;
   }
 }

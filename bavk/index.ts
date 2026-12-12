@@ -45,7 +45,13 @@ import {
   syncTransformJobToConvex,
 } from "./convex-client";
 import { buildMediaStorageKeys, getStorageProvider } from "./storage/provider";
-import { assertProjectAccess, getRequestUserContext } from "./auth-context";
+import { bindRequestIdentity, assertProjectAccess, getRequestUserContext } from "./auth-context";
+import {
+  getAllowedCorsOrigins,
+  getBavkEnvironment,
+  getBavkInternalSecret,
+  isCorsOriginAllowed,
+} from "./env-config";
 
 // Load developer-installed plugins (plugins/index.ts) and prebuilt skills (skills/).
 initAgentExtensions({ plugins: INSTALLED_PLUGINS, skillsDir: join(import.meta.dir, "skills") });
@@ -142,7 +148,39 @@ function getMimeType(filePath: string, fallback = "application/octet-stream"): s
 const app = new Hono();
 
 app.use("*", logger());
-app.use("*", cors());
+app.use(
+  "*",
+  cors({
+    origin: (origin) => isCorsOriginAllowed(origin) ?? "",
+    allowMethods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowHeaders: [
+      "Content-Type",
+      "Authorization",
+      "Range",
+      "X-WorkOS-User-Id",
+      "X-WorkOS-User-Email",
+      "X-Bavk-Internal-Secret",
+      "X-Chunk-Index",
+      "X-File-Name",
+      "X-Upload-Id",
+    ],
+    exposeHeaders: [
+      "Accept-Ranges",
+      "Content-Length",
+      "Content-Range",
+      "Content-Type",
+    ],
+    credentials: true,
+    maxAge: 86_400,
+  })
+);
+app.use("*", bindRequestIdentity);
+app.use("/api/convex/*", async (c, next) => {
+  if (c.req.path !== "/api/convex/health" && !getRequestUserContext(c).userId) {
+    return c.json({ error: "Authentication required." }, 401);
+  }
+  return next();
+});
 app.route("/api/gemini", geminiRoutes);
 app.route("/api", onboardingRoutes);
 app.route("/api/studio/layers", createStudioLayerRoutes({ root: join(UPLOAD_ROOT, "studio-layers") }));
@@ -153,14 +191,18 @@ app.route("/api", openverseRoutes);
 // Health check
 app.get("/api/health", (c) => {
   const convexUrl = getConvexUrl();
+  const environment = getBavkEnvironment();
   return c.json({
     status: "ok",
+    environment,
     runtime: "Bun " + Bun.version,
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
+    internalAuthConfigured: Boolean(getBavkInternalSecret()),
+    corsOriginsCount: getAllowedCorsOrigins().length,
     convex: {
       configured: Boolean(convexUrl),
-      url: convexUrl,
+      ...(environment === "local" ? { url: convexUrl } : {}),
     },
   });
 });
@@ -293,7 +335,7 @@ app.post("/api/convex/media", async (c) => {
         400
       );
     }
-    const ownerId = userCtx.userId || body.ownerId;
+    const ownerId = userCtx.userId;
     const access = await assertProjectAccess({ projectId: body.projectId, userId: ownerId });
     if (!access.ok) {
       return c.json({ success: false, error: access.error }, access.status);
@@ -307,7 +349,7 @@ app.post("/api/convex/media", async (c) => {
     });
     const res = await syncCdnMediaToConvex({
       ownerId,
-      ownerEmail: userCtx.email || body.ownerEmail,
+      ownerEmail: userCtx.email,
       projectId: body.projectId,
       mediaId: body.mediaId,
       filename: body.filename,
@@ -422,11 +464,7 @@ app.post("/api/upload", async (c) => {
       let cdnUrl: string | undefined;
 
       const userCtx = getRequestUserContext(c);
-      const ownerId =
-        userCtx.userId ||
-        (typeof parsedMetadata.ownerId === "string"
-          ? parsedMetadata.ownerId
-          : undefined);
+      const ownerId = userCtx.userId;
       const projectId =
         typeof parsedMetadata.projectId === "string"
           ? parsedMetadata.projectId
@@ -437,6 +475,8 @@ app.post("/api/upload", async (c) => {
           : recordId;
 
       if (projectId) {
+        const access = await assertProjectAccess({ projectId, userId: ownerId });
+        if (!access.ok) return c.json({ error: access.error }, access.status);
         const storage = getStorageProvider();
         const keys = buildMediaStorageKeys({
           userId: ownerId,
@@ -2067,11 +2107,15 @@ app.get("/", (c) => {
 
 
 const PORT = Number(process.env.PORT) || 3001;
+const HOSTNAME =
+  process.env.HOST?.trim() ||
+  (getBavkEnvironment() === "production" ? "0.0.0.0" : undefined);
 
 export default {
+  ...(HOSTNAME ? { hostname: HOSTNAME } : {}),
   port: PORT,
   fetch: app.fetch,
   idleTimeout: 255,
 };
 
-console.log(`🚀 Hono Media Backend running at http://localhost:${PORT}`);
+console.log(`🚀 Hono Media Backend (${getBavkEnvironment()}) running at http://${HOSTNAME || "localhost"}:${PORT}`);

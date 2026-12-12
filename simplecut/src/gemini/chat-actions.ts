@@ -34,6 +34,7 @@ import { insertStudioLayers } from "@/studio-layers/timeline";
 import { getActiveStudioSkill, type StudioLayer } from "@/studio-layers/types";
 import { useWorkspaceStore } from "@/editor/workspace-store";
 import { syncConvexHttpAuth } from "@/lib/convex";
+import { toClientBackendUrl } from "@/lib/env-config";
 import {
 	extractUserSkillForChat,
 	type ChatPersonalSkillPayload,
@@ -100,7 +101,7 @@ const PROBE_TIMEOUT_MS = 10_000;
 const uploadControllers = new Map<string, AbortController>();
 const attachedFileObjects = new Map<string, File>();
 const uploadedBackendVideos = new Map<string, string>();
-const appliedJobToolKeys = new Set<string>();
+const displayedJobTools = new Set<string>();
 
 function applyToolCallOutcome({
 	toolName,
@@ -152,14 +153,15 @@ function applyToolCallOutcome({
 					);
 				}
 				if (outcome.errors.length > 0) toast.error(outcome.errors.join(" "));
+				return outcome.count > 0;
 			}
 		} catch (err) {
 			console.warn("[GeminiChat] Failed to insert background Studio layers:", err);
 		}
-		return;
+		return false;
 	}
 
-	applyBackendToolResult({
+	return applyBackendToolResult({
 		toolName,
 		result,
 		promptText,
@@ -175,10 +177,10 @@ export function syncEditJobToChatAndTimeline({
 }: {
 	job: BackgroundEditJobRecord;
 	applyTimeline?: boolean;
-}): { appliedNewTimelineChanges: boolean } {
+}): void {
 	const store = getState();
 	if (store.projectId !== job.projectId) {
-		return { appliedNewTimelineChanges: false };
+		return;
 	}
 
 	const isActiveJob = job.status === "queued" || job.status === "running";
@@ -188,7 +190,7 @@ export function syncEditJobToChatAndTimeline({
 		job.createdAt < store.clearedAt &&
 		(typeof job.updatedAt !== "number" || job.updatedAt < store.clearedAt);
 	if (!isActiveJob && isBeforeClear) {
-		return { appliedNewTimelineChanges: false };
+		return;
 	}
 
 	const existingModel = store.messages.find(
@@ -287,24 +289,28 @@ export function syncEditJobToChatAndTimeline({
 		};
 	});
 
-	let appliedNewTimelineChanges = false;
 	const calls = parseEditJobToolCalls(job);
-	for (let idx = 0; idx < calls.length; idx++) {
-		const call = calls[idx]!;
-		const toolKey = `${job.jobId}:${idx}:${call.toolName}`;
-		if (appliedJobToolKeys.has(toolKey)) continue;
-		appliedJobToolKeys.add(toolKey);
-		const shouldApplyToTimeline = applyTimeline && !job.appliedToTimeline;
-		applyToolCallOutcome({
-			toolName: call.toolName,
-			result: call.result,
-			promptText: job.prompt,
-			update,
-			applyTimeline: shouldApplyToTimeline,
+	const editor = EditorCore.getInstance();
+	const project = editor.project.getActiveOrNull();
+	const ready = applyTimeline && !job.appliedToTimeline && project?.metadata.id === job.projectId
+		&& !editor.project.getIsLoading() && Boolean(editor.scenes.getActiveSceneOrNull());
+	let count = project?.appliedEditTools?.[job.jobId] ?? 0;
+	for (const [index, call] of calls.entries()) {
+		const key = JSON.stringify([job.projectId, job.jobId, index]);
+		const apply = ready && index === count;
+		if (!apply && displayedJobTools.has(key)) continue;
+		const handled = applyToolCallOutcome({
+			toolName: call.toolName, result: call.result, promptText: job.prompt,
+			update, applyTimeline: apply,
 		});
-		if (shouldApplyToTimeline) {
-			appliedNewTimelineChanges = true;
+		displayedJobTools.add(key);
+		if (apply && (handled !== false || call.result.success === false)) {
+			count++;
+			editor.project.recordEditProgress(job.jobId, count, false);
 		}
+	}
+	if (ready && job.status === "completed" && count === calls.length) {
+		editor.project.recordEditProgress(job.jobId, count, true);
 	}
 
 	if (job.status === "completed") {
@@ -314,12 +320,10 @@ export function syncEditJobToChatAndTimeline({
 		});
 	}
 
-	return { appliedNewTimelineChanges };
 }
 
 function toBackendUrl(rawUrl?: unknown): string | undefined {
-	if (typeof rawUrl !== "string" || !rawUrl) return undefined;
-	return rawUrl.startsWith("http") ? rawUrl : `http://localhost:3001${rawUrl}`;
+	return toClientBackendUrl(rawUrl);
 }
 
 async function resolveActiveVideoFilename({
@@ -467,7 +471,7 @@ async function resolveActiveVideoFilename({
 		if (projectId) {
 			formData.append("metadata", JSON.stringify({ projectId }));
 		}
-		const res = await fetch("http://localhost:3001/api/upload", {
+		const res = await fetch("/api/upload", {
 			method: "POST",
 			body: formData,
 			signal,
@@ -502,7 +506,7 @@ function applyBackendToolResult({
 	update: (change: (message: GeminiModelMessage) => GeminiModelMessage) => void;
 	preserveStreamedText?: boolean;
 	applyTimeline?: boolean;
-}): void {
+}): boolean | void {
 	const decision =
 		result.decision ||
 		(toolName === "list_available_effects" ||
@@ -644,12 +648,13 @@ function applyBackendToolResult({
 								}
 							: { status: "done", text: appliedBlock }),
 					}));
+					return true;
 				}
 			} catch (err) {
 				console.error("Failed to apply Gemini style_captions tool:", err);
 			}
 		}
-		return;
+		return false;
 	}
 
 	if (decision === "undo_edit") {
@@ -657,7 +662,8 @@ function applyBackendToolResult({
 		const steps = Math.max(1, Math.min(5, Number(result.steps ?? 1)));
 		try {
 			const editor = EditorCore.getInstance();
-			for (let i = 0; i < steps; i++) {
+			if (!editor.command.canUndo()) return false;
+			for (let i = 0; i < steps && editor.command.canUndo(); i++) {
 				editor.command.undo();
 			}
 			toast.success(`Reverted last ${steps} edit(s)`);
@@ -668,10 +674,11 @@ function applyBackendToolResult({
 					? { text: message.text ? `${message.text}\n\n${block}` : block }
 					: { status: "done", text: block }),
 			}));
+			return true;
 		} catch (err) {
 			console.error("Failed to undo edit via Gemini tool:", err);
 		}
-		return;
+		return false;
 	}
 
 	if (decision === "timeline_timing") {
@@ -712,10 +719,11 @@ function applyBackendToolResult({
 						const splitTime = roundMediaTime({
 							time: mediaTimeFromSeconds({ seconds: timing.splitSeconds }),
 						});
-						editor.timeline.splitElements({
+						const inserted = editor.timeline.splitElements({
 							elements: [{ trackId: chosen.trackId, elementId: chosen.element.id }],
 							splitTime,
 						});
+						if (!inserted.length) return false;
 						notes.push(`Split **${chosen.element.name}** at **${timing.splitSeconds}s**`);
 					} else if (timing.operation === "trim" && typeof timing.durationSeconds === "number") {
 						editor.timeline.updateElements({
@@ -769,12 +777,13 @@ function applyBackendToolResult({
 							? { text: message.text ? `${message.text}\n\n${block}` : block }
 							: { status: "done", text: block }),
 					}));
+					return true;
 				}
 			}
 		} catch (err) {
 			console.error("Failed to apply Gemini timeline timing tool:", err);
 		}
-		return;
+		return false;
 	}
 
 	if (decision === "effect") {
@@ -807,12 +816,13 @@ function applyBackendToolResult({
 								}
 							: { status: "done", text: appliedBlock }),
 					}));
+					return true;
 				}
 			} catch (err) {
 				console.error("Failed to apply Gemini timeline effect tool:", err);
 			}
 		}
-		return;
+		return false;
 	}
 
 	const streamUrl =
@@ -893,7 +903,7 @@ function applyBackendToolResult({
 				},
 			},
 		}));
-		return;
+		return Boolean(insertedTrackId) || (!words.length && !captions.length);
 	}
 
 	if (decision === "sound_effects") {
@@ -963,7 +973,7 @@ function applyBackendToolResult({
 				status: result.success === false ? "error" : "completed",
 			},
 		}));
-		return;
+		return !selected || result.action === "search" || Boolean(insertedTitle);
 	}
 
 	if (decision === "create_music") {
@@ -1920,21 +1930,18 @@ async function runTurn({
 
 			try {
 				const snapshot = await fetchBackgroundEditJob(jobId);
-				if (!snapshot || controller.signal.aborted) continue;
+				if (controller.signal.aborted) break;
+				if (!snapshot) {
+					update((message) => ({
+						...message, status: "error", liveProgress: undefined,
+						error: "This edit is no longer available. Retry the edit.",
+					}));
+					break;
+				}
 
 				syncEditJobToChatAndTimeline({ job: snapshot, applyTimeline: true });
 
-				if (snapshot.status === "completed") {
-					try {
-						const convexClient = await syncConvexHttpAuth();
-						await convexClient.mutation(api.editJobs.markEditJobApplied, {
-							jobId,
-						});
-					} catch {
-						// Best-effort flag update
-					}
-					break;
-				}
+				if (snapshot.status === "completed") break;
 				if (snapshot.status === "failed" || snapshot.status === "stopped") {
 					break;
 				}

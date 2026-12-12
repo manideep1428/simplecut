@@ -1,13 +1,11 @@
 import { isWorkOSServerConfigured } from "@/lib/workos-env";
 import { sanitizeUserFacingError } from "@/lib/human-error";
+import {
+	getBavkBackendUrl,
+	getBavkInternalSecret,
+} from "@/lib/env-config";
 
-const HONO_BACKEND_URL = (
-	process.env.HONO_BACKEND_URL || "http://localhost:3001"
-).replace(/\/+$/, "");
-
-export function getBavkBackendUrl(): string {
-	return HONO_BACKEND_URL;
-}
+export { getBavkBackendUrl };
 
 const FORWARDED_REQUEST_HEADERS = [
 	"accept",
@@ -57,7 +55,8 @@ export async function proxyToBavk({
 	requireAuth,
 }: ProxyOptions): Promise<Response> {
 	const { search } = new URL(request.url);
-	const upstreamUrl = `${HONO_BACKEND_URL}${targetPath}${search}`;
+	const backendUrl = getBavkBackendUrl();
+	const upstreamUrl = `${backendUrl}${targetPath}${search}`;
 
 	const headers = new Headers();
 	for (const headerName of FORWARDED_REQUEST_HEADERS) {
@@ -80,7 +79,7 @@ export async function proxyToBavk({
 				if (auth.accessToken) {
 					headers.set("authorization", `Bearer ${auth.accessToken}`);
 				}
-				const internalSecret = process.env.BAVK_INTERNAL_SECRET?.trim();
+				const internalSecret = getBavkInternalSecret();
 				if (internalSecret) {
 					headers.set("x-bavk-internal-secret", internalSecret);
 				}

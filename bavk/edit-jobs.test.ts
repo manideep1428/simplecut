@@ -1,8 +1,17 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as convex from "./convex-client";
 import { geminiRoutes, resolveChatSessionPriorHistory } from "./gemini-routes";
+import {
+  getAllowedCorsOrigins,
+  getBavkEnvironment,
+  getBavkFrontendUrl,
+  getBavkInternalSecret,
+  getEnvScopedConvexUrl,
+  isCorsOriginAllowed,
+} from "./env-config";
 import {
   DEFAULT_E2B_MAX_SESSION_MS,
   DEFAULT_E2B_TIMEOUT_MS,
@@ -50,6 +59,25 @@ describe("persistent server background edit jobs", () => {
     const originalGeminiKey = process.env.GEMINI_API_KEY;
     process.env.GOOGLE_CLOUD_API_KEY = "test-key-for-background-edit";
 
+    const oldSecret = process.env.BAVK_INTERNAL_SECRET;
+    process.env.BAVK_INTERNAL_SECRET = "edit-job-test-proxy";
+    const job = { jobId: "edit-job-test-isolated-1", ownerId: "user_alice_edit",
+      projectId: "proj_alice_1", status: "running" as "running" | "stopped", stopRequestedByUser: false };
+    const owner = spyOn(convex, "convexGetProjectOwner").mockResolvedValue(job.ownerId);
+    const claim = spyOn(convex, "convexStartEditJob").mockResolvedValueOnce({ created: true, job })
+      .mockResolvedValue({ created: false, job });
+    const read = spyOn(convex, "convexReadEditJob").mockResolvedValue(job);
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    const update = spyOn(convex, "convexUpdateEditJob").mockImplementation(async () => {
+      await blocked;
+      return { jobId: job.jobId, stopped: job.stopRequestedByUser };
+    });
+    const stop = spyOn(convex, "convexStopEditJob").mockImplementation(async () => {
+      job.status = "stopped";
+      job.stopRequestedByUser = true;
+      return true;
+    });
     try {
       const aliceHeaders = makeAuthHeaders("user_alice_edit");
       const bobHeaders = makeAuthHeaders("user_bob_edit");
@@ -86,19 +114,27 @@ describe("persistent server background edit jobs", () => {
 
       // Simulate frontend closing / browser tab aborting after request was submitted
       clientDisconnect.abort();
+      const replay = await geminiRoutes.request("/edit-jobs/start", {
+        method: "POST", headers: aliceHeaders,
+        body: JSON.stringify({ jobId: job.jobId, projectId: job.projectId, text: "Add punchy captions and zoom effect",
+          thinkingLevel: "medium", attachments: [], userMessageId: "u_1", modelMessageId: "m_1" }),
+      });
+      expect(replay.status).toBe(200);
+      expect(claim).toHaveBeenCalledTimes(2);
+      expect(update).toHaveBeenCalledTimes(1);
 
       // Another user must NOT read or stop Alice's background job
       const bobGetRes = await geminiRoutes.request(
         "/edit-jobs/edit-job-test-isolated-1",
         { headers: bobHeaders },
       );
-      expect(bobGetRes.status).toBe(403);
+      expect(bobGetRes.status).toBe(404);
 
       const bobStopRes = await geminiRoutes.request(
         "/edit-jobs/edit-job-test-isolated-1/stop",
         { method: "POST", headers: bobHeaders },
       );
-      expect(bobStopRes.status).toBe(403);
+      expect(bobStopRes.status).toBe(404);
 
       // Alice's job stays alive after clientDisconnect.abort() — check before explicit Stop
       const aliceGetBeforeStop = await geminiRoutes.request(
@@ -127,6 +163,12 @@ describe("persistent server background edit jobs", () => {
         expect(stopJson.job.stopRequestedByUser).toBe(true);
       }
     } finally {
+      job.stopRequestedByUser = true;
+      release();
+      await Bun.sleep(1);
+      for (const mock of [claim, owner, read, update, stop]) mock.mockRestore();
+      if (oldSecret === undefined) delete process.env.BAVK_INTERNAL_SECRET;
+      else process.env.BAVK_INTERNAL_SECRET = oldSecret;
       if (originalApiKey === undefined) {
         delete process.env.GOOGLE_CLOUD_API_KEY;
       } else {
@@ -282,6 +324,41 @@ describe("E2B 24h session limit, 1h idle reuse & resilient video retries", () =>
       else process.env.E2B_API_KEY = prevKey;
       if (prevDisabled === undefined) delete process.env.E2B_DISABLED;
       else process.env.E2B_DISABLED = prevDisabled;
+    }
+  });
+});
+
+describe("bavk local vs production environment config", () => {
+  it("resolves local origins in dev and _PROD overrides + scoped CORS in production", () => {
+    const prevEnv = { ...process.env };
+    try {
+      process.env.NODE_ENV = "development";
+      delete process.env.BAVK_ENV;
+      process.env.FRONTEND_URL_LOCAL = "http://localhost:3000/";
+      process.env.FRONTEND_URL_PROD = "https://simplecut.example.com/";
+      process.env.CORS_ORIGINS_PROD = "https://preview.simplecut.example.com";
+      process.env.BAVK_INTERNAL_SECRET_LOCAL = "sec-local";
+      process.env.BAVK_INTERNAL_SECRET_PROD = "sec-prod";
+      process.env.CONVEX_URL_LOCAL = "http://127.0.0.1:3210";
+      process.env.CONVEX_URL_PROD = "https://prod.convex.cloud";
+
+      expect(getBavkEnvironment()).toBe("local");
+      expect(getBavkFrontendUrl()).toBe("http://localhost:3000");
+      expect(getBavkInternalSecret()).toBe("sec-local");
+      expect(getEnvScopedConvexUrl()).toBe("http://127.0.0.1:3210");
+      expect(isCorsOriginAllowed("http://localhost:3000")).toBe("http://localhost:3000");
+
+      process.env.NODE_ENV = "production";
+      expect(getBavkEnvironment()).toBe("production");
+      expect(getBavkFrontendUrl()).toBe("https://simplecut.example.com");
+      expect(getBavkInternalSecret()).toBe("sec-prod");
+      expect(getEnvScopedConvexUrl()).toBe("https://prod.convex.cloud");
+      expect(getAllowedCorsOrigins()).toContain("https://simplecut.example.com");
+      expect(getAllowedCorsOrigins()).toContain("https://preview.simplecut.example.com");
+      expect(isCorsOriginAllowed("https://simplecut.example.com")).toBe("https://simplecut.example.com");
+      expect(isCorsOriginAllowed("https://evil.example.com")).toBeNull();
+    } finally {
+      process.env = prevEnv;
     }
   });
 });

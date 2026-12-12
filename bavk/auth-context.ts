@@ -1,5 +1,7 @@
-import type { Context } from "hono";
-import { convexGetProjectOwner } from "./convex-client";
+import type { Context, MiddlewareHandler } from "hono";
+import { makeFunctionReference } from "convex/server";
+import { convexGetProjectOwner, getBavkConvexClientForUser, requestConvexClient } from "./convex-client";
+import { getBavkInternalSecret } from "./env-config";
 
 export interface RequestUserContext {
   userId?: string;
@@ -12,10 +14,12 @@ export interface RequestUserContext {
  * Next.js proxy (or Bearer access token).
  */
 export function getRequestUserContext(c: Context): RequestUserContext {
-  const expectedSecret = process.env.BAVK_INTERNAL_SECRET?.trim();
+  const verified = c.get("verifiedUser") as RequestUserContext | undefined;
+  if (verified) return verified;
+  const expectedSecret = getBavkInternalSecret();
   const providedSecret = c.req.header("x-bavk-internal-secret")?.trim();
 
-  const trustHeaders = !expectedSecret || expectedSecret === providedSecret;
+  const trustHeaders = Boolean(expectedSecret && expectedSecret === providedSecret);
   const userId = trustHeaders
     ? c.req.header("x-workos-user-id")?.trim() || undefined
     : undefined;
@@ -35,25 +39,31 @@ export function getRequestUserContext(c: Context): RequestUserContext {
   };
 }
 
-/**
- * Ensures the caller owns `projectId` when an authenticated user context is present
- * and the project already has a recorded owner in Convex.
- */
-export async function assertProjectAccess({
-  projectId,
-  userId,
-}: {
-  projectId: string;
-  userId?: string;
-}): Promise<{ ok: true } | { ok: false; status: 403; error: string }> {
-  if (!userId || !projectId) return { ok: true };
-  const ownerId = await convexGetProjectOwner(projectId);
-  if (ownerId && ownerId !== userId) {
-    return {
-      ok: false,
-      status: 403,
-      error: "Forbidden: This project belongs to another user.",
-    };
+const currentUserRef = makeFunctionReference<"query", Record<string, never>, {
+  authId: string; email: string;
+} | null>("auth:getCurrentUser");
+
+export const bindRequestIdentity: MiddlewareHandler = async (c, next) => {
+  const context = getRequestUserContext(c);
+  if (!context.authToken) return next();
+  const client = getBavkConvexClientForUser(context.authToken);
+  if (!client) return c.json({ error: "Authentication service unavailable." }, 503);
+  if (!context.userId) {
+    const user = await client.query(currentUserRef, {}).catch(() => null);
+    if (!user) return c.json({ error: "Invalid session." }, 401);
+    c.set("verifiedUser", { ...context, userId: user.authId, email: user.email });
   }
-  return { ok: true };
+  return requestConvexClient.run(client, next);
+};
+
+export async function assertProjectAccess({ projectId, userId }: {
+  projectId: string; userId?: string;
+}): Promise<{ ok: true } | { ok: false; status: 401 | 403 | 503; error: string }> {
+  if (!userId) return { ok: false, status: 401, error: "Authentication required." };
+  try {
+    const owner = await convexGetProjectOwner(projectId);
+    return owner === userId ? { ok: true } : { ok: false, status: 403, error: "Project not accessible." };
+  } catch {
+    return { ok: false, status: 503, error: "Could not verify project ownership. Please retry." };
+  }
 }

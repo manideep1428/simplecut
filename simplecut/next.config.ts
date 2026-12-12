@@ -1,7 +1,25 @@
 import type { NextConfig } from "next"
 
-// Written to .env.local by `convex dev` (local backend on this machine).
-const convexUrl = process.env.NEXT_PUBLIC_CONVEX_URL ?? "http://127.0.0.1:3210"
+// Written to .env.local by `convex dev` (local backend on this machine),
+// with optional `_PROD` / `_LOCAL` overrides for production vs local environments.
+const isProdEnv =
+  process.env.SIMPLECUT_ENV === "production" ||
+  process.env.APP_ENV === "production" ||
+  (process.env.NODE_ENV === "production" &&
+    process.env.SIMPLECUT_ENV !== "local" &&
+    process.env.APP_ENV !== "local")
+
+const convexUrl = isProdEnv
+  ? (
+      process.env.NEXT_PUBLIC_CONVEX_URL_PROD?.trim() ||
+      process.env.NEXT_PUBLIC_CONVEX_URL?.trim() ||
+      "http://127.0.0.1:3210"
+    ).replace(/\/+$/, "")
+  : (
+      process.env.NEXT_PUBLIC_CONVEX_URL_LOCAL?.trim() ||
+      process.env.NEXT_PUBLIC_CONVEX_URL?.trim() ||
+      "http://127.0.0.1:3210"
+    ).replace(/\/+$/, "")
 
 // Hostnames you open the dev server with besides localhost, comma separated,
 // e.g. your server's DNS name. Without this, Next blocks its dev scripts on
