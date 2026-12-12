@@ -2,6 +2,7 @@ import { bindings, defineConfig } from "cf/config";
 import * as entrypoint from "./worker.ts" with { type: "cf-worker" };
 
 export default defineConfig({
+  accountId: "fb74ac743b44f2b6b448abd8ca76a3f9",
   worker: {
     name: "bavk",
     entrypoint,
