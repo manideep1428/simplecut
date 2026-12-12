@@ -8,6 +8,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, isAbsolute, join } from "node:path";
@@ -138,14 +139,45 @@ function resolveCandidatePath(candidate: string): string | null {
   return null;
 }
 
+let materializedInlineSecretsPath: string | null = null;
+let materializedInlineSecretsValue = "";
+
+function resolveCandidateOrInlineJson(rawCandidate: string): string | null {
+  const trimmed = rawCandidate.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as { client_email?: string; private_key?: string };
+      if (parsed && typeof parsed.client_email === "string" && typeof parsed.private_key === "string") {
+        if (!materializedInlineSecretsPath || materializedInlineSecretsValue !== trimmed) {
+          const targetPath = join(tmpdir(), "bavk-gcp-service-account.json");
+          writeFileSync(targetPath, trimmed, { mode: 0o600 });
+          materializedInlineSecretsPath = targetPath;
+          materializedInlineSecretsValue = trimmed;
+        }
+        return materializedInlineSecretsPath;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return resolveCandidatePath(trimmed);
+}
+
 /**
- * Locates service-account credentials (`client_secrets.json`) across env vars, cwd, and module dir.
+ * Locates service-account credentials (`client_secrets.json`) across env vars (file path
+ * or inline JSON for cloud/container secrets), cwd, and module dir.
  */
 export function getServiceAccountPath(): string | null {
-  const fromEnv =
-    resolveCandidatePath(process.env.GOOGLE_SERVICE_ACCOUNT_JSON ?? "") ||
-    resolveCandidatePath(process.env.GOOGLE_APPLICATION_CREDENTIALS ?? "");
-  if (fromEnv) return fromEnv;
+  const candidates = [
+    process.env.GOOGLE_SERVICE_ACCOUNT_JSON ?? "",
+    process.env.GOOGLE_APPLICATION_CREDENTIALS_JSON ?? "",
+    process.env.GOOGLE_APPLICATION_CREDENTIALS ?? "",
+  ];
+  for (const candidate of candidates) {
+    const resolved = resolveCandidateOrInlineJson(candidate);
+    if (resolved) return resolved;
+  }
 
   return (
     resolveCandidatePath("client_secrets.json") ||

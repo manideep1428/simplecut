@@ -1,9 +1,10 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as convex from "./convex-client";
 import { geminiRoutes, resolveChatSessionPriorHistory } from "./gemini-routes";
+import { getServiceAccountPath } from "./gemini-veo-client";
 import {
   getAllowedCorsOrigins,
   getBavkEnvironment,
@@ -357,6 +358,24 @@ describe("bavk local vs production environment config", () => {
       expect(getAllowedCorsOrigins()).toContain("https://preview.simplecut.example.com");
       expect(isCorsOriginAllowed("https://simplecut.example.com")).toBe("https://simplecut.example.com");
       expect(isCorsOriginAllowed("https://evil.example.com")).toBeNull();
+    } finally {
+      process.env = prevEnv;
+    }
+  });
+
+  it("materializes inline GCP service account JSON env vars for container/cloud hosting", () => {
+    const prevEnv = { ...process.env };
+    try {
+      process.env.GOOGLE_SERVICE_ACCOUNT_JSON = JSON.stringify({
+        type: "service_account",
+        project_id: "demo-project",
+        client_email: "bot@demo-project.iam.gserviceaccount.com",
+        private_key: "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n",
+      });
+      const resolved = getServiceAccountPath();
+      expect(resolved).toBeTruthy();
+      expect(existsSync(resolved!)).toBe(true);
+      expect(readFileSync(resolved!, "utf8")).toContain("bot@demo-project.iam.gserviceaccount.com");
     } finally {
       process.env = prevEnv;
     }

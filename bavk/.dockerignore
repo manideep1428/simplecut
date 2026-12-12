@@ -1,0 +1,17 @@
+node_modules
+plugins/video-effects/engine/.venv
+uploads
+.env
+.env.*
+!.env.example
+!.env.production.example
+client*.json
+*credentials*.json
+*.wav
+*.mp4
+*.mp3
+*.log
+__pycache__
+.cache
+coverage
+.git
