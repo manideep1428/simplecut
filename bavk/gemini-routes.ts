@@ -1459,7 +1459,8 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
       modelMessageId: record.modelMessageId, prompt: record.prompt, model: record.model, step: record.step,
     });
     if (!claim.created) return c.json({ ok: true, job: claim.job }, 200);
-  } catch {
+  } catch (err) {
+    console.error("[edit-jobs] Failed to reserve edit job in Convex:", err);
     return jsonError({ status: 503, message: "Could not reserve this edit. Please retry." });
   }
   const jobController = new AbortController();
