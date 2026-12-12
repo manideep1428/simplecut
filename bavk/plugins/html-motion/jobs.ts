@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { join } from "node:path";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
+import { createFileResponse, fileExists, scheduleBackgroundTask } from "../../runtime-io";
 import { assertProjectAccess, getRequestUserContext } from "../../auth-context";
 import { htmlMotionRecipe, listHtmlMotionTemplates, renderHtmlMotion, type HtmlMotionRecipe } from "./renderer";
 
@@ -69,11 +70,16 @@ export function createStudioLayerRoutes({
     }
   }
 
-  function enqueue(path: string) {
+  function enqueue(path: string, contextLike?: unknown) {
     if (pending.has(path)) return;
     pending.add(path);
     queue.push(path);
-    pump();
+    const runPromise = (async () => {
+      pump();
+    })();
+    if (contextLike) {
+      scheduleBackgroundTask(contextLike, runPromise);
+    }
   }
 
   async function access(c: Context, projectId: string, layerId: string) {
@@ -105,16 +111,16 @@ export function createStudioLayerRoutes({
     if (resolved.response) return resolved.response;
     const { job, directory, path, ownerId } = resolved;
     if (job?.attempt === body.data.attempt) {
-      if (job.status === "queued" || job.status === "rendering") enqueue(path);
+      if (job.status === "queued" || job.status === "rendering") enqueue(path, c);
       return c.json({ attempt: job.attempt, status: job.status }, 202);
     }
     if (job && (job.status === "queued" || job.status === "rendering" || pending.has(path))) {
-      enqueue(path);
+      enqueue(path, c);
       return c.json({ error: "This layer is already rendering." }, 409);
     }
     mkdirSync(directory, { recursive: true });
     write(path, { ...body.data, ownerId, status: "queued" });
-    enqueue(path);
+    enqueue(path, c);
     return c.json({ attempt: body.data.attempt, status: "queued" }, 202);
   });
 
@@ -124,7 +130,7 @@ export function createStudioLayerRoutes({
     if (resolved.response) return resolved.response;
     const { job, path } = resolved;
     if (!job) return c.json({ error: "Layer not found." }, 404);
-    if (job.status === "queued" || job.status === "rendering") enqueue(path);
+    if (job.status === "queued" || job.status === "rendering") enqueue(path, c);
     c.header("Cache-Control", "no-store");
     return c.json({ attempt: job.attempt, status: job.status, atlas: job.atlas, error: job.error });
   });
@@ -135,10 +141,11 @@ export function createStudioLayerRoutes({
     const resolved = await access(c, projectId, layerId);
     if (resolved.response) return resolved.response;
     if (!resolved.job) return c.notFound();
-    const file = Bun.file(atlasPath(resolved.path, attempt));
-    if (!(await file.exists())) return c.notFound();
-    return new Response(file, {
-      headers: { "Content-Type": "image/png", "Cache-Control": "private, max-age=86400, immutable" },
+    const pngPath = atlasPath(resolved.path, attempt);
+    if (!(await fileExists(pngPath))) return c.notFound();
+    return createFileResponse(pngPath, {
+      mimeType: "image/png",
+      headers: { "Cache-Control": "private, max-age=86400, immutable" },
     });
   });
 

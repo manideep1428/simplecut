@@ -19,6 +19,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, normalize } from "node:path";
+import { getUploadRoot, readFileBytes, writeFileData } from "../runtime-io";
 
 export type UploadStrategy =
   | {
@@ -361,10 +362,10 @@ export class BunnyStorageProvider implements StorageProvider {
     filePath: string;
     contentType: string;
   }): Promise<StorageObjectMetadata> {
-    const data = await Bun.file(filePath).arrayBuffer();
+    const data = await readFileBytes(filePath);
     return this.putBuffer({
       key,
-      data: new Uint8Array(data),
+      data,
       contentType,
     });
   }
@@ -385,7 +386,7 @@ export class BunnyStorageProvider implements StorageProvider {
         AccessKey: this.config.accessKey,
         "Content-Type": contentType || "application/octet-stream",
       },
-      body: data,
+      body: data as unknown as BodyInit,
     });
     if (!res.ok) {
       const msg = await res.text().catch(() => "");
@@ -417,7 +418,7 @@ export class BunnyStorageProvider implements StorageProvider {
       );
     }
     mkdirSync(dirname(destPath), { recursive: true });
-    await Bun.write(destPath, await res.arrayBuffer());
+    await writeFileData(destPath, await res.arrayBuffer());
     return destPath;
   }
 
@@ -585,7 +586,7 @@ export class LocalStorageProvider implements StorageProvider {
   private readonly rootDir: string;
   private readonly originalRetentionDays: number;
 
-  constructor(rootDir = join(process.cwd(), "uploads")) {
+  constructor(rootDir = getUploadRoot()) {
     this.rootDir = rootDir;
     this.originalRetentionDays = Number(
       process.env.BUNNY_ORIGINAL_RETENTION_DAYS || 30
@@ -646,8 +647,8 @@ export class LocalStorageProvider implements StorageProvider {
   }): Promise<StorageObjectMetadata> {
     const dest = this.resolveSafePath(key);
     mkdirSync(dirname(dest), { recursive: true });
-    const bytes = await Bun.file(filePath).arrayBuffer();
-    await Bun.write(dest, bytes);
+    const bytes = await readFileBytes(filePath);
+    await writeFileData(dest, bytes);
     return {
       key: key.replace(/^\/+/, ""),
       size: bytes.byteLength,
@@ -665,7 +666,7 @@ export class LocalStorageProvider implements StorageProvider {
   }): Promise<StorageObjectMetadata> {
     const dest = this.resolveSafePath(key);
     mkdirSync(dirname(dest), { recursive: true });
-    await Bun.write(dest, data);
+    await writeFileData(dest, data);
     return {
       key: key.replace(/^\/+/, ""),
       size: data.byteLength,
@@ -686,7 +687,7 @@ export class LocalStorageProvider implements StorageProvider {
     }
     if (src === destPath) return destPath;
     mkdirSync(dirname(destPath), { recursive: true });
-    await Bun.write(destPath, await Bun.file(src).arrayBuffer());
+    await writeFileData(destPath, await readFileBytes(src));
     return destPath;
   }
 

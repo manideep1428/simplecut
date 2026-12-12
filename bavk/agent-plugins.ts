@@ -9,7 +9,13 @@
  * Nothing is loaded from user uploads or request data.
  */
 import { TOOL_REGISTRY, registerTool, type AgentTool } from "./gemini-agent-workflow";
-import { SKILL_ACTIVATION_TOOL_NAME, listSkills, loadSkillsFromDir } from "./agent-skills";
+import {
+  SKILL_ACTIVATION_TOOL_NAME,
+  listSkills,
+  loadBundledSkills,
+  loadSkillsFromDir,
+} from "./agent-skills";
+import type { BundledSkillSource } from "./bundled-assets";
 
 export interface AgentPlugin {
   /** Unique kebab-case id, e.g. "social-video". */
@@ -20,6 +26,8 @@ export interface AgentPlugin {
   tools?: AgentTool[];
   /** Absolute path of a folder with skill subfolders, each containing a SKILL.md. */
   skillsDir?: string;
+  /** Bundled skill markdown entries used when filesystem paths are unavailable (Cloudflare Workers). */
+  bundledSkills?: BundledSkillSource[];
 }
 
 export interface LoadedPlugin {
@@ -34,6 +42,8 @@ export interface AgentExtensionsConfig {
   plugins: AgentPlugin[];
   /** Project skills folder. Its skills replace plugin skills that have the same name. */
   skillsDir?: string;
+  /** Bundled project skills fallback for Cloudflare Workers. */
+  bundledSkills?: BundledSkillSource[];
 }
 
 const PLUGIN_REGISTRY = new Map<string, LoadedPlugin>();
@@ -66,9 +76,15 @@ export function loadPlugin(plugin: AgentPlugin): LoadedPlugin | null {
     tools.push(tool.name);
   }
 
-  const skills = plugin.skillsDir
+  const dirSkills = plugin.skillsDir
     ? loadSkillsFromDir(plugin.skillsDir, `plugin:${plugin.name}`).map((s) => s.name)
     : [];
+  const skills =
+    dirSkills.length > 0
+      ? dirSkills
+      : plugin.bundledSkills
+        ? loadBundledSkills(plugin.bundledSkills, `plugin:${plugin.name}`).map((s) => s.name)
+        : [];
 
   const loaded: LoadedPlugin = {
     name: plugin.name,
@@ -94,7 +110,10 @@ export function initAgentExtensions(config: AgentExtensionsConfig): void {
   initialized = true;
 
   for (const plugin of config.plugins) loadPlugin(plugin);
-  if (config.skillsDir) loadSkillsFromDir(config.skillsDir, "project");
+  const projectLoaded = config.skillsDir ? loadSkillsFromDir(config.skillsDir, "project") : [];
+  if (projectLoaded.length === 0 && config.bundledSkills) {
+    loadBundledSkills(config.bundledSkills, "project");
+  }
 
   for (const skill of listSkills()) {
     const unknown = skill.allowedTools.filter((name) => !TOOL_REGISTRY.has(name));

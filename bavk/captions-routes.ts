@@ -21,12 +21,18 @@ import {
 import {
   getStorageProvider,
   LocalStorageProvider,
+  sanitizeStorageSegment,
 } from "./storage/provider";
 import { assertProjectAccess, getRequestUserContext } from "./auth-context";
 import {
   createVertexGenAiClient,
   getTranscriptionProvider,
 } from "./transcribe-service";
+import {
+  createFileResponse,
+  scheduleBackgroundTask,
+  writeFileData,
+} from "./runtime-io";
 
 export const mediaAndCaptionRoutes = new Hono();
 
@@ -54,7 +60,7 @@ mediaAndCaptionRoutes.post("/media/upload-init", async (c) => {
       );
     }
 
-    const userId = userCtx.userId || body.ownerId || body.userId;
+    const userId = userCtx.userId;
     const access = await assertProjectAccess({ projectId: body.projectId, userId });
     if (!access.ok) {
       return c.json({ error: access.error }, access.status);
@@ -100,6 +106,7 @@ mediaAndCaptionRoutes.put("/media/upload-chunk", async (c) => {
 
     const bytes = new Uint8Array(await c.req.arrayBuffer());
     const result = await storeUploadChunk({
+      ownerId: getRequestUserContext(c).userId,
       uploadId,
       chunkIndex,
       data: bytes,
@@ -124,6 +131,7 @@ mediaAndCaptionRoutes.post("/media/upload-complete", async (c) => {
     }
 
     const result = await completeChunkedUpload({
+      ownerId: getRequestUserContext(c).userId,
       uploadId: body.uploadId,
       totalChunks: body.totalChunks,
     });
@@ -165,7 +173,7 @@ mediaAndCaptionRoutes.post("/media/upload-register", async (c) => {
       );
     }
 
-    const ownerId = userCtx.userId || body.ownerId || body.userId;
+    const ownerId = userCtx.userId;
     const access = await assertProjectAccess({ projectId: body.projectId, userId: ownerId });
     if (!access.ok) {
       return c.json({ error: access.error }, access.status);
@@ -226,7 +234,7 @@ mediaAndCaptionRoutes.post("/media/process", async (c) => {
       );
     }
 
-    const ownerId = userCtx.userId || body.ownerId || body.userId;
+    const ownerId = userCtx.userId;
     const access = await assertProjectAccess({ projectId: body.projectId, userId: ownerId });
     if (!access.ok) {
       return c.json({ error: access.error }, access.status);
@@ -241,6 +249,7 @@ mediaAndCaptionRoutes.post("/media/process", async (c) => {
       previewHeightHint: body.previewHeightHint,
       language: body.language || "auto",
       autoTranscribe: body.autoTranscribe ?? true,
+      onBackgroundPromise: (promise) => scheduleBackgroundTask(c, promise),
     });
 
     return c.json({ success: true, job });
@@ -254,7 +263,7 @@ mediaAndCaptionRoutes.post("/media/process", async (c) => {
 
 mediaAndCaptionRoutes.get("/media/jobs/:jobId", async (c) => {
   const job = await getOrHydrateMediaJob(c.req.param("jobId"));
-  if (!job) {
+  if (!job || job.ownerId !== getRequestUserContext(c).userId) {
     return c.json({ error: "Media job not found." }, 404);
   }
   return c.json({ success: true, job });
@@ -277,7 +286,7 @@ mediaAndCaptionRoutes.post("/media/proxy-720p", async (c) => {
         400
       );
     }
-    const ownerId = userCtx.userId || body.ownerId || body.userId;
+    const ownerId = userCtx.userId;
     const access = await assertProjectAccess({ projectId: body.projectId, userId: ownerId });
     if (!access.ok) {
       return c.json({ error: access.error }, access.status);
@@ -330,6 +339,19 @@ mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
     return c.json({ error: "Local CDN endpoint only active in local mode." }, 404);
   }
   const key = c.req.path.replace(/^\/api\/media\/cdn\//, "");
+  const userId = getRequestUserContext(c).userId;
+  if (!userId) return c.json({ error: "Authentication required." }, 401);
+  const segments = key.split("/");
+  if (segments.some((part) => !part || part === "." || part === ".." || part.includes("\\"))) {
+    return c.json({ error: "Invalid media key." }, 400);
+  }
+  const [scope, id] = segments;
+  if (scope === "projects" && id) {
+    const access = await assertProjectAccess({ projectId: id, userId });
+    if (!access.ok) return c.json({ error: access.error }, access.status);
+  } else if (scope !== "users" || id !== sanitizeStorageSegment(userId)) {
+    return c.json({ error: "Object not found." }, 404);
+  }
   const filePath = storage.getLocalFilePath(key);
   if (!existsSync(filePath)) {
     return c.json({ error: "Object not found." }, 404);
@@ -355,11 +377,12 @@ mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
       });
     }
     const chunkSize = end - start + 1;
-    const slice = Bun.file(filePath).slice(start, end + 1);
-    return new Response(slice, {
+    return createFileResponse(filePath, {
+      mimeType: contentType,
       status: 206,
+      start,
+      end,
       headers: {
-        "Content-Type": contentType,
         "Content-Range": `bytes ${start}-${end}/${fileSize}`,
         "Accept-Ranges": "bytes",
         "Content-Length": String(chunkSize),
@@ -368,10 +391,10 @@ mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
     });
   }
 
-  return new Response(Bun.file(filePath), {
+  return createFileResponse(filePath, {
+    mimeType: contentType,
     status: 200,
     headers: {
-      "Content-Type": contentType,
       "Accept-Ranges": "bytes",
       "Content-Length": String(fileSize),
       "Cache-Control": "public, max-age=3600",
@@ -424,7 +447,7 @@ mediaAndCaptionRoutes.post("/captions/transcribe", async (c) => {
 
       const ext = extname(audioFile.name) || ".mp3";
       audioPath = join(workDir, `input${ext}`);
-      await Bun.write(audioPath, await audioFile.arrayBuffer());
+      await writeFileData(audioPath, await audioFile.arrayBuffer());
       mimeType = audioFile.type || (ext === ".wav" ? "audio/wav" : "audio/mpeg");
     } else {
       const body = (await c.req.json()) as {

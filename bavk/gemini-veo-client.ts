@@ -19,6 +19,8 @@ import {
   runMultiOutputTaskInE2B,
   type CreateSandboxHandleFn,
 } from "./plugins/e2b-sandbox";
+import { isWorkersRuntime, writeFileData } from "./runtime-io";
+import { buildVertexOAuthGenAiClientForWorkers } from "./vertex-workers-auth";
 
 export const OMNI_FLASH_MODELS = [
   "gemini-omni-1.2-flash",
@@ -134,8 +136,10 @@ function resolveCandidatePath(candidate: string): string | null {
   }
   const fromCwd = join(process.cwd(), candidate);
   if (existsSync(fromCwd)) return fromCwd;
-  const fromModule = join(import.meta.dir, candidate);
-  if (existsSync(fromModule)) return fromModule;
+  if (typeof import.meta.dir === "string") {
+    const fromModule = join(import.meta.dir, candidate);
+    if (existsSync(fromModule)) return fromModule;
+  }
   return null;
 }
 
@@ -216,6 +220,20 @@ export function getGoogleGenAiClient(locationOverride?: string): GoogleGenAI {
           credentials: "client_secrets.json",
         });
       }
+      if (isWorkersRuntime()) {
+        if (typeof secrets.client_email === "string" && typeof secrets.private_key === "string") {
+          return buildVertexOAuthGenAiClientForWorkers({
+            secrets,
+            projectId,
+            location,
+          });
+        }
+        return new GoogleGenAI({
+          vertexai: true,
+          apiKey: apiKey || "dummy-key",
+        });
+      }
+
       return new GoogleGenAI({
         vertexai: true,
         project: projectId,
@@ -846,23 +864,48 @@ function collectSourceImages(request: VeoGenerationRequest): Array<{ base64: str
 
 async function probeMediaStreamInfo(filePath: string): Promise<ProbedMediaInfo> {
   try {
-    const proc = Bun.spawn(
-      [
-        "ffprobe",
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        filePath,
-      ],
-      { stdout: "pipe", stderr: "ignore" }
-    );
-    const [stdoutText, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      proc.exited,
-    ]);
+    let stdoutText = "";
+    let exitCode = -1;
+    const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+    if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+      const proc = bun.spawn(
+        [
+          "ffprobe",
+          "-v",
+          "quiet",
+          "-print_format",
+          "json",
+          "-show_format",
+          "-show_streams",
+          filePath,
+        ],
+        { stdout: "pipe", stderr: "ignore" }
+      );
+      const [out, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        proc.exited,
+      ]);
+      stdoutText = out;
+      exitCode = code;
+    } else {
+      const remoteIn = "/workspace/in/probe" + (extname(filePath) || ".mp4");
+      const remoteOut = "/workspace/out/probe.json";
+      const localOut = join(tmpdir(), `bavk_probe_${randomUUID().slice(0, 8)}.json`);
+      const res = await runMediaTaskInE2B({
+        inputs: [{ localPath: filePath, remotePath: remoteIn }],
+        requiresFfmpeg: true,
+        commands: [
+          `ffprobe -v quiet -print_format json -show_format -show_streams ${quoteSandboxArg(remoteIn)} > ${remoteOut}`,
+        ],
+        outputRemotePath: remoteOut,
+        outputLocalPath: localOut,
+      });
+      if (res.success && existsSync(localOut)) {
+        stdoutText = readFileSync(localOut, "utf8");
+        exitCode = 0;
+        rmSync(localOut, { force: true });
+      }
+    }
     if (exitCode !== 0 || !stdoutText) {
       return { durationSeconds: null, hasAudio: false };
     }
@@ -885,15 +928,19 @@ async function probeMediaStreamInfo(filePath: string): Promise<ProbedMediaInfo> 
 }
 
 async function runFfmpegArgs(args: string[]): Promise<boolean> {
-  try {
-    const proc = Bun.spawn(["ffmpeg", "-y", ...args], {
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    return (await proc.exited) === 0;
-  } catch {
-    return false;
+  const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+  if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+    try {
+      const proc = bun.spawn(["ffmpeg", "-y", ...args], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      return (await proc.exited) === 0;
+    } catch {
+      return false;
+    }
   }
+  return runOmniFfmpegInE2B(args);
 }
 
 /** Runs the per-clip Omni media preparation and muxing using only its explicit inputs. */
@@ -1446,7 +1493,7 @@ async function runSingleOmniClip({
       hasAudio = compact.hasAudio;
     } else if (inlineVideoBase64) {
       audioSourcePath = join(workDir, `inline_${tag}.mp4`);
-      await Bun.write(audioSourcePath, Buffer.from(inlineVideoBase64, "base64"));
+      await writeFileData(audioSourcePath, Buffer.from(inlineVideoBase64, "base64"));
       hasAudio = (await probeMediaStreamInfo(audioSourcePath)).hasAudio;
     }
 
@@ -1548,12 +1595,12 @@ async function runSingleOmniClip({
 
         let wroteOutput = false;
         if (extracted.base64) {
-          await Bun.write(outputPath, Buffer.from(extracted.base64, "base64"));
+          await writeFileData(outputPath, Buffer.from(extracted.base64, "base64"));
           wroteOutput = true;
         } else if (extracted.uri && /^https?:\/\//i.test(extracted.uri)) {
           const res = await fetch(extracted.uri, { signal: abortSignal });
           if (res.ok) {
-            await Bun.write(outputPath, await res.arrayBuffer());
+            await writeFileData(outputPath, await res.arrayBuffer());
             wroteOutput = true;
           }
         }
@@ -1604,7 +1651,7 @@ async function runSingleOmniClip({
                 throw new Error(extractedRetry.errorMessage);
               }
               if (extractedRetry.base64) {
-                await Bun.write(outputPath, Buffer.from(extractedRetry.base64, "base64"));
+                await writeFileData(outputPath, Buffer.from(extractedRetry.base64, "base64"));
                 if (built.task === "edit" && audioSourcePath && hasAudio) {
                   await restoreOriginalAudioIfNeeded({
                     outputPath,
@@ -2026,7 +2073,7 @@ export async function generateVeoVideo(
     }
 
     if (!existsSync(destination)) {
-      await Bun.write(destination, Buffer.alloc(1024));
+      await writeFileData(destination, Buffer.alloc(1024));
     }
 
     return {

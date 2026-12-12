@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { BUNDLED_TEXT_ASSETS } from "../../bundled-assets";
 import { getE2BConfig, runMediaTaskInE2B } from "../e2b-sandbox";
 
 type TemplateControl =
@@ -12,10 +14,12 @@ export interface HtmlMotionTemplate {
   name: string;
   parts: readonly string[];
   sourcePath: string;
+  bundledAssetKey?: string;
   controls?: TemplateControl[];
 }
 
 const templates = new Map<string, HtmlMotionTemplate>();
+const htmlMotionDir = typeof import.meta.dir === "string" ? import.meta.dir : "";
 
 /** Registers developer-installed HTML with a deterministic window.renderFrame function. */
 export function registerHtmlMotionTemplate(template: HtmlMotionTemplate): void {
@@ -29,14 +33,16 @@ registerHtmlMotionTemplate({
   id: "paris",
   name: "Paris landmark and dotted route",
   parts: ["scene", "tower", "route"],
-  sourcePath: join(import.meta.dir, "templates", "paris.html"),
+  sourcePath: htmlMotionDir ? join(htmlMotionDir, "templates", "paris.html") : "",
+  bundledAssetKey: "html-motion/templates/paris.html",
   controls: [{ key: "routeStyle", label: "Route style", kind: "select", options: ["dotted", "solid"], initial: "dotted" }],
 });
 registerHtmlMotionTemplate({
   id: "brush-underline",
   name: "Hand-drawn caption underline",
   parts: ["scene"],
-  sourcePath: join(import.meta.dir, "templates", "brush-underline.html"),
+  sourcePath: htmlMotionDir ? join(htmlMotionDir, "templates", "brush-underline.html") : "",
+  bundledAssetKey: "html-motion/templates/brush-underline.html",
   controls: [{ key: "weight", label: "Brush weight", kind: "number", min: 0.5, max: 2, step: 0.25, initial: 1 }],
 });
 
@@ -85,11 +91,21 @@ export async function renderHtmlMotion(recipe: HtmlMotionRecipe, destination: st
   const setup = "[ -x /workspace/html-venv/bin/python ] || python3 -m venv --system-site-packages /workspace/html-venv || " +
     "(sudo -n apt-get update -qq && sudo -n apt-get install -y -qq --no-install-recommends python3-venv " +
     "&& python3 -m venv --clear --system-site-packages /workspace/html-venv)";
+  const renderScriptPath = htmlMotionDir ? join(htmlMotionDir, "render.py") : "";
+  const templateInput =
+    template.sourcePath && existsSync(template.sourcePath)
+      ? { localPath: template.sourcePath, remotePath: "/workspace/in/animation.html" }
+      : { content: BUNDLED_TEXT_ASSETS[template.bundledAssetKey ?? ""] ?? "", remotePath: "/workspace/in/animation.html" };
+  const scriptInput =
+    renderScriptPath && existsSync(renderScriptPath)
+      ? { localPath: renderScriptPath, remotePath: "/workspace/scripts/render.py" }
+      : { content: BUNDLED_TEXT_ASSETS["html-motion/render.py"] ?? "", remotePath: "/workspace/scripts/render.py" };
+
   const result = await runMediaTaskInE2B({
     template: sandboxTemplate,
     inputs: [
-      { localPath: template.sourcePath, remotePath: "/workspace/in/animation.html" },
-      { localPath: join(import.meta.dir, "render.py"), remotePath: "/workspace/scripts/render.py" },
+      templateInput,
+      scriptInput,
       { content: JSON.stringify({ ...recipe, parameters }), remotePath: "/workspace/in/animation.json" },
     ],
     commands: [

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm, stat } from "node:fs/promises";
 import { dirname, extname } from "node:path";
+import { isWorkersRuntime } from "./runtime-io";
 
 const MAX_LOCAL_INPUT_BYTES = 64 * 1024 * 1024;
 const MAX_LOCAL_TIME_MS = 15_000;
@@ -27,14 +28,15 @@ export async function tryLocalEdit({
   output: string;
   args: (temporaryOutput: string) => string[];
 }): Promise<LocalEdit> {
-  if (process.env.MEDIA_EDIT_MODE === "e2b" || localJobs >= MAX_LOCAL_JOBS) {
+  if (isWorkersRuntime() || process.env.MEDIA_EDIT_MODE === "e2b" || localJobs >= MAX_LOCAL_JOBS) {
     return { status: "deferred" };
   }
-  const ffmpeg = Bun.which("ffmpeg");
+  const bun = (globalThis as { Bun?: { which?: (bin: string) => string | null; spawn?: typeof Bun.spawn } }).Bun;
+  const ffmpeg = bun?.which?.("ffmpeg");
   const inputFormat = LOCAL_FORMATS.get(extname(input).toLowerCase());
   const info = await stat(input).catch(() => null);
   if (!info?.isFile()) return { status: "failed", error: "The input clip is unavailable." };
-  if (!ffmpeg || !inputFormat || info.size > MAX_LOCAL_INPUT_BYTES || localJobs >= MAX_LOCAL_JOBS) {
+  if (!ffmpeg || !bun?.spawn || !inputFormat || info.size > MAX_LOCAL_INPUT_BYTES || localJobs >= MAX_LOCAL_JOBS) {
     return { status: "deferred" };
   }
 
@@ -43,7 +45,7 @@ export async function tryLocalEdit({
   const timeout = AbortSignal.timeout(MAX_LOCAL_TIME_MS);
   try {
     await mkdir(dirname(output), { recursive: true });
-    const proc = Bun.spawn([
+    const proc = bun.spawn([
       ffmpeg, "-nostdin", "-v", "error", "-y", "-protocol_whitelist", "file,pipe",
       "-threads", "2", "-f", inputFormat, ...args(temporaryOutput),
     ], { signal: timeout, stdout: "ignore", stderr: "pipe" });

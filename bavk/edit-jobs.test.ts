@@ -5,6 +5,10 @@ import { join } from "node:path";
 import * as convex from "./convex-client";
 import { geminiRoutes, resolveChatSessionPriorHistory } from "./gemini-routes";
 import { getServiceAccountPath } from "./gemini-veo-client";
+import { parseSkillContent } from "./agent-skills";
+import { BUNDLED_PLUGIN_SKILLS, BUNDLED_PROJECT_SKILLS } from "./bundled-assets";
+import { buildVertexOAuthGenAiClientForWorkers } from "./vertex-workers-auth";
+import workerEntry from "./worker";
 import {
   getAllowedCorsOrigins,
   getBavkEnvironment,
@@ -379,5 +383,99 @@ describe("bavk local vs production environment config", () => {
     } finally {
       process.env = prevEnv;
     }
+  });
+});
+
+describe("Cloudflare Workers bavk runtime compatibility", () => {
+  it("serves /api/health and /api/workflow/skills from worker.fetch while syncing env bindings", async () => {
+    const prevEnv = { ...process.env };
+    try {
+      let waitedPromise: Promise<unknown> | null = null;
+      const ctx = {
+        waitUntil(p: Promise<unknown>) {
+          waitedPromise = p;
+        },
+      };
+
+      const healthRes = await workerEntry.fetch(
+        new Request("https://bavk.example.workers.dev/api/health"),
+        {
+          NODE_ENV: "production",
+          BAVK_ENV: "production",
+          FRONTEND_URL_PROD: "https://simplecut-eqxs.vercel.app",
+          BAVK_INTERNAL_SECRET_PROD: "cf-worker-secret",
+        },
+        ctx
+      );
+      expect(healthRes.status).toBe(200);
+      const healthBody = (await healthRes.json()) as {
+        status: string;
+        environment: string;
+        internalAuthConfigured: boolean;
+      };
+      expect(healthBody.status).toBe("ok");
+      expect(healthBody.environment).toBe("production");
+      expect(healthBody.internalAuthConfigured).toBe(true);
+
+      const skillsRes = await workerEntry.fetch(
+        new Request("https://bavk.example.workers.dev/api/workflow/skills"),
+        {},
+        ctx
+      );
+      expect(skillsRes.status).toBe(200);
+      const skillsBody = (await skillsRes.json()) as {
+        success: boolean;
+        count: number;
+        skills: Array<{ name: string }>;
+      };
+      expect(skillsBody.success).toBe(true);
+      expect(skillsBody.count).toBeGreaterThanOrEqual(6);
+      expect(skillsBody.skills.map((s) => s.name)).toContain("doodle-video-editing");
+      expect(waitedPromise).toBeNull();
+    } finally {
+      process.env = prevEnv;
+    }
+  });
+
+  it("parses nested YAML metadata.triggers with pure JS fallback and bundles all 6 built-in skills", () => {
+    const raw = `---
+name: worker-test-skill
+description: Pure JS frontmatter test
+allowed-tools: video_effects create_music
+metadata:
+  author: simplecut
+  triggers: worker test, neon glow
+---
+
+Body text`;
+    const parsed = parseSkillContent(raw, "bundle://worker-test-skill/SKILL.md", "worker-test-skill", "project");
+    expect(parsed?.name).toBe("worker-test-skill");
+    expect(parsed?.triggers).toEqual(["worker test", "neon glow"]);
+    expect(parsed?.allowedTools).toEqual(["video_effects", "create_music"]);
+
+    expect(BUNDLED_PROJECT_SKILLS.map((s) => s.name)).toEqual([
+      "cinematic-veo-prompt",
+      "doodle-video-editing",
+      "video-captions-and-sfx",
+    ]);
+    expect(Object.keys(BUNDLED_PLUGIN_SKILLS)).toEqual([
+      "html-motion",
+      "social-video",
+      "video-effects",
+    ]);
+  });
+
+  it("builds a Vertex AI client for Cloudflare Workers without browser-runtime project/location errors", () => {
+    const client = buildVertexOAuthGenAiClientForWorkers({
+      secrets: {
+        client_email: "worker@demo-project.iam.gserviceaccount.com",
+        private_key: "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n",
+      },
+      projectId: "demo-project",
+      location: "global",
+    });
+    expect(client).toBeDefined();
+    expect(client.models).toBeDefined();
+    expect(client.interactions).toBeDefined();
   });
 });

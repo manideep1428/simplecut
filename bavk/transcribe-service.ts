@@ -11,8 +11,10 @@ import {
   type WordInfo,
 } from "@google/genai";
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { getServiceAccountPath } from "./gemini-veo-client";
+import { isWorkersRuntime, readFileBytes } from "./runtime-io";
+import { buildVertexOAuthGenAiClientForWorkers } from "./vertex-workers-auth";
 
 export interface TranscriptWord {
   id: string;
@@ -47,29 +49,13 @@ export interface TranscriptionProvider {
   transcribe(request: TranscriptionRequest): Promise<TranscriptionResult>;
 }
 
-function resolveServiceAccountPath(): string | null {
-  const envPath =
-    process.env.GOOGLE_SERVICE_ACCOUNT_JSON ||
-    process.env.GOOGLE_APPLICATION_CREDENTIALS;
-  if (envPath) {
-    const candidate = isAbsolute(envPath)
-      ? envPath
-      : join(process.cwd(), envPath);
-    if (existsSync(candidate)) return candidate;
-  }
-
-  const rootSecrets = join(process.cwd(), "client_secrets.json");
-  if (existsSync(rootSecrets)) return rootSecrets;
-  return null;
-}
-
 export function createVertexGenAiClient(): {
   client: GoogleGenAI;
   mode: "vertexai" | "apikey";
   project?: string;
   location?: string;
 } {
-  const secretsPath = resolveServiceAccountPath();
+  const secretsPath = getServiceAccountPath();
   const envProject =
     process.env.GOOGLE_CLOUD_PROJECT || process.env.VERTEX_PROJECT_ID;
   const location =
@@ -81,20 +67,37 @@ export function createVertexGenAiClient(): {
     try {
       const secrets = JSON.parse(readFileSync(secretsPath, "utf8")) as {
         project_id?: string;
+        client_email?: string;
+        private_key?: string;
       };
       const project = envProject || secrets.project_id;
       if (project) {
-        return {
-          mode: "vertexai",
-          project,
-          location,
-          client: new GoogleGenAI({
-            vertexai: true,
+        if (isWorkersRuntime()) {
+          if (typeof secrets.client_email === "string" && typeof secrets.private_key === "string") {
+            return {
+              mode: "vertexai",
+              project,
+              location,
+              client: buildVertexOAuthGenAiClientForWorkers({
+                secrets: secrets as { client_email: string; private_key: string; project_id?: string },
+                projectId: project,
+                location,
+              }),
+            };
+          }
+        } else {
+          return {
+            mode: "vertexai",
             project,
             location,
-            googleAuthOptions: { keyFilename: secretsPath },
-          }),
-        };
+            client: new GoogleGenAI({
+              vertexai: true,
+              project,
+              location,
+              googleAuthOptions: { keyFilename: secretsPath },
+            }),
+          };
+        }
       }
     } catch (err) {
       console.warn(
@@ -104,7 +107,7 @@ export function createVertexGenAiClient(): {
     }
   }
 
-  if (envProject) {
+  if (envProject && !isWorkersRuntime()) {
     return {
       mode: "vertexai",
       project: envProject,
@@ -122,6 +125,18 @@ export function createVertexGenAiClient(): {
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_API_KEY ||
     "";
+
+  if (apiKey && envProject && isWorkersRuntime()) {
+    return {
+      mode: "vertexai",
+      project: envProject,
+      location,
+      client: new GoogleGenAI({
+        vertexai: true,
+        apiKey,
+      }),
+    };
+  }
 
   return {
     mode: "apikey",
@@ -202,7 +217,7 @@ export class Gemini35VertexTranscriptionProvider implements TranscriptionProvide
       throw new Error(`Audio file does not exist: ${audioFilePath}`);
     }
 
-    const audioBytes = Buffer.from(await Bun.file(audioFilePath).arrayBuffer());
+    const audioBytes = Buffer.from(await readFileBytes(audioFilePath));
     if (audioBytes.byteLength < 64) {
       throw new Error("Audio file is empty or too short to transcribe.");
     }

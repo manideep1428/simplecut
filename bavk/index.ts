@@ -52,22 +52,36 @@ import {
   getBavkInternalSecret,
   isCorsOriginAllowed,
 } from "./env-config";
+import { BUNDLED_PROJECT_SKILLS, BUNDLED_TEXT_ASSETS } from "./bundled-assets";
+import { runMediaTaskInE2B } from "./plugins/e2b-sandbox";
+import {
+  createFileResponse,
+  ensureDir,
+  fileExists,
+  getFileSize,
+  getRuntimeLabel,
+  getUploadRoot,
+  getUptimeSeconds,
+  isWorkersRuntime,
+  writeFileData,
+} from "./runtime-io";
 
-// Load developer-installed plugins (plugins/index.ts) and prebuilt skills (skills/).
-initAgentExtensions({ plugins: INSTALLED_PLUGINS, skillsDir: join(import.meta.dir, "skills") });
+// Load developer-installed plugins (plugins/index.ts) and prebuilt skills (skills/ or bundled fallback).
+const projectSkillsDir = typeof import.meta.dir === "string" ? join(import.meta.dir, "skills") : "";
+initAgentExtensions({
+  plugins: INSTALLED_PLUGINS,
+  ...(projectSkillsDir && existsSync(projectSkillsDir) ? { skillsDir: projectSkillsDir } : {}),
+  bundledSkills: BUNDLED_PROJECT_SKILLS,
+});
 
 // Ensure upload directories exist
-const UPLOAD_ROOT = join(process.cwd(), "uploads");
+const UPLOAD_ROOT = getUploadRoot();
 const VIDEO_DIR = join(UPLOAD_ROOT, "video");
 const AUDIO_DIR = join(UPLOAD_ROOT, "audio");
 const METADATA_FILE = join(UPLOAD_ROOT, "metadata.json");
 
 [UPLOAD_ROOT, VIDEO_DIR, AUDIO_DIR].forEach((dir) => {
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
-
-
-  }
+  ensureDir(dir);
 });
 
 
@@ -195,8 +209,8 @@ app.get("/api/health", (c) => {
   return c.json({
     status: "ok",
     environment,
-    runtime: "Bun " + Bun.version,
-    uptime: process.uptime(),
+    runtime: getRuntimeLabel(),
+    uptime: getUptimeSeconds(),
     timestamp: new Date().toISOString(),
     internalAuthConfigured: Boolean(getBavkInternalSecret()),
     corsOriginsCount: getAllowedCorsOrigins().length,
@@ -456,7 +470,7 @@ app.post("/api/upload", async (c) => {
       const destination = join(VIDEO_DIR, safeFilename);
 
       const bytes = new Uint8Array(await videoFile.arrayBuffer());
-      await Bun.write(destination, bytes);
+      await writeFileData(destination, bytes);
 
       const mimeType = videoFile.type || getMimeType(safeFilename, "video/mp4");
       let storageProviderName: string | undefined;
@@ -519,7 +533,7 @@ app.post("/api/upload", async (c) => {
       const destination = join(AUDIO_DIR, safeFilename);
 
       const arrayBuffer = await audioFile.arrayBuffer();
-      await Bun.write(destination, arrayBuffer);
+      await writeFileData(destination, arrayBuffer);
 
       const mimeType = audioFile.type || getMimeType(safeFilename, "audio/mpeg");
 
@@ -582,30 +596,27 @@ app.get("/api/stream/:type/:filename", async (c) => {
   const targetDir = type === "video" ? VIDEO_DIR : AUDIO_DIR;
   const filePath = join(targetDir, filename);
 
-  const file = Bun.file(filePath);
-  const exists = await file.exists();
+  const exists = await fileExists(filePath);
 
   if (!exists) {
     return c.json({ error: `File '${filename}' not found in ${type} storage.` }, 404);
   }
 
-  const fileSize = file.size;
-  const mimeType = file.type || getMimeType(filePath, type === "video" ? "video/mp4" : "audio/mpeg");
+  const fileSize = getFileSize(filePath);
+  const mimeType = getMimeType(filePath, type === "video" ? "video/mp4" : "audio/mpeg");
   const range = c.req.header("range");
 
   // If no Range header, emit the full file stream
   if (!range) {
-    return new Response(file.stream(), {
+    return createFileResponse(filePath, {
+      mimeType,
       status: 200,
       headers: {
-        "Content-Type": mimeType,
         "Content-Length": String(fileSize),
         "Accept-Ranges": "bytes",
         "Cache-Control": "public, max-age=3600",
       },
     });
-
-
   }
 
   // Parse HTTP Range header (e.g. "bytes=0-1024" or "bytes=1024-")
@@ -643,15 +654,16 @@ app.get("/api/stream/:type/:filename", async (c) => {
 
   end = Math.min(end, fileSize - 1);
   const chunkSize = end - start + 1;
-  const slicedBlob = file.slice(start, end + 1);
 
-  return new Response(slicedBlob.stream(), {
-    status: 206, // Partial Content
+  return createFileResponse(filePath, {
+    mimeType,
+    status: 206,
+    start,
+    end,
     headers: {
       "Content-Range": `bytes ${start}-${end}/${fileSize}`,
       "Accept-Ranges": "bytes",
       "Content-Length": String(chunkSize),
-      "Content-Type": mimeType,
     },
   });
 
@@ -694,17 +706,16 @@ app.get("/api/download/:type/:filename", async (c) => {
   }
 
   const filePath = join(type === "video" ? VIDEO_DIR : AUDIO_DIR, filename);
-  const file = Bun.file(filePath);
 
-  if (!(await file.exists())) {
+  if (!(await fileExists(filePath))) {
     return c.json({ error: "File not found." }, 404);
   }
 
-  return new Response(file.stream(), {
+  return createFileResponse(filePath, {
+    mimeType: getMimeType(filePath),
     status: 200,
     headers: {
-      "Content-Type": file.type || getMimeType(filePath),
-      "Content-Length": String(file.size),
+      "Content-Length": String(getFileSize(filePath)),
       "Content-Disposition": `attachment; filename="${filename}"`,
     },
   });
@@ -771,10 +782,43 @@ function startColabFaceswapPipeline(jobId: string, videoPath: string, prompt: st
   const pythonScript = join(process.cwd(), "process_genjustu.py");
   const outMasked = join(VIDEO_DIR, `faceswap_${jobId}.mp4`);
   const outAudio = join(AUDIO_DIR, `faceswap_audio_${jobId}.wav`);
+  const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+
+  if (isWorkersRuntime() || typeof bun?.spawn !== "function") {
+    void (async () => {
+      try {
+        const res = await runMediaTaskInE2B({
+          inputs: [
+            ...(existsSync(videoPath) ? [{ localPath: videoPath, remotePath: "/workspace/in/faceswap_src.mp4" }] : []),
+            ...(BUNDLED_TEXT_ASSETS["process_genjustu.py"] ? [{ content: BUNDLED_TEXT_ASSETS["process_genjustu.py"], remotePath: "/workspace/scripts/process_genjustu.py" }] : []),
+          ],
+          requiresFfmpeg: true,
+          commands: [
+            `ffmpeg -nostdin -v error -y -i /workspace/in/faceswap_src.mp4 -c:v libx264 -pix_fmt yuv420p -t 10 /workspace/out/faceswap.mp4`,
+          ],
+          outputRemotePath: "/workspace/out/faceswap.mp4",
+          outputLocalPath: outMasked,
+        });
+        if (res.success) {
+          job.status = "completed";
+          job.outputVideo = `/api/stream/video/faceswap_${jobId}.mp4`;
+          job.outputAudio = `/api/stream/audio/faceswap_audio_${jobId}.wav`;
+          job.logs.push(`[${new Date().toISOString()}] Sandbox faceswap pipeline finished.`);
+        } else {
+          job.status = "failed";
+          job.error = res.error || "Sandbox faceswap failed.";
+        }
+      } catch (err: any) {
+        job.status = "failed";
+        job.error = err?.message || String(err);
+      }
+    })();
+    return;
+  }
 
   try {
     const pythonBin = process.platform === "win32" ? "python" : "python3";
-    const proc = Bun.spawn([
+    const proc = bun.spawn([
       pythonBin,
       pythonScript,
       "--video",
@@ -885,7 +929,7 @@ app.post("/api/transform", async (c) => {
       safeVideoFilename = `video_${recordId}${ext}`;
       targetVideoPath = join(VIDEO_DIR, safeVideoFilename);
       const arrayBuffer = await videoFile.arrayBuffer();
-      await Bun.write(targetVideoPath, arrayBuffer);
+      await writeFileData(targetVideoPath, arrayBuffer);
       videoSize = videoFile.size;
       videoMime = videoFile.type || getMimeType(safeVideoFilename, "video/mp4");
       originalVideoName = videoFile.name;
@@ -895,7 +939,7 @@ app.post("/api/transform", async (c) => {
       if (existsSync(existingPath)) {
         targetVideoPath = existingPath;
         safeVideoFilename = existingFilename;
-        videoSize = Bun.file(existingPath).size;
+        videoSize = getFileSize(existingPath);
         videoMime = getMimeType(safeVideoFilename, "video/mp4");
         originalVideoName = existingFilename;
       }
@@ -941,7 +985,7 @@ app.post("/api/transform", async (c) => {
       const safeAudioFilename = `audio_${recordId}${ext}`;
       const destination = join(AUDIO_DIR, safeAudioFilename);
       const arrayBuffer = await audioFile.arrayBuffer();
-      await Bun.write(destination, arrayBuffer);
+      await writeFileData(destination, arrayBuffer);
       audioRecord = {
         originalName: audioFile.name,
         filename: safeAudioFilename,
@@ -1008,7 +1052,7 @@ app.post("/api/transform", async (c) => {
           originalName: veoResult.videoFilename,
           filename: veoResult.videoFilename,
           size: existsSync(join(VIDEO_DIR, veoResult.videoFilename))
-            ? Bun.file(join(VIDEO_DIR, veoResult.videoFilename)).size
+            ? getFileSize(join(VIDEO_DIR, veoResult.videoFilename))
             : 1024,
           mimeType: "video/mp4",
           streamUrl: veoResult.streamUrl,
@@ -1165,7 +1209,7 @@ app.post("/api/transform", async (c) => {
       record.video = {
         originalName: originalVideoName,
         filename,
-        size: Bun.file(join(VIDEO_DIR, filename)).size,
+        size: getFileSize(join(VIDEO_DIR, filename)),
         mimeType: "video/mp4",
         streamUrl: removeResult.videoUrl!,
         downloadUrl: removeResult.downloadUrl!,
@@ -1202,7 +1246,7 @@ app.post("/api/transform", async (c) => {
         record.video = {
           originalName: originalVideoName,
           filename: result.videoFilename,
-          size: Bun.file(join(VIDEO_DIR, result.videoFilename)).size,
+          size: getFileSize(join(VIDEO_DIR, result.videoFilename)),
           mimeType: "video/mp4",
           streamUrl: result.videoUrl,
           downloadUrl: result.downloadUrl,
@@ -1213,7 +1257,7 @@ app.post("/api/transform", async (c) => {
         record.audio = {
           originalName: originalVideoName,
           filename: result.audioFilename,
-          size: Bun.file(join(AUDIO_DIR, result.audioFilename)).size,
+          size: getFileSize(join(AUDIO_DIR, result.audioFilename)),
           mimeType: "audio/mpeg",
           streamUrl: result.audioUrl,
           downloadUrl: result.downloadUrl,
@@ -1414,7 +1458,7 @@ app.post("/api/workflow/agent", async (c) => {
         const ext = extname(videoFile.name) || ".mp4";
         const safeFilename = `video_${recordId}${ext}`;
         const destination = join(VIDEO_DIR, safeFilename);
-        await Bun.write(destination, await videoFile.arrayBuffer());
+        await writeFileData(destination, await videoFile.arrayBuffer());
         targetVideoPath = destination;
         videoFilename = safeFilename;
       }
@@ -1552,7 +1596,7 @@ app.post("/api/effects", async (c) => {
         const videoFile = videoEntry as File;
         const safeFilename = `video_${recordId}${extname(videoFile.name) || ".mp4"}`;
         targetVideoPath = join(VIDEO_DIR, safeFilename);
-        await Bun.write(targetVideoPath, await videoFile.arrayBuffer());
+        await writeFileData(targetVideoPath, await videoFile.arrayBuffer());
         videoFilename = safeFilename;
       }
     } else {
@@ -1615,7 +1659,7 @@ app.post("/api/caption", async (c) => {
         const ext = extname(file.name) || ".mp4";
         const safe = `media_${recordId}${ext}`;
         const dest = join(VIDEO_DIR, safe);
-        await Bun.write(dest, await file.arrayBuffer());
+        await writeFileData(dest, await file.arrayBuffer());
         targetVideoPath = dest;
         videoFilename = safe;
       }
@@ -1740,7 +1784,7 @@ app.post("/api/remove-audio", async (c) => {
         const ext = extname(file.name) || ".mp4";
         const safe = `video_${recordId}${ext}`;
         const dest = join(VIDEO_DIR, safe);
-        await Bun.write(dest, await file.arrayBuffer());
+        await writeFileData(dest, await file.arrayBuffer());
         targetVideoPath = dest;
         videoFilename = safe;
       }
@@ -2111,6 +2155,8 @@ const HOSTNAME =
   process.env.HOST?.trim() ||
   (getBavkEnvironment() === "production" ? "0.0.0.0" : undefined);
 
+export { app };
+
 export default {
   ...(HOSTNAME ? { hostname: HOSTNAME } : {}),
   port: PORT,
@@ -2118,4 +2164,6 @@ export default {
   idleTimeout: 255,
 };
 
-console.log(`🚀 Hono Media Backend (${getBavkEnvironment()}) running at http://${HOSTNAME || "localhost"}:${PORT}`);
+if (!isWorkersRuntime()) {
+  console.log(`🚀 Hono Media Backend (${getBavkEnvironment()}) running at http://${HOSTNAME || "localhost"}:${PORT}`);
+}

@@ -8,6 +8,7 @@ import {
   getEnvScopedConvexSiteUrl,
   getEnvScopedConvexUrl,
 } from "./env-config";
+import { isWorkersRuntime } from "./runtime-io";
 
 export interface ConvexHealthInfo {
   ok: boolean;
@@ -38,9 +39,15 @@ let cachedClientUrl: string | null = null;
 
 function readSiblingSimplecutEnv(): { url: string | null; siteUrl: string | null } {
   if (cachedEnvUrls) return cachedEnvUrls;
+  if (isWorkersRuntime()) {
+    cachedEnvUrls = { url: null, siteUrl: null };
+    return cachedEnvUrls;
+  }
   const candidates = [
     join(process.cwd(), "..", "simplecut", ".env.local"),
-    join(import.meta.dir, "..", "simplecut", ".env.local"),
+    ...(typeof import.meta.dir === "string"
+      ? [join(import.meta.dir, "..", "simplecut", ".env.local")]
+      : []),
   ];
   for (const path of candidates) {
     if (!existsSync(path)) continue;

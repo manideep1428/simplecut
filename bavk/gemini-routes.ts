@@ -74,7 +74,9 @@ import {
 } from "./agent-skills";
 import {
   convexGetActiveUserSkill,
-  convexIsEditJobStopped,
+  convexReadEditJob,
+  convexListEditJobs,
+  convexLatestEditJob,
   convexListMediaRecords,
   convexListProjectMediaJobs,
   convexStartEditJob,
@@ -86,8 +88,9 @@ import {
 import { assertProjectAccess, getRequestUserContext } from "./auth-context";
 import { getStorageProvider } from "./storage/provider";
 import { toHumanStyleError } from "./style-onboarding";
+import { getUploadRoot, scheduleBackgroundTask, writeFileData } from "./runtime-io";
 
-const UPLOAD_ROOT = join(process.cwd(), "uploads");
+const UPLOAD_ROOT = getUploadRoot();
 const VIDEO_UPLOAD_DIR = join(UPLOAD_ROOT, "video");
 const AUDIO_UPLOAD_DIR = join(UPLOAD_ROOT, "audio");
 const IMAGE_UPLOAD_DIR = join(UPLOAD_ROOT, "image");
@@ -120,7 +123,6 @@ export interface BackgroundEditJobRecord {
   updatedAt: number;
 }
 
-const editJobsStore = new Map<string, BackgroundEditJobRecord>();
 const editJobAbortControllers = new Map<string, AbortController>();
 
 const chatSessions = new Map<string, Content[]>();
@@ -285,7 +287,7 @@ async function resolveConvexRecordToLocalVideo(
     try {
       const res = await fetch(cdnUrl);
       if (res.ok) {
-        await Bun.write(destPath, await res.arrayBuffer());
+        await writeFileData(destPath, await res.arrayBuffer());
         return { filePath: destPath, filename: targetName };
       }
     } catch {
@@ -1449,70 +1451,60 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
     updatedAt: now,
   };
 
-  editJobsStore.set(jobId, record);
+  const authToken = userCtx.authToken;
+  const workerKey = randomUUID();
+  try {
+    const claim = await convexStartEditJob(authToken, {
+      workerKey, jobId, projectId: record.projectId, userMessageId: record.userMessageId,
+      modelMessageId: record.modelMessageId, prompt: record.prompt, model: record.model, step: record.step,
+    });
+    if (!claim.created) return c.json({ ok: true, job: claim.job }, 200);
+  } catch {
+    return jsonError({ status: 503, message: "Could not reserve this edit. Please retry." });
+  }
   const jobController = new AbortController();
   editJobAbortControllers.set(jobId, jobController);
-  const authToken = userCtx.authToken;
-
-  await convexStartEditJob(authToken, {
-    jobId,
-    projectId: record.projectId,
-    userMessageId: record.userMessageId,
-    modelMessageId: record.modelMessageId,
-    prompt: record.prompt,
-    model: record.model,
-    step: record.step,
-  });
 
   // Detached background worker — NEVER linked to HTTP request.signal
-  void (async () => {
+  const editJobPromise = (async () => {
     const serverTimeout = AbortSignal.timeout(BACKGROUND_EDIT_TIMEOUT_MS);
     const workerSignal = AbortSignal.any([jobController.signal, serverTimeout]);
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
 
-    const pushSyncToConvex = async (force = false) => {
-      if (flushTimer) {
-        clearTimeout(flushTimer);
-        flushTimer = null;
-      }
-      const convexStatus =
-        record.stopRequestedByUser || record.status === "stopped"
-          ? "stopped"
-          : record.status;
-      await convexUpdateEditJob(authToken, {
-        jobId,
-        status: convexStatus,
-        stage: record.stage,
-        step: record.step,
-        ...(record.detail ? { detail: record.detail } : {}),
-        progress: record.progress,
-        thoughts: record.thoughts,
-        text: record.text,
-        processingSteps: record.processingSteps,
-        ...(record.toolCalls.length > 0
-          ? { toolCallsJson: JSON.stringify(record.toolCalls) }
-          : {}),
-        interactionId: record.interactionId,
-        ...(record.usage ? { usageJson: JSON.stringify(record.usage) } : {}),
-        ...(record.error ? { error: record.error } : {}),
-      });
-      if (!force) {
-        const remoteStopped = await convexIsEditJobStopped(authToken, jobId);
-        if (remoteStopped && !record.stopRequestedByUser) {
+    let writes = Promise.resolve();
+    const pushSyncToConvex = () => {
+      if (flushTimer) clearTimeout(flushTimer);
+      flushTimer = null;
+      const snapshot = {
+        jobId, workerKey, status: record.status, stage: record.stage, step: record.step,
+        detail: record.detail, progress: record.progress, thoughts: record.thoughts,
+        text: record.text, processingSteps: record.processingSteps,
+        toolCallsJson: JSON.stringify(record.toolCalls), interactionId: record.interactionId,
+        usageJson: record.usage && JSON.stringify(record.usage), error: record.error,
+      };
+      writes = writes.then(async () => {
+        const ack = await convexUpdateEditJob(snapshot);
+        if (ack?.stopped) {
           record.stopRequestedByUser = true;
-          record.status = "stopped";
-          record.stage = "stopped";
-          record.step = "Stopped by user";
-          jobController.abort(new Error("STOPPED_BY_USER"));
+          jobController.abort();
         }
-      }
+      }).catch(() => {
+        console.warn("[edit-jobs] Could not persist worker update", jobId);
+      });
+      return writes;
     };
+
+    const heartbeat = setInterval(() => {
+      void convexUpdateEditJob({ jobId, workerKey }).then((ack) => {
+        if (ack?.stopped) jobController.abort();
+      }).catch(() => console.warn("[edit-jobs] Heartbeat failed", jobId));
+    }, 30_000);
 
     const scheduleConvexFlush = () => {
       if (flushTimer) return;
       flushTimer = setTimeout(() => {
         flushTimer = null;
-        void pushSyncToConvex(false);
+        void pushSyncToConvex();
       }, 650);
     };
 
@@ -1522,7 +1514,7 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
       record.step = "Preparing project media & AI workspace on server...";
       record.progress = 10;
       record.updatedAt = Date.now();
-      await pushSyncToConvex(false);
+      await pushSyncToConvex();
 
       if (record.stopRequestedByUser || jobController.signal.aborted) {
         throw new Error("STOPPED_BY_USER");
@@ -1553,7 +1545,7 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
       record.step = "Gemini AI is planning & executing your edit on server...";
       record.progress = 18;
       record.updatedAt = Date.now();
-      await pushSyncToConvex(false);
+      await pushSyncToConvex();
 
       const loopRes = await executeGeminiChatLoop({
         clientCandidates,
@@ -1590,7 +1582,7 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
               record.stage = "tool";
               record.step = "Running AI video editing tool on server...";
               record.progress = Math.max(record.progress, 28);
-              void pushSyncToConvex(false);
+              void pushSyncToConvex();
               break;
             case "progress": {
               record.stage = "tool";
@@ -1604,16 +1596,19 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
                 const ratio = Math.min(1, Math.max(0, event.current / event.total));
                 record.progress = Math.max(record.progress, Math.round(25 + ratio * 65));
               }
-              void pushSyncToConvex(false);
+              void pushSyncToConvex();
               break;
             }
             case "tool_result":
+              if (JSON.stringify([...record.toolCalls, event]).length > 200_000) {
+                throw new Error("Edit output exceeds the saved job size limit. Retry with a shorter clip.");
+              }
               record.toolCalls.push({
                 toolName: event.toolName,
                 result: event.result,
               });
               record.progress = Math.max(record.progress, 92);
-              void pushSyncToConvex(false);
+              void pushSyncToConvex();
               break;
           }
         },
@@ -1629,18 +1624,7 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
         record.stage = "stopped";
         record.step = "Stopped by user";
         record.updatedAt = Date.now();
-        await pushSyncToConvex(true);
-        return;
-      }
-
-      const stoppedRemotely = await convexIsEditJobStopped(authToken, jobId);
-      if (stoppedRemotely) {
-        record.stopRequestedByUser = true;
-        record.status = "stopped";
-        record.stage = "stopped";
-        record.step = "Stopped by user";
-        record.updatedAt = Date.now();
-        await pushSyncToConvex(true);
+        await pushSyncToConvex();
         return;
       }
 
@@ -1650,7 +1634,7 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
       record.step = "Completed & saved on server";
       record.progress = 100;
       record.updatedAt = Date.now();
-      await pushSyncToConvex(true);
+      await pushSyncToConvex();
     } catch (error) {
       if (flushTimer) {
         clearTimeout(flushTimer);
@@ -1663,7 +1647,7 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
         record.stage = "stopped";
         record.step = "Stopped by user";
         record.updatedAt = Date.now();
-        await pushSyncToConvex(true);
+        await pushSyncToConvex();
         return;
       }
 
@@ -1687,59 +1671,36 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
             false,
           );
       record.updatedAt = Date.now();
-      await pushSyncToConvex(true);
+      await pushSyncToConvex();
     } finally {
+      clearInterval(heartbeat);
       editJobAbortControllers.delete(jobId);
     }
   })();
 
+  scheduleBackgroundTask(c, editJobPromise);
   return c.json({ ok: true, job: record }, 202);
 });
 
-geminiRoutes.get("/edit-jobs/latest", (c) => {
-  const userCtx = getRequestUserContext(c);
-  if (!userCtx.userId) {
-    return jsonError({ status: 401, message: "Authentication required." });
-  }
-
-  let latest: BackgroundEditJobRecord | null = null;
-  for (const job of editJobsStore.values()) {
-    if (job.ownerId !== userCtx.userId) continue;
-    if (!latest || job.createdAt > latest.createdAt) {
-      latest = job;
-    }
-  }
-  return c.json({ ok: true, job: latest });
+geminiRoutes.get("/edit-jobs/latest", async (c) => {
+  const user = getRequestUserContext(c);
+  if (!user.userId) return jsonError({ status: 401, message: "Authentication required." });
+  const job = await convexLatestEditJob(user.authToken);
+  return c.json({ ok: true, job: job ?? null });
 });
 
-geminiRoutes.get("/edit-jobs/project/:projectId", (c) => {
-  const userCtx = getRequestUserContext(c);
-  if (!userCtx.userId) {
-    return jsonError({ status: 401, message: "Authentication required." });
-  }
-
-  const projectId = c.req.param("projectId");
-  const jobs = [...editJobsStore.values()]
-    .filter((job) => job.ownerId === userCtx.userId && job.projectId === projectId)
-    .sort((a, b) => a.createdAt - b.createdAt)
-    .slice(-25);
-  return c.json({ ok: true, jobs });
+geminiRoutes.get("/edit-jobs/project/:projectId", async (c) => {
+  const user = getRequestUserContext(c);
+  if (!user.userId) return jsonError({ status: 401, message: "Authentication required." });
+  const jobs = await convexListEditJobs(user.authToken, c.req.param("projectId"));
+  return c.json({ ok: true, jobs: jobs ?? [] });
 });
 
-geminiRoutes.get("/edit-jobs/:jobId", (c) => {
-  const userCtx = getRequestUserContext(c);
-  if (!userCtx.userId) {
-    return jsonError({ status: 401, message: "Authentication required." });
-  }
-
-  const jobId = c.req.param("jobId");
-  const job = editJobsStore.get(jobId);
-  if (!job) {
-    return c.json({ ok: false, error: "Edit job not found." }, 404);
-  }
-  if (job.ownerId !== userCtx.userId) {
-    return c.json({ ok: false, error: "Forbidden." }, 403);
-  }
+geminiRoutes.get("/edit-jobs/:jobId", async (c) => {
+  const user = getRequestUserContext(c);
+  if (!user.userId) return jsonError({ status: 401, message: "Authentication required." });
+  const job = await convexReadEditJob(user.authToken, c.req.param("jobId"));
+  if (!job || job.ownerId !== user.userId) return c.json({ ok: false, error: "Edit job not found." }, 404);
   return c.json({ ok: true, job });
 });
 
@@ -1750,40 +1711,12 @@ geminiRoutes.post("/edit-jobs/:jobId/stop", async (c) => {
   }
 
   const jobId = c.req.param("jobId");
-  const job = editJobsStore.get(jobId);
-  if (job && job.ownerId !== userCtx.userId) {
-    return c.json({ ok: false, error: "Forbidden." }, 403);
-  }
-
-  if (job) {
-    if (job.status === "completed" || job.status === "failed") {
-      return c.json({ ok: true, job });
-    }
-    job.stopRequestedByUser = true;
-    job.status = "stopped";
-    job.stage = "stopped";
-    job.step = "Stopped by user";
-    job.updatedAt = Date.now();
-  }
-
-  editJobAbortControllers.get(jobId)?.abort(new Error("STOPPED_BY_USER"));
-  editJobAbortControllers.delete(jobId);
-
-  if (userCtx.authToken) {
-    await convexStopEditJob(userCtx.authToken, jobId);
-  }
-
-  return c.json({
-    ok: true,
-    job: job ?? {
-      jobId,
-      ownerId: userCtx.userId,
-      status: "stopped",
-      stage: "stopped",
-      step: "Stopped by user",
-      stopRequestedByUser: true,
-    },
-  });
+  const job = await convexReadEditJob(userCtx.authToken, jobId);
+  if (!job || job.ownerId !== userCtx.userId) return c.json({ ok: false, error: "Edit job not found." }, 404);
+  const stopped = await convexStopEditJob(userCtx.authToken, jobId);
+  if (!stopped) return jsonError({ status: 503, message: "Could not stop edit. Please retry." });
+  editJobAbortControllers.get(jobId)?.abort();
+  return c.json({ ok: true, job: await convexReadEditJob(userCtx.authToken, jobId) });
 });
 
 // ============================================================================

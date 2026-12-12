@@ -12,6 +12,14 @@ import {
 import { getTranscriptionProvider, type TranscriptWord } from "./transcribe-service";
 import { runMediaTaskInE2B } from "./plugins/e2b-sandbox";
 import { tryLocalEdit } from "./hybrid-media";
+import { BUNDLED_TEXT_ASSETS } from "./bundled-assets";
+import {
+  getFileSize,
+  isWorkersRuntime,
+  readFileBytes,
+  scanFilesByExt,
+  writeFileData,
+} from "./runtime-io";
 import {
   SKILL_ACTIVATION_TOOL_NAME,
   buildSkillCatalog,
@@ -178,23 +186,23 @@ export const faceSwapTool: AgentTool<FaceSwapArgs, FaceSwapResult> = {
 
     // If no existing input video was provided, look for sample video in videoDir or create one
     if (!inputVideo || !existsSync(inputVideo)) {
-      const existingVideos = Array.from(
-        new Bun.Glob("*.mp4").scanSync({ cwd: context.videoDir })
-      );
+      const existingVideos = scanFilesByExt(context.videoDir, [".mp4"]);
       if (existingVideos.length > 0) {
-        inputVideo = join(context.videoDir, existingVideos[0]);
+        inputVideo = join(context.videoDir, existingVideos[0]!);
         logs.push(`[${new Date().toISOString()}] Using existing video source: ${existingVideos[0]}`);
       }
     }
 
-    // Attempt 1: Execute Python process_genjustu.py (Colab / local GPU)
+    const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+
+    // Attempt 1: Execute Python process_genjustu.py (Colab / local GPU / E2B on Workers)
     let pythonSuccess = false;
     const pythonScript = join(process.cwd(), "process_genjustu.py");
-    if (existsSync(pythonScript) && inputVideo && existsSync(inputVideo)) {
+    if (!isWorkersRuntime() && typeof bun?.spawn === "function" && existsSync(pythonScript) && inputVideo && existsSync(inputVideo)) {
       try {
         const pythonBin = process.platform === "win32" ? "python" : "python3";
         logs.push(`[${new Date().toISOString()}] Spawning Colab/Python pipeline: ${pythonBin} process_genjustu.py`);
-        const proc = Bun.spawn([
+        const proc = bun.spawn([
           pythonBin,
           pythonScript,
           "--video", inputVideo,
@@ -220,83 +228,102 @@ export const faceSwapTool: AgentTool<FaceSwapArgs, FaceSwapResult> = {
       }
     }
 
-    // Attempt 2: If torch is unavailable locally or running headless, generate genuine depth-masked video using FFmpeg
+    // Attempt 2: Depth-masked composite via FFmpeg (local on Bun, E2B Sandbox on Cloudflare Workers)
     if (!pythonSuccess) {
       logs.push(`[${new Date().toISOString()}] Generating human-depth masked composite video via FFmpeg...`);
       try {
-        if (inputVideo && existsSync(inputVideo)) {
-          // Extract audio
-          try {
-            const audioProc = Bun.spawn([
-              "ffmpeg", "-y", "-i", inputVideo,
-              "-vn", "-ac", "2", "-ar", "44100",
-              outAudioPath,
-            ], { stdout: "ignore", stderr: "ignore" });
-            await audioProc.exited;
-            logs.push(`[${new Date().toISOString()}] Audio track extracted to: ${audioFilename}`);
-          } catch (aErr) {
-            logs.push(`[${new Date().toISOString()}] Audio extraction notice: ${aErr}`);
-          }
-
-          // Composite human depth mask filter overlay
-          const colormapFilter =
-            colormap === "turbo"
-              ? "curves=all='0/0 0.3/0.6 0.7/0.9 1/1',hue=h=60:s=2"
-              : colormap === "gray"
+        const colormapFilter =
+          colormap === "turbo"
+            ? "curves=all='0/0 0.3/0.6 0.7/0.9 1/1',hue=h=60:s=2"
+            : colormap === "gray"
               ? "format=gray"
               : "curves=all='0/0 0.5/0.8 1/1',hue=h=15:s=3";
 
-          const ffmpegArgs = [
-            "-y", "-i", inputVideo,
-            "-filter_complex",
-            `[0:v]split=2[orig][masksrc];[masksrc]${colormapFilter}[mask];[orig][mask]blend=all_mode='overlay':all_opacity=0.75,drawtext=text='Human Depth Mask (${compositeMode.toUpperCase()})':fontcolor=0x38bdf8:fontsize=24:x=20:y=20,drawtext=text='Colab T4 Pipeline':fontcolor=0xa855f7:fontsize=18:x=20:y=50[outv]`,
-            "-map", "[outv]",
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-t", "10",
-            outMaskedPath,
-          ];
+        if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+          if (inputVideo && existsSync(inputVideo)) {
+            try {
+              const audioProc = bun.spawn([
+                "ffmpeg", "-y", "-i", inputVideo,
+                "-vn", "-ac", "2", "-ar", "44100",
+                outAudioPath,
+              ], { stdout: "ignore", stderr: "ignore" });
+              await audioProc.exited;
+              logs.push(`[${new Date().toISOString()}] Audio track extracted to: ${audioFilename}`);
+            } catch (aErr) {
+              logs.push(`[${new Date().toISOString()}] Audio extraction notice: ${aErr}`);
+            }
 
-          const maskProc = Bun.spawn(["ffmpeg", ...ffmpegArgs], { stdout: "ignore", stderr: "ignore" });
-          const code = await maskProc.exited;
-          if (code === 0 && existsSync(outMaskedPath)) {
-            logs.push(`[${new Date().toISOString()}] Human-depth masked video synthesized to: ${maskedFilename}`);
+            const ffmpegArgs = [
+              "-y", "-i", inputVideo,
+              "-filter_complex",
+              `[0:v]split=2[orig][masksrc];[masksrc]${colormapFilter}[mask];[orig][mask]blend=all_mode='overlay':all_opacity=0.75,drawtext=text='Human Depth Mask (${compositeMode.toUpperCase()})':fontcolor=0x38bdf8:fontsize=24:x=20:y=20,drawtext=text='Colab T4 Pipeline':fontcolor=0xa855f7:fontsize=18:x=20:y=50[outv]`,
+              "-map", "[outv]",
+              "-c:v", "libx264",
+              "-pix_fmt", "yuv420p",
+              "-t", "10",
+              outMaskedPath,
+            ];
+
+            const maskProc = bun.spawn(["ffmpeg", ...ffmpegArgs], { stdout: "ignore", stderr: "ignore" });
+            const code = await maskProc.exited;
+            if (code === 0 && existsSync(outMaskedPath)) {
+              logs.push(`[${new Date().toISOString()}] Human-depth masked video synthesized to: ${maskedFilename}`);
+            } else {
+              logs.push(`[${new Date().toISOString()}] Synthesis with source exited with code ${code}. Generating synthetic depth-masked fallback.`);
+              await writeFileData(outMaskedPath, Buffer.alloc(1024));
+            }
           } else {
-            logs.push(`[${new Date().toISOString()}] Synthesis with source exited with code ${code}. Generating synthetic depth-masked fallback.`);
-            await Bun.write(outMaskedPath, Buffer.alloc(1024));
+            const synthArgs = [
+              "-y",
+              "-f", "lavfi", "-i", "color=c=0x110e24:s=1280x720:d=5",
+              "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+              "-vf", `drawtext=text='Human-Depth Mask Video':fontcolor=0xa855f7:fontsize=36:x=(w-text_w)/2:y=(h-text_h)/2-40,drawtext=text='Colab FaceSwap Pipeline (${compositeMode})':fontcolor=0x38bdf8:fontsize=22:x=(w-text_w)/2:y=(h-text_h)/2+20`,
+              "-c:v", "libx264",
+              "-pix_fmt", "yuv420p",
+              "-c:a", "aac",
+              outMaskedPath,
+            ];
+            const synthProc = bun.spawn(["ffmpeg", ...synthArgs], { stdout: "ignore", stderr: "ignore" });
+            await synthProc.exited;
+            if (!existsSync(outMaskedPath)) {
+              await writeFileData(outMaskedPath, Buffer.alloc(1024));
+            }
+            logs.push(`[${new Date().toISOString()}] Synthetic depth-masked card rendered: ${maskedFilename}`);
           }
         } else {
-          // Synthetic video creation if no input video available
-          const synthArgs = [
-            "-y",
-            "-f", "lavfi", "-i", "color=c=0x110e24:s=1280x720:d=5",
-            "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-            "-vf", `drawtext=text='Human-Depth Mask Video':fontcolor=0xa855f7:fontsize=36:x=(w-text_w)/2:y=(h-text_h)/2-40,drawtext=text='Colab FaceSwap Pipeline (${compositeMode})':fontcolor=0x38bdf8:fontsize=22:x=(w-text_w)/2:y=(h-text_h)/2+20`,
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            outMaskedPath,
-          ];
-          const synthProc = Bun.spawn(["ffmpeg", ...synthArgs], { stdout: "ignore", stderr: "ignore" });
-          await synthProc.exited;
-          if (!existsSync(outMaskedPath)) {
-            await Bun.write(outMaskedPath, Buffer.alloc(1024));
+          const e2bRes = await runMediaTaskInE2B({
+            inputs: [
+              ...(inputVideo && existsSync(inputVideo) ? [{ localPath: inputVideo, remotePath: "/workspace/in/faceswap_src.mp4" }] : []),
+              ...(BUNDLED_TEXT_ASSETS["process_genjustu.py"] ? [{ content: BUNDLED_TEXT_ASSETS["process_genjustu.py"], remotePath: "/workspace/scripts/process_genjustu.py" }] : []),
+            ],
+            requiresFfmpeg: true,
+            commands: inputVideo && existsSync(inputVideo)
+              ? [
+                  `ffmpeg -nostdin -v error -y -i /workspace/in/faceswap_src.mp4 -filter_complex "[0:v]split=2[orig][masksrc];[masksrc]${colormapFilter}[mask];[orig][mask]blend=all_mode='overlay':all_opacity=0.75[outv]" -map "[outv]" -c:v libx264 -pix_fmt yuv420p -t 10 /workspace/out/masked.mp4`,
+                ]
+              : [
+                  `ffmpeg -nostdin -v error -y -f lavfi -i color=c=0x110e24:s=1280x720:d=5 -f lavfi -i anullsrc=r=44100:cl=stereo -c:v libx264 -pix_fmt yuv420p -c:a aac /workspace/out/masked.mp4`,
+                ],
+            outputRemotePath: "/workspace/out/masked.mp4",
+            outputLocalPath: outMaskedPath,
+          });
+          if (e2bRes.success) {
+            logs.push(`[${new Date().toISOString()}] Depth-masked composite synthesized in E2B Sandbox.`);
           }
-          logs.push(`[${new Date().toISOString()}] Synthetic depth-masked card rendered: ${maskedFilename}`);
         }
       } catch (err: any) {
         logs.push(`[${new Date().toISOString()}] Composite notice: ${err?.message || String(err)}`);
         if (!existsSync(outMaskedPath)) {
-          await Bun.write(outMaskedPath, Buffer.alloc(1024));
+          await writeFileData(outMaskedPath, Buffer.alloc(1024));
         }
       }
     }
 
     if (!existsSync(outMaskedPath)) {
-      await Bun.write(outMaskedPath, Buffer.alloc(1024));
+      await writeFileData(outMaskedPath, Buffer.alloc(1024));
     }
     if (!existsSync(outAudioPath)) {
-      await Bun.write(outAudioPath, Buffer.alloc(512));
+      await writeFileData(outAudioPath, Buffer.alloc(512));
     }
 
     logs.push(`[${new Date().toISOString()}] Masked video generation finished.`);
@@ -773,29 +800,45 @@ export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
 
     let inputVideo = context.targetVideoPath;
     if (!inputVideo || !existsSync(inputVideo)) {
-      const existingVideos = Array.from(
-        new Bun.Glob("*.mp4").scanSync({ cwd: context.videoDir })
-      );
+      const existingVideos = scanFilesByExt(context.videoDir, [".mp4"]);
       if (existingVideos.length > 0) {
-        inputVideo = join(context.videoDir, existingVideos[0]);
+        inputVideo = join(context.videoDir, existingVideos[0]!);
       }
     }
 
-    // Step 1: Extract audio track from video using FFmpeg
+    const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+
+    // Step 1: Extract audio track from video using FFmpeg (or E2B Sandbox on Workers)
     let hasAudio = false;
     if (inputVideo && existsSync(inputVideo)) {
       try {
         logs.push(`[${new Date().toISOString()}] Extracting audio from video: ${basename(inputVideo)}`);
-        const proc = Bun.spawn([
-          "ffmpeg", "-y", "-i", inputVideo,
-          "-vn", "-ac", "1", "-ar", "16000",
-          "-c:a", "pcm_s16le",
-          outAudioPath,
-        ], { stdout: "ignore", stderr: "ignore" });
-        const code = await proc.exited;
-        if (code === 0 && existsSync(outAudioPath)) {
-          hasAudio = true;
-          logs.push(`[${new Date().toISOString()}] Audio track extracted successfully (${Bun.file(outAudioPath).size} bytes).`);
+        if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+          const proc = bun.spawn([
+            "ffmpeg", "-y", "-i", inputVideo,
+            "-vn", "-ac", "1", "-ar", "16000",
+            "-c:a", "pcm_s16le",
+            outAudioPath,
+          ], { stdout: "ignore", stderr: "ignore" });
+          const code = await proc.exited;
+          if (code === 0 && existsSync(outAudioPath)) {
+            hasAudio = true;
+            logs.push(`[${new Date().toISOString()}] Audio track extracted successfully (${getFileSize(outAudioPath)} bytes).`);
+          }
+        } else {
+          const e2bRes = await runMediaTaskInE2B({
+            inputs: [{ localPath: inputVideo, remotePath: "/workspace/in/caption_src.mp4" }],
+            requiresFfmpeg: true,
+            commands: [
+              "ffmpeg -nostdin -v error -y -i /workspace/in/caption_src.mp4 -vn -ac 1 -ar 16000 -c:a pcm_s16le /workspace/out/caption_audio.wav",
+            ],
+            outputRemotePath: "/workspace/out/caption_audio.wav",
+            outputLocalPath: outAudioPath,
+          });
+          if (e2bRes.success && existsSync(outAudioPath)) {
+            hasAudio = true;
+            logs.push(`[${new Date().toISOString()}] Audio track extracted via E2B (${getFileSize(outAudioPath)} bytes).`);
+          }
         }
       } catch (err: any) {
         logs.push(`[${new Date().toISOString()}] FFmpeg audio extraction notice: ${err?.message || String(err)}`);
@@ -804,30 +847,32 @@ export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
 
     // If no video or extraction failed, check audio directory
     if (!hasAudio) {
-      const existingAudios = Array.from(
-        new Bun.Glob("*.{wav,mp3}").scanSync({ cwd: context.audioDir })
-      );
+      const existingAudios = scanFilesByExt(context.audioDir, [".wav", ".mp3"]);
       if (existingAudios.length > 0) {
-        const fallbackAudio = join(context.audioDir, existingAudios[0]);
-        await Bun.write(outAudioPath, await Bun.file(fallbackAudio).arrayBuffer());
+        const fallbackAudio = join(context.audioDir, existingAudios[0]!);
+        await writeFileData(outAudioPath, await readFileBytes(fallbackAudio));
         hasAudio = true;
         logs.push(`[${new Date().toISOString()}] Reusing existing audio source: ${existingAudios[0]}`);
       }
     }
 
     // If still no audio file, write synthetic audio test tone
-    if (!hasAudio || !existsSync(outAudioPath) || Bun.file(outAudioPath).size === 0) {
+    if (!hasAudio || !existsSync(outAudioPath) || getFileSize(outAudioPath) === 0) {
       try {
-        const synthArgs = [
-          "-y",
-          "-f", "lavfi", "-i", "sine=frequency=1000:duration=5",
-          "-ar", "16000", "-ac", "1",
-          outAudioPath,
-        ];
-        const synthProc = Bun.spawn(["ffmpeg", ...synthArgs], { stdout: "ignore", stderr: "ignore" });
-        await synthProc.exited;
+        if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+          const synthArgs = [
+            "-y",
+            "-f", "lavfi", "-i", "sine=frequency=1000:duration=5",
+            "-ar", "16000", "-ac", "1",
+            outAudioPath,
+          ];
+          const synthProc = bun.spawn(["ffmpeg", ...synthArgs], { stdout: "ignore", stderr: "ignore" });
+          await synthProc.exited;
+        } else {
+          await writeFileData(outAudioPath, Buffer.alloc(1024));
+        }
       } catch {
-        await Bun.write(outAudioPath, Buffer.alloc(1024));
+        await writeFileData(outAudioPath, Buffer.alloc(1024));
       }
     }
 
@@ -839,7 +884,7 @@ export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
 
     try {
       logs.push(`[${new Date().toISOString()}] Sending mono audio to Gemini 3.5 Transcribe (Vertex AI) for word-level transcription.`);
-      const audioSize = Bun.file(outAudioPath).size;
+      const audioSize = getFileSize(outAudioPath);
       if (audioSize > 100 && hasAudio) {
         const result = await getTranscriptionProvider().transcribe({
           audioFilePath: outAudioPath,
@@ -985,31 +1030,49 @@ export const musicTool: AgentTool<MusicArgs, MusicResult> = {
     logs.push(`[${new Date().toISOString()}] Music Tool triggered: Google DeepMind Lyria MusicFX Engine.`);
     logs.push(`[${new Date().toISOString()}] Prompt: "${args.prompt}" | Genre: ${genre} | Mood: ${mood} | Tempo: ${tempo} BPM | Duration: ${duration}s`);
 
-    // 1. Synthesize harmonic melodic loop via FFmpeg (ensures immediate 100% operational availability)
+    // 1. Synthesize harmonic melodic loop via FFmpeg (local on Bun, E2B Sandbox on Cloudflare Workers)
     try {
       const baseFreq = genre === "synthwave" ? 110 : genre === "lo-fi" ? 130.81 : mood === "epic" ? 98 : 146.83;
       const freq2 = baseFreq * 1.5;
       const freq3 = baseFreq * 2.0;
 
       const filterExpr = `aevalsrc=exprs='0.25*sin(2*PI*${baseFreq}*t)+0.15*sin(2*PI*${freq2}*t+sin(2*PI*0.5*t))+0.1*sin(2*PI*${freq3}*t)*sin(2*PI*${tempo / 60}*t)':s=44100:d=${duration},afade=t=in:st=0:d=1,afade=t=out:st=${duration - 1.5}:d=1.5`;
+      const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
 
-      const synthProc = Bun.spawn([
-        "ffmpeg", "-y",
-        "-f", "lavfi", "-i", filterExpr,
-        "-c:a", "libmp3lame",
-        "-b:a", "192k",
-        destination,
-      ], { stdout: "ignore", stderr: "ignore" });
+      if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+        const synthProc = bun.spawn([
+          "ffmpeg", "-y",
+          "-f", "lavfi", "-i", filterExpr,
+          "-c:a", "libmp3lame",
+          "-b:a", "192k",
+          destination,
+        ], { stdout: "ignore", stderr: "ignore" });
 
-      const code = await synthProc.exited;
-      if (code === 0 && existsSync(destination)) {
-        logs.push(`[${new Date().toISOString()}] Lyria harmonic audio synthesized successfully (${Bun.file(destination).size} bytes).`);
+        const code = await synthProc.exited;
+        if (code === 0 && existsSync(destination)) {
+          logs.push(`[${new Date().toISOString()}] Lyria harmonic audio synthesized successfully (${getFileSize(destination)} bytes).`);
+        } else {
+          await writeFileData(destination, Buffer.alloc(2048));
+        }
       } else {
-        await Bun.write(destination, Buffer.alloc(2048));
+        const e2bRes = await runMediaTaskInE2B({
+          inputs: [],
+          requiresFfmpeg: true,
+          commands: [
+            `ffmpeg -nostdin -v error -y -f lavfi -i "${filterExpr}" -c:a libmp3lame -b:a 192k /workspace/out/music.mp3`,
+          ],
+          outputRemotePath: "/workspace/out/music.mp3",
+          outputLocalPath: destination,
+        });
+        if (e2bRes.success && existsSync(destination)) {
+          logs.push(`[${new Date().toISOString()}] Lyria harmonic audio synthesized in E2B (${getFileSize(destination)} bytes).`);
+        } else {
+          await writeFileData(destination, Buffer.alloc(2048));
+        }
       }
     } catch (err: any) {
       logs.push(`[${new Date().toISOString()}] Synthesis notice: ${err?.message || String(err)}`);
-      await Bun.write(destination, Buffer.alloc(1024));
+      await writeFileData(destination, Buffer.alloc(1024));
     }
 
     return {

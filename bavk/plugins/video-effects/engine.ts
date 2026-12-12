@@ -8,6 +8,7 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { BUNDLED_TEXT_ASSETS } from "../../bundled-assets";
 import {
   getE2BConfig,
   quoteSandboxArg,
@@ -15,11 +16,12 @@ import {
   type E2BStagedFile,
 } from "../e2b-sandbox";
 
-export const ENGINE_DIR = join(import.meta.dir, "engine");
-const FX_SCRIPT = join(ENGINE_DIR, "scripts", "fx.py");
-const WORDS_SCRIPT = join(ENGINE_DIR, "scripts", "words.py");
-const REQUIREMENTS = join(ENGINE_DIR, "requirements.txt");
-const VENV_DIR = join(ENGINE_DIR, ".venv");
+const moduleDir = typeof import.meta.dir === "string" ? import.meta.dir : "";
+export const ENGINE_DIR = moduleDir ? join(moduleDir, "engine") : "/workspace/engine";
+const FX_SCRIPT = moduleDir ? join(ENGINE_DIR, "scripts", "fx.py") : "";
+const WORDS_SCRIPT = moduleDir ? join(ENGINE_DIR, "scripts", "words.py") : "";
+const REQUIREMENTS = moduleDir ? join(ENGINE_DIR, "requirements.txt") : "";
+const VENV_DIR = moduleDir ? join(ENGINE_DIR, ".venv") : "";
 const VENV_PYTHON =
   process.platform === "win32" ? join(VENV_DIR, "Scripts", "python.exe") : join(VENV_DIR, "bin", "python");
 
@@ -65,8 +67,12 @@ export interface ProcessResult {
 }
 
 async function run(cmd: string[], timeoutMs = PROCESS_TIMEOUT_MS): Promise<ProcessResult> {
+  const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+  if (typeof bun?.spawn !== "function") {
+    return { code: -1, stdout: "", stderr: "Local subprocess execution is disabled in Cloudflare Workers." };
+  }
   try {
-    const proc = Bun.spawn(cmd, {
+    const proc = bun.spawn(cmd, {
       cwd: ENGINE_DIR,
       stdout: "pipe",
       stderr: "pipe",
@@ -109,13 +115,14 @@ async function setUpEngine(log: (line: string) => void): Promise<string> {
     if (await hasPackages(override)) return override;
     throw new Error(`VIDEO_EFFECTS_PYTHON (${override}) can't import ${IMPORT_CHECK.replace("import ", "")}.`);
   }
-  if (!Bun.which("ffmpeg") || !Bun.which("ffprobe")) {
+  const bunWhich = (globalThis as { Bun?: { which?: (bin: string) => string | null } }).Bun?.which;
+  if (!bunWhich || !bunWhich("ffmpeg") || !bunWhich("ffprobe")) {
     throw new Error("ffmpeg and ffprobe must be on PATH (Windows: winget install ffmpeg, Mac: brew install ffmpeg).");
   }
   if (await hasPackages(VENV_PYTHON)) return VENV_PYTHON;
 
   log("Setting up the video effects engine (one time, 1 to 3 minutes)...");
-  const uv = Bun.which("uv");
+  const uv = bunWhich("uv");
   const steps: string[][] = [];
   if (uv) {
     // uv can fetch Python 3.12 even when only a newer Python is installed.
@@ -168,7 +175,9 @@ export async function getSpokenWords(videoPath: string): Promise<SpokenWord[]> {
     const result = await runMediaTaskInE2B({
       inputs: [
         { localPath: videoPath, remotePath: "/workspace/in/source.mp4" },
-        { localPath: WORDS_SCRIPT, remotePath: "/workspace/scripts/words.py" },
+        WORDS_SCRIPT && existsSync(WORDS_SCRIPT)
+          ? { localPath: WORDS_SCRIPT, remotePath: "/workspace/scripts/words.py" }
+          : { content: BUNDLED_TEXT_ASSETS["video-effects/engine/scripts/words.py"] ?? "", remotePath: "/workspace/scripts/words.py" },
       ],
       commands: [
         SETUP_SANDBOX_PYTHON,
@@ -214,8 +223,12 @@ export async function renderEffects(
   const staged: E2BStagedFile[] = [
     { localPath: input, remotePath: remoteInput },
     { localPath: planPath, remotePath: remotePlan },
-    { localPath: FX_SCRIPT, remotePath: "/workspace/engine/scripts/fx.py" },
-    { localPath: REQUIREMENTS, remotePath: "/workspace/engine/requirements.txt" },
+    FX_SCRIPT && existsSync(FX_SCRIPT)
+      ? { localPath: FX_SCRIPT, remotePath: "/workspace/engine/scripts/fx.py" }
+      : { content: BUNDLED_TEXT_ASSETS["video-effects/engine/scripts/fx.py"] ?? "", remotePath: "/workspace/engine/scripts/fx.py" },
+    REQUIREMENTS && existsSync(REQUIREMENTS)
+      ? { localPath: REQUIREMENTS, remotePath: "/workspace/engine/requirements.txt" }
+      : { content: BUNDLED_TEXT_ASSETS["video-effects/engine/requirements.txt"] ?? "", remotePath: "/workspace/engine/requirements.txt" },
   ];
 
   const modelsDir = join(ENGINE_DIR, "models");

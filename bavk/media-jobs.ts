@@ -8,7 +8,7 @@
  */
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, extname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import {
   buildMediaStorageKeys,
@@ -26,6 +26,8 @@ import {
   syncCdnMediaToConvex,
   syncMediaJobToConvex,
 } from "./convex-client";
+import { quoteSandboxArg, runMediaTaskInE2B } from "./plugins/e2b-sandbox";
+import { isWorkersRuntime, readFileBytes, writeFileData } from "./runtime-io";
 
 export interface MediaJobRecord {
   jobId: string;
@@ -199,28 +201,32 @@ export async function initDirectUpload({
 
 export async function storeUploadChunk({
   uploadId,
+  ownerId,
   chunkIndex,
   data,
 }: {
   uploadId: string;
+  ownerId?: string;
   chunkIndex: number;
   data: Uint8Array;
 }): Promise<{ uploadId: string; chunkIndex: number; size: number }> {
   const session = chunkSessions.get(uploadId);
-  if (!session) {
+  if (!session || !ownerId || session.ownerId !== ownerId) {
     throw new Error(`Upload session not found: ${uploadId}`);
   }
   const chunkPath = join(session.tempDir, `chunk_${String(chunkIndex).padStart(6, "0")}`);
-  await Bun.write(chunkPath, data);
+  await writeFileData(chunkPath, data);
   session.chunksReceived.add(chunkIndex);
   return { uploadId, chunkIndex, size: data.byteLength };
 }
 
 export async function completeChunkedUpload({
   uploadId,
+  ownerId,
   totalChunks,
 }: {
   uploadId: string;
+  ownerId?: string;
   totalChunks: number;
 }): Promise<{
   objectKey: string;
@@ -233,7 +239,7 @@ export async function completeChunkedUpload({
   savedToConvex: boolean;
 }> {
   const session = chunkSessions.get(uploadId);
-  if (!session) {
+  if (!session || !ownerId || session.ownerId !== ownerId) {
     throw new Error(`Upload session not found: ${uploadId}`);
   }
 
@@ -244,7 +250,7 @@ export async function completeChunkedUpload({
     if (!existsSync(chunkPath)) {
       throw new Error(`Missing chunk ${i} of ${totalChunks} for upload ${uploadId}`);
     }
-    const bytes = new Uint8Array(await Bun.file(chunkPath).arrayBuffer());
+    const bytes = await readFileBytes(chunkPath);
     parts.push(bytes);
     totalSize += bytes.byteLength;
   }
@@ -292,6 +298,18 @@ export async function completeChunkedUpload({
   };
 }
 
+function scopedOriginalKey(keys: ReturnType<typeof buildMediaStorageKeys>, supplied?: string) {
+  if (!supplied) return keys.originalKey;
+  const legacyPrefix = keys.projectPrefix.replace(/^users\/[^/]+\//, "");
+  const inProject = [keys.projectPrefix, legacyPrefix].some((prefix) => supplied.startsWith(prefix + "/"));
+  // Reject path normalization before resolving a local path or a CDN URL.
+  if (!inProject || supplied.includes("\\") || supplied.includes("%") ||
+      supplied.split("/").some((part) => !part || part === "." || part === "..")) {
+    throw new Error("The original file does not belong to this project.");
+  }
+  return supplied;
+}
+
 export async function registerUploadedMediaToConvex(params: {
   ownerId?: string;
   ownerEmail?: string;
@@ -317,7 +335,7 @@ export async function registerUploadedMediaToConvex(params: {
     mediaId: params.mediaId,
     filename: params.filename,
   });
-  const storageKey = params.objectKey || keys.originalKey;
+  const storageKey = scopedOriginalKey(keys, params.objectKey);
   const cdnUrl = params.cdnUrl || params.originalUrl || storage.getCdnUrl(storageKey);
   const storageProvider = params.storageProvider || storage.name;
 
@@ -350,19 +368,42 @@ export async function registerUploadedMediaToConvex(params: {
 }
 
 async function runFfmpeg(args: string[]): Promise<{ ok: boolean; stderr: string }> {
-  try {
-    const proc = Bun.spawn(["ffmpeg", ...args], {
-      stdout: "ignore",
-      stderr: "pipe",
-    });
-    const [stderr, code] = await Promise.all([
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return { ok: code === 0, stderr };
-  } catch (err: any) {
-    return { ok: false, stderr: err?.message || String(err) };
+  const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+  if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+    try {
+      const proc = bun.spawn(["ffmpeg", ...args], {
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [stderr, code] = await Promise.all([
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { ok: code === 0, stderr };
+    } catch (err: any) {
+      return { ok: false, stderr: err?.message || String(err) };
+    }
   }
+
+  // Workers runtime: translate `-i <input> ... <output>` to E2B sandbox execution.
+  const inputs: Array<{ localPath: string; remotePath: string }> = [];
+  const outputLocalPath = args.at(-1)!;
+  const remoteOutput = "/workspace/out/media_job_out" + (extname(outputLocalPath) || ".mp4");
+  const remoteArgs = args.map((arg, index) => {
+    if (index === args.length - 1) return remoteOutput;
+    if (args[index - 1] !== "-i") return arg;
+    const remotePath = "/workspace/in/input_" + inputs.length + (extname(arg) || ".mp4");
+    inputs.push({ localPath: arg, remotePath });
+    return remotePath;
+  });
+  const e2bRes = await runMediaTaskInE2B({
+    inputs,
+    requiresFfmpeg: true,
+    commands: ["ffmpeg -nostdin -v error -y " + remoteArgs.map(quoteSandboxArg).join(" ")],
+    outputRemotePath: remoteOutput,
+    outputLocalPath,
+  });
+  return { ok: e2bRes.success, stderr: e2bRes.stderr || e2bRes.error || "" };
 }
 
 /**
@@ -379,6 +420,7 @@ export function startMediaProcessingJob({
   previewHeightHint,
   language = "auto",
   autoTranscribe = true,
+  onBackgroundPromise,
 }: {
   ownerId?: string;
   projectId: string;
@@ -388,10 +430,11 @@ export function startMediaProcessingJob({
   previewHeightHint?: number;
   language?: string;
   autoTranscribe?: boolean;
+  onBackgroundPromise?: (promise: Promise<unknown>) => void;
 }): MediaJobRecord {
   const storage = getStorageProvider();
   const keys = buildMediaStorageKeys({ userId: ownerId, projectId, mediaId, filename });
-  const originalKey = objectKey || keys.originalKey;
+  const originalKey = scopedOriginalKey(keys, objectKey);
   const proxyResolution: "360p" | "480p" =
     previewHeightHint && previewHeightHint <= 380 ? "360p" : "480p";
   const proxyKey =
@@ -438,7 +481,10 @@ export function startMediaProcessingJob({
     mediaJobId: jobId,
   });
 
-  void executeMediaPipeline(job, storage, language, autoTranscribe);
+  const jobPromise = executeMediaPipeline(job, storage, language, autoTranscribe);
+  if (onBackgroundPromise) {
+    onBackgroundPromise(jobPromise);
+  }
   return job;
 }
 
@@ -628,7 +674,7 @@ export async function ensure720pProxy({
     const localOriginal = join(workDir, basename(filename) || "original.mp4");
     const local720 = join(workDir, "proxy_720p.mp4");
     await storage.getObjectToFile({
-      key: objectKey || keys.originalKey,
+      key: scopedOriginalKey(keys, objectKey),
       destPath: localOriginal,
     });
     const res = await runFfmpeg([

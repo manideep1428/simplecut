@@ -6,6 +6,8 @@ import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
+import { BUNDLED_PLUGIN_SKILLS } from "../../bundled-assets";
+import { getFileSize } from "../../runtime-io";
 import { definePlugin } from "../../agent-plugins";
 import type { AgentTool, WorkflowContext } from "../../gemini-agent-workflow";
 import {
@@ -260,7 +262,7 @@ export const videoEffectsTool: AgentTool<VideoEffectsArgs, VideoEffectsResult> =
     if (result.code !== 0 || !existsSync(output)) {
       return fail("engine_error", `Rendering failed (exit code ${result.code}): ${tail(result.stderr || result.stdout)}`, plan);
     }
-    log(`Rendered ${videoFilename} (${Bun.file(output).size} bytes).`);
+    log(`Rendered ${videoFilename} (${getFileSize(output)} bytes).`);
 
     return {
       success: true,
@@ -276,10 +278,13 @@ export const videoEffectsTool: AgentTool<VideoEffectsArgs, VideoEffectsResult> =
   },
 };
 
+const localSkillsDir = typeof import.meta.dir === "string" ? join(import.meta.dir, "skills") : "";
+
 export default definePlugin({
   name: "video-effects",
   version: "1.0.0",
   description: "42 face-tracking video effects (claude-video-effects by Vibha Ramprakash, MIT) as a Gemini tool and skill.",
   tools: [videoEffectsTool],
-  skillsDir: join(import.meta.dir, "skills"),
+  ...(localSkillsDir && existsSync(localSkillsDir) ? { skillsDir: localSkillsDir } : {}),
+  bundledSkills: BUNDLED_PLUGIN_SKILLS["video-effects"],
 });

@@ -13,6 +13,7 @@ import { mkdir, rename, rm } from "node:fs/promises";
 import { basename, dirname, posix } from "node:path";
 import { randomUUID } from "node:crypto";
 import { CommandExitError, Sandbox, type SandboxOpts } from "e2b";
+import { writeFileData } from "../../runtime-io";
 
 export const DEFAULT_E2B_TEMPLATE = "simplecut-media";
 /** Keep sandboxes idle up to 1 hour (Hobby limit & per-activity renewal window). */
@@ -614,7 +615,7 @@ async function executeSingleSandboxAttempt({
       downloads.push({ temporaryPath, localPath: out.localPath });
       await mkdir(dirname(out.localPath), { recursive: true });
       const bytes = sandbox.files.readStream
-        ? await Bun.write(
+        ? await writeFileData(
             temporaryPath,
             new Response(
               await sandbox.files.readStream(out.remotePath, {
@@ -623,7 +624,7 @@ async function executeSingleSandboxAttempt({
               })
             )
           )
-        : await Bun.write(
+        : await writeFileData(
             temporaryPath,
             await sandbox.files.read(out.remotePath, {
               format: "bytes",

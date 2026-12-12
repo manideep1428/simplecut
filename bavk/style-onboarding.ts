@@ -31,6 +31,8 @@ import {
 } from "./gemini-studio";
 import { getGoogleGenAiClient, getServiceAccountPath } from "./gemini-veo-client";
 import { getStorageProvider, sanitizeStorageSegment } from "./storage/provider";
+import { runMediaTaskInE2B } from "./plugins/e2b-sandbox";
+import { isWorkersRuntime, scheduleBackgroundTask } from "./runtime-io";
 
 export const MAX_ONBOARDING_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB per video
 export const MIN_ONBOARDING_VIDEOS = 3;
@@ -133,6 +135,8 @@ interface ChunkUploadSession {
   cdnUrl: string;
   dir: string;
   receivedBytes: number;
+  chunkSizes: Map<number, number>;
+  completion?: ReturnType<typeof finishUpload>;
   createdAt: number;
 }
 
@@ -534,23 +538,48 @@ export function parseGeneratedStyleJson({
 
 async function runFfprobe(filePath: string): Promise<Partial<ProbedVideoSpec>> {
   try {
-    const proc = Bun.spawn(
-      [
-        "ffprobe",
-        "-v",
-        "quiet",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        filePath,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const [stdoutText, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      proc.exited,
-    ]);
+    let stdoutText = "";
+    let exitCode = -1;
+    const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+    if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+      const proc = bun.spawn(
+        [
+          "ffprobe",
+          "-v",
+          "quiet",
+          "-print_format",
+          "json",
+          "-show_format",
+          "-show_streams",
+          filePath,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [out, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        proc.exited,
+      ]);
+      stdoutText = out;
+      exitCode = code;
+    } else {
+      const remoteInput = "/workspace/in/probe" + (extname(filePath) || ".mp4");
+      const remoteJson = "/workspace/out/probe.json";
+      const localJson = `${filePath}.probe.json`;
+      const res = await runMediaTaskInE2B({
+        inputs: [{ localPath: filePath, remotePath: remoteInput }],
+        requiresFfmpeg: true,
+        commands: [
+          `ffprobe -v quiet -print_format json -show_format -show_streams '${remoteInput}' > ${remoteJson}`,
+        ],
+        outputRemotePath: remoteJson,
+        outputLocalPath: localJson,
+      });
+      if (res.success && existsSync(localJson)) {
+        stdoutText = readFileSync(localJson, "utf8");
+        exitCode = 0;
+        rmSync(localJson, { force: true });
+      }
+    }
     if (exitCode !== 0 || !stdoutText.trim()) return {};
     const data = JSON.parse(stdoutText) as {
       format?: { duration?: string };
@@ -596,36 +625,52 @@ async function transcodeAnalysisProxy(
   outputPath: string,
 ): Promise<boolean> {
   try {
-    const proc = Bun.spawn(
-      [
-        "ffmpeg",
-        "-y",
-        "-i",
-        inputPath,
-        "-vf",
-        "scale='min(640,iw)':-2",
-        "-r",
-        "2",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "veryfast",
-        "-crf",
-        "31",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "48k",
-        "-ac",
-        "1",
-        "-movflags",
-        "+faststart",
-        outputPath,
+    const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
+    if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
+      const proc = bun.spawn(
+        [
+          "ffmpeg",
+          "-y",
+          "-i",
+          inputPath,
+          "-vf",
+          "scale='min(640,iw)':-2",
+          "-r",
+          "2",
+          "-c:v",
+          "libx264",
+          "-preset",
+          "veryfast",
+          "-crf",
+          "31",
+          "-c:a",
+          "aac",
+          "-b:a",
+          "48k",
+          "-ac",
+          "1",
+          "-movflags",
+          "+faststart",
+          outputPath,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const exitCode = await proc.exited;
+      return exitCode === 0 && existsSync(outputPath);
+    }
+
+    const remoteInput = "/workspace/in/style_src" + (extname(inputPath) || ".mp4");
+    const remoteOutput = "/workspace/out/style_proxy.mp4";
+    const e2bRes = await runMediaTaskInE2B({
+      inputs: [{ localPath: inputPath, remotePath: remoteInput }],
+      requiresFfmpeg: true,
+      commands: [
+        `ffmpeg -nostdin -v error -y -i '${remoteInput}' -vf "scale='min(640,iw)':-2" -r 2 -c:v libx264 -preset veryfast -crf 31 -c:a aac -b:a 48k -ac 1 -movflags +faststart ${remoteOutput}`,
       ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const exitCode = await proc.exited;
-    return exitCode === 0 && existsSync(outputPath);
+      outputRemotePath: remoteOutput,
+      outputLocalPath: outputPath,
+    });
+    return e2bRes.success && existsSync(outputPath);
   } catch {
     return false;
   }
@@ -1419,6 +1464,7 @@ onboardingRoutes.post("/onboarding/upload-init", async (c) => {
     cdnUrl,
     dir,
     receivedBytes: 0,
+    chunkSizes: new Map(),
     createdAt: Date.now(),
   });
 
@@ -1445,7 +1491,7 @@ onboardingRoutes.put("/onboarding/upload-chunk", async (c) => {
 
   const uploadId = c.req.query("uploadId")?.trim() || "";
   const indexRaw = c.req.query("index")?.trim() || "";
-  const index = Number.parseInt(indexRaw, 10);
+  const index = /^\d+$/.test(indexRaw) ? Number(indexRaw) : NaN;
 
   const session = uploadSessions.get(uploadId);
   if (!session) {
@@ -1462,16 +1508,21 @@ onboardingRoutes.put("/onboarding/upload-chunk", async (c) => {
   if (buffer.byteLength <= 0) {
     return c.json({ ok: false, error: "Empty upload chunk." }, 400);
   }
-  if (session.receivedBytes + buffer.byteLength > MAX_ONBOARDING_VIDEO_BYTES + 1024 * 1024) {
+  if (uploadSessions.get(uploadId) !== session || session.completion) {
+    return c.json({ ok: false, error: "Upload session closed." }, 409);
+  }
+  const nextSize = session.receivedBytes - (session.chunkSizes.get(index) ?? 0) + buffer.byteLength;
+  if (nextSize > session.fileSize) {
     return c.json(
-      { ok: false, error: "Uploaded file exceeds the 100 MB limit." },
+      { ok: false, error: "Chunks exceed the declared file size." },
       400,
     );
   }
 
   const chunkPath = join(session.dir, `chunk_${String(index).padStart(6, "0")}.bin`);
   writeFileSync(chunkPath, buffer);
-  session.receivedBytes += buffer.byteLength;
+  session.chunkSizes.set(index, buffer.byteLength);
+  session.receivedBytes = nextSize;
 
   return c.json({ ok: true, index, receivedBytes: buffer.byteLength });
 });
@@ -1496,81 +1547,76 @@ onboardingRoutes.post("/onboarding/upload-complete", async (c) => {
     return c.json({ ok: false, error: "Forbidden." }, 403);
   }
 
-  uploadSessions.delete(session.uploadId);
-
+  if (session.receivedBytes !== session.fileSize ||
+      [...session.chunkSizes.keys()].some((index) => index >= session.chunkSizes.size)) {
+    return c.json({ ok: false, error: "Upload is incomplete. Retry missing chunks." }, 400);
+  }
+  // Keep a successful receipt until expiry so lost responses and concurrent
+  // completion requests return the same stored object.
+  const completion = session.completion ??= finishUpload(session, parsed.data.durationSeconds);
   try {
-    const chunkFiles = readdirSync(session.dir)
-      .filter((name) => name.startsWith("chunk_"))
-      .sort();
-    if (chunkFiles.length === 0) {
-      return c.json({ ok: false, error: "No uploaded chunks found." }, 400);
-    }
-
-    const mergedPath = join(
-      session.dir,
-      sanitizeStorageSegment(session.filename) || "reference.mp4",
-    );
-    const fd = openSync(mergedPath, "w");
-    try {
-      for (const file of chunkFiles) {
-        const chunkBytes = readFileSync(join(session.dir, file));
-        writeSync(fd, chunkBytes);
-      }
-    } finally {
-      closeSync(fd);
-    }
-
-    const actualSize = statSync(mergedPath).size;
-    if (actualSize <= 0 || actualSize > MAX_ONBOARDING_VIDEO_BYTES) {
-      return c.json(
-        {
-          ok: false,
-          error: `"${session.filename}" final size (${(actualSize / (1024 * 1024)).toFixed(1)} MB) is outside the 1-byte to 100 MB limit.`,
-        },
-        400,
-      );
-    }
-
-    const probed = await runFfprobe(mergedPath);
-    const storage = getStorageProvider();
-    const putMeta = await withTransientRetry({
-      label: `storage.putObject(${session.filename})`,
-      maxAttempts: 3,
-      baseDelayMs: 600,
-      fn: () =>
-        storage.putObject({
-          key: session.objectKey,
-          filePath: mergedPath,
-          contentType: session.mimeType,
-        }),
-    });
-
-    return c.json({
-      ok: true,
-      storageProvider: storage.name,
-      storageKey: putMeta.key,
-      cdnUrl: putMeta.cdnUrl,
-      fileName: session.filename,
-      mimeType: session.mimeType,
-      sizeBytes: actualSize,
-      durationSeconds: probed.durationSeconds ?? parsed.data.durationSeconds,
-      width: probed.width,
-      height: probed.height,
-    });
+    return c.json(await completion);
   } catch (err) {
-    const message = toHumanStyleError(
-      err,
-      `Could not finish saving "${session.filename}". Please retry this clip.`,
-    );
-    return c.json({ ok: false, error: message }, 500);
-  } finally {
-    try {
-      rmSync(session.dir, { recursive: true, force: true });
-    } catch {
-      // Ignore temp cleanup failure
-    }
+    if (session.completion === completion) session.completion = undefined;
+    return c.json({ ok: false, error: toHumanStyleError(err, "Could not finish saving this clip.") }, 500);
   }
 });
+
+async function finishUpload(session: ChunkUploadSession, durationSeconds?: number) {
+  const chunkFiles = [...session.chunkSizes.keys()].sort((a, b) => a - b)
+    .map((index) => `chunk_${String(index).padStart(6, "0")}.bin`);
+  const mergedPath = join(
+    session.dir,
+    "merged_" + sanitizeStorageSegment(session.filename),
+  );
+  const fd = openSync(mergedPath, "w");
+  try {
+    for (const file of chunkFiles) {
+      const chunkBytes = readFileSync(join(session.dir, file));
+      writeSync(fd, chunkBytes);
+    }
+  } finally {
+    closeSync(fd);
+  }
+
+  const actualSize = statSync(mergedPath).size;
+  if (actualSize !== session.fileSize) {
+    throw new Error("Assembled upload size differs from the declared size.");
+  }
+
+  const probed = await runFfprobe(mergedPath);
+  const storage = getStorageProvider();
+  const putMeta = await withTransientRetry({
+    label: `storage.putObject(${session.filename})`,
+    maxAttempts: 3,
+    baseDelayMs: 600,
+    fn: () =>
+      storage.putObject({
+        key: session.objectKey,
+        filePath: mergedPath,
+        contentType: session.mimeType,
+      }),
+  });
+
+  const receipt = {
+    ok: true,
+    storageProvider: storage.name,
+    storageKey: putMeta.key,
+    cdnUrl: putMeta.cdnUrl,
+    fileName: session.filename,
+    mimeType: session.mimeType,
+    sizeBytes: actualSize,
+    durationSeconds: probed.durationSeconds ?? durationSeconds,
+    width: probed.width,
+    height: probed.height,
+  };
+  try {
+    rmSync(session.dir, { recursive: true, force: true });
+  } catch {
+    // The upload is already committed. Expiry will retry removing temporary files.
+  }
+  return receipt;
+}
 
 onboardingRoutes.post("/onboarding/analyze-style", async (c) => {
   const userCtx = getRequestUserContext(c);
@@ -1712,7 +1758,7 @@ onboardingRoutes.post("/onboarding/jobs/start", async (c) => {
   styleLearningJobs.set(jobId, record);
 
   const authToken = userCtx.authToken;
-  void (async () => {
+  const styleTask = (async () => {
     record.status = "running";
     record.updatedAt = Date.now();
     await convexUpdateStyleLearningJob(authToken, {
@@ -1803,6 +1849,7 @@ onboardingRoutes.post("/onboarding/jobs/start", async (c) => {
     }
   })();
 
+  scheduleBackgroundTask(c, styleTask);
   return c.json({ ok: true, job: record }, 202);
 });
 

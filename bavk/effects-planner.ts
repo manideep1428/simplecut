@@ -1,4 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { extname } from "node:path";
+import { quoteSandboxArg, runMediaTaskInE2B } from "./plugins/e2b-sandbox";
+import { isWorkersRuntime } from "./runtime-io";
 
 export interface EffectParamSpec {
 	key: string;
@@ -430,4 +433,33 @@ export function runFfmpeg(
 	}
 	args.push("-c:v", "libx264", "-crf", "18", "-c:a", "copy", outputPath);
 	return spawn("ffmpeg", args);
+}
+
+export async function renderFfmpegWithFallback(
+	inputPath: string,
+	outputPath: string,
+	filters: string[],
+): Promise<number> {
+	if (isWorkersRuntime() || process.env.MEDIA_EDIT_MODE === "e2b") {
+		const ext = extname(inputPath) || ".mp4";
+		const remoteInput = `/workspace/in/effect_input${ext}`;
+		const remoteOutput = `/workspace/out/effect_output.mp4`;
+		const vfPart = filters.length > 0 ? `-vf ${quoteSandboxArg(filters.join(","))} ` : "";
+		const res = await runMediaTaskInE2B({
+			inputs: [{ localPath: inputPath, remotePath: remoteInput }],
+			requiresFfmpeg: true,
+			commands: [
+				`ffmpeg -nostdin -v error -y -i ${remoteInput} ${vfPart}-c:v libx264 -crf 18 -c:a copy ${remoteOutput}`,
+			],
+			outputRemotePath: remoteOutput,
+			outputLocalPath: outputPath,
+		});
+		return res.success ? 0 : 1;
+	}
+
+	return new Promise<number>((resolve, reject) => {
+		const proc = runFfmpeg(inputPath, outputPath, filters);
+		proc.on("error", reject);
+		proc.on("close", (code) => resolve(code ?? 1));
+	});
 }

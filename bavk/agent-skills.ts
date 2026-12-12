@@ -22,6 +22,8 @@
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { parseBunYamlIfAvailable } from "./runtime-io";
+import type { BundledSkillSource } from "./bundled-assets";
 
 export type SkillSource = "project" | `plugin:${string}`;
 
@@ -88,6 +90,21 @@ export function loadSkillsFromDir(dir: string, source: SkillSource): AgentSkill[
   return loaded;
 }
 
+export function loadBundledSkills(
+  entries: BundledSkillSource[],
+  source: SkillSource
+): AgentSkill[] {
+  const loaded: AgentSkill[] = [];
+  for (const entry of entries) {
+    const skill = parseSkillContent(entry.raw, entry.location, entry.name, source);
+    if (skill) {
+      registerSkill(skill);
+      loaded.push(skill);
+    }
+  }
+  return loaded;
+}
+
 /**
  * Parses one SKILL.md. Validation is lenient, as the Agent Skills guide recommends:
  * cosmetic problems log a warning, while a missing description or unreadable frontmatter skips the skill.
@@ -101,7 +118,15 @@ export function parseSkillFile(location: string, source: SkillSource): AgentSkil
     console.warn(`[AgentSkills] Skipping ${location}: ${err?.message || String(err)}`);
     return null;
   }
+  return parseSkillContent(raw, location, dirName, source);
+}
 
+export function parseSkillContent(
+  raw: string,
+  location: string,
+  dirName: string,
+  source: SkillSource
+): AgentSkill | null {
   const parts = splitFrontmatter(raw);
   const data = parts ? parseFrontmatter(parts.yaml) : null;
   if (!parts || !data) {
@@ -176,22 +201,42 @@ function splitFrontmatter(raw: string): { yaml: string; body: string } | null {
 }
 
 function parseFrontmatter(yaml: string): Record<string, unknown> | null {
-  try {
-    const parsed = Bun.YAML.parse(yaml);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // Fall through. Skills written for other agents often contain unquoted values with ": " in them.
+  const parsed = parseBunYamlIfAvailable(yaml);
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    return parsed as Record<string, unknown>;
   }
 
-  // Lenient fallback: read top-level `key: value` lines as plain strings.
+  // Lenient YAML parser (handles nested 2-space blocks such as metadata.triggers on Workers without Bun.YAML).
   const result: Record<string, unknown> = {};
+  let currentNestedKey: string | null = null;
   for (const line of yaml.split(/\r?\n/)) {
-    const match = /^([A-Za-z0-9_-]+):[ \t]*(.+)$/.exec(line);
-    const key = match?.[1];
-    const value = match?.[2];
-    if (key && value) result[key] = value.trim().replace(/^(["'])(.*)\1$/, "$2");
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const nested = /^[ \t]{2,}([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line);
+    if (nested && currentNestedKey) {
+      const subKey = nested[1];
+      const subVal = (nested[2] ?? "").trim().replace(/^(["'])(.*)\1$/, "$2");
+      const container = result[currentNestedKey];
+      if (subKey && container && typeof container === "object" && !Array.isArray(container)) {
+        (container as Record<string, unknown>)[subKey] = subVal;
+      }
+      continue;
+    }
+
+    const top = /^([A-Za-z0-9_-]+):[ \t]*(.*)$/.exec(line);
+    if (!top) {
+      currentNestedKey = null;
+      continue;
+    }
+    const key = top[1];
+    const value = (top[2] ?? "").trim();
+    if (!key) continue;
+    if (!value) {
+      result[key] = {};
+      currentNestedKey = key;
+    } else {
+      result[key] = value.replace(/^(["'])(.*)\1$/, "$2");
+      currentNestedKey = null;
+    }
   }
   return Object.keys(result).length > 0 ? result : null;
 }

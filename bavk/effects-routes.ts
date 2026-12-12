@@ -1,21 +1,22 @@
 import { Hono } from "hono";
 import { basename, join } from "node:path";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
 	SERVER_EFFECT_SPECS,
 	planEffects,
-	runFfmpeg,
+	renderFfmpegWithFallback,
 	type TimelineEffectRecord,
 } from "./effects-planner";
 import { getGoogleGenAiClient } from "./gemini-veo-client";
+import { ensureDir, getUploadRoot } from "./runtime-io";
 
 export const effectsRoutes = new Hono();
 
-const UPLOAD_ROOT = join(process.cwd(), "uploads");
-const VIDEO_DIR = join(UPLOAD_ROOT, "video");
-if (!existsSync(VIDEO_DIR)) {
-	mkdirSync(VIDEO_DIR, { recursive: true });
+function getEffectsVideoDir(): string {
+	const dir = join(getUploadRoot(), "video");
+	ensureDir(dir);
+	return dir;
 }
 
 export type EffectTargetMode =
@@ -395,7 +396,8 @@ effectsRoutes.post("/effects/render", async (c) => {
 		if (!safeFilename) {
 			return c.json({ error: "filename is required." }, 400);
 		}
-		const inputPath = join(VIDEO_DIR, safeFilename);
+		const videoDir = getEffectsVideoDir();
+		const inputPath = join(videoDir, safeFilename);
 		if (!existsSync(inputPath)) {
 			return c.json({ error: `Video not found: ${safeFilename}` }, 404);
 		}
@@ -404,13 +406,9 @@ effectsRoutes.post("/effects/render", async (c) => {
 		const { ffmpegFilters, shaderPasses } = planEffects({ effects });
 
 		const outputName = `fx_${randomUUID().slice(0, 8)}_${safeFilename}`;
-		const outputPath = join(VIDEO_DIR, outputName);
+		const outputPath = join(videoDir, outputName);
 
-		const exitCode = await new Promise<number>((resolve, reject) => {
-			const proc = runFfmpeg(inputPath, outputPath, ffmpegFilters);
-			proc.on("error", reject);
-			proc.on("close", (code) => resolve(code ?? 1));
-		});
+		const exitCode = await renderFfmpegWithFallback(inputPath, outputPath, ffmpegFilters);
 
 		if (exitCode !== 0 || !existsSync(outputPath)) {
 			return c.json({ error: `FFmpeg exited with code ${exitCode}` }, 500);

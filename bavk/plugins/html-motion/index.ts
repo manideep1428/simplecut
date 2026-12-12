@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
+import { BUNDLED_PLUGIN_SKILLS } from "../../bundled-assets";
 import { definePlugin } from "../../agent-plugins";
 import { soundEffectsTool, type AgentTool } from "../../gemini-agent-workflow";
 import { htmlMotionRecipe, listHtmlMotionTemplates } from "./renderer";
@@ -149,10 +151,13 @@ export const studioLayersTool: AgentTool = {
   },
 };
 
+const localSkillsDir = typeof import.meta.dir === "string" ? join(import.meta.dir, "skills") : "";
+
 export default definePlugin({
   name: "html-motion",
   version: "1.0.0",
   description: "Creates timed Studio compositions from native elements and transparent HTML animation layers.",
   tools: [studioLayersTool],
-  skillsDir: join(import.meta.dir, "skills"),
+  ...(localSkillsDir && existsSync(localSkillsDir) ? { skillsDir: localSkillsDir } : {}),
+  bundledSkills: BUNDLED_PLUGIN_SKILLS["html-motion"],
 });
