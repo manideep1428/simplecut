@@ -244,7 +244,7 @@ const ModelTurn = memo(function ModelTurn({
 					</div>
 				)}
 				{message.edit && <GeminiEditCard message={message} />}
-				{isActive && message.liveProgress && !message.transform && (
+				{isActive && message.liveProgress && (
 					<div className="rounded-xl border border-border bg-card p-3.5 text-xs">
 						<div className="flex items-center justify-between gap-2">
 							<div className="flex min-w-0 items-center gap-2 font-medium text-foreground">
@@ -310,7 +310,7 @@ const ModelTurn = memo(function ModelTurn({
 						)}
 						<div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
 							<span>
-								Running on server — keeps going even if you close this tab
+								Live · continues in background if you disconnect
 							</span>
 							<Button
 								type="button"

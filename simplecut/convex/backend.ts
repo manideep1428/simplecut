@@ -1,5 +1,6 @@
 import { v } from "convex/values";
-import { mutation, query } from "./_generated/server";
+import { requireAuthenticatedUser } from "./auth";
+import { mutation, query, type QueryCtx } from "./_generated/server";
 
 export const health = query({
   args: {},
@@ -28,19 +29,47 @@ export const health = query({
   },
 });
 
+async function projectOwner(ctx: QueryCtx, projectId: string) {
+  const project = await ctx.db.query("projects")
+    .withIndex("by_projectId", (q) => q.eq("projectId", projectId)).unique();
+  return project?.ownerId;
+}
+
+async function requireMediaOwner(ctx: QueryCtx, projectId?: string) {
+  const user = await requireAuthenticatedUser(ctx);
+  if (projectId && await projectOwner(ctx, projectId) !== user.userId) {
+    throw new Error("Project not found.");
+  }
+  return user;
+}
+
+const editWorker = v.optional(v.object({ jobId: v.string(), workerKey: v.string() }));
+
+async function editWorkerOwner(ctx: QueryCtx, projectId: string | undefined, worker: { jobId: string; workerKey: string }) {
+  const job = await ctx.db.query("editJobs").withIndex("by_jobId", q => q.eq("jobId", worker.jobId)).unique();
+  if (!projectId || !job || job.workerKey !== worker.workerKey || job.status !== "running" ||
+      job.projectId !== projectId || await projectOwner(ctx, projectId) !== job.ownerId) {
+    throw new Error("Invalid project worker.");
+  }
+  return { userId: job.ownerId, email: undefined };
+}
+
+async function ownsRow(ctx: QueryCtx, row: { ownerId?: string; projectId?: string }, userId: string) {
+  // Older media rows inherit ownership only from a project with a verified owner.
+  return (row.ownerId ?? (row.projectId && await projectOwner(ctx, row.projectId))) === userId;
+}
+
 export const getProjectOwner = query({
   args: { projectId: v.string() },
   handler: async (ctx, { projectId }) => {
-    const project = await ctx.db
-      .query("projects")
-      .withIndex("by_projectId", (q) => q.eq("projectId", projectId))
-      .unique();
-    return project?.ownerId ?? null;
+    const { userId } = await requireAuthenticatedUser(ctx);
+    return await projectOwner(ctx, projectId) === userId ? userId : null;
   },
 });
 
 export const upsertMediaRecord = mutation({
   args: {
+    editWorker,
     recordId: v.string(),
     ownerId: v.optional(v.string()),
     ownerEmail: v.optional(v.string()),
@@ -67,26 +96,9 @@ export const upsertMediaRecord = mutation({
     createdAt: v.string(),
     updatedAt: v.string(),
   },
-  handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    let ownerId = args.ownerId ?? identity?.subject;
-    const ownerEmail = args.ownerEmail ?? identity?.email;
-
-    if (!ownerId && args.projectId) {
-      const project = await ctx.db
-        .query("projects")
-        .withIndex("by_projectId", (q) => q.eq("projectId", args.projectId!))
-        .unique();
-      if (project?.ownerId) {
-        ownerId = project.ownerId;
-      }
-    }
-
-    const payload = {
-      ...args,
-      ...(ownerId ? { ownerId } : {}),
-      ...(ownerEmail ? { ownerEmail } : {}),
-    };
+  handler: async (ctx, { editWorker, ...args }) => {
+    const user = editWorker ? await editWorkerOwner(ctx, args.projectId, editWorker) : await requireMediaOwner(ctx, args.projectId);
+    const payload = { ...args, ownerId: user.userId, ownerEmail: user.email };
 
     let existing = await ctx.db
       .query("backendMedia")
@@ -104,6 +116,7 @@ export const upsertMediaRecord = mutation({
     }
 
     if (existing) {
+      if (!(await ownsRow(ctx, existing, user.userId))) throw new Error("Record not found.");
       await ctx.db.patch(existing._id, payload);
       return existing._id;
     }
@@ -117,9 +130,8 @@ export const getMediaByProjectAndMediaId = query({
     mediaId: v.string(),
     ownerId: v.optional(v.string()),
   },
-  handler: async (ctx, { projectId, mediaId, ownerId }) => {
-    const identity = await ctx.auth.getUserIdentity();
-    const resolvedOwner = identity?.subject ?? ownerId;
+  handler: async (ctx, { projectId, mediaId }) => {
+    const { userId } = await requireAuthenticatedUser(ctx);
     const match = await ctx.db
       .query("backendMedia")
       .withIndex("by_project_media", (q) =>
@@ -128,7 +140,7 @@ export const getMediaByProjectAndMediaId = query({
       .order("desc")
       .first();
     if (!match) return null;
-    if (resolvedOwner && match.ownerId && match.ownerId !== resolvedOwner) {
+    if (!(await ownsRow(ctx, match, userId))) {
       return null;
     }
     return match;
@@ -137,12 +149,12 @@ export const getMediaByProjectAndMediaId = query({
 
 export const listMediaRecords = query({
   args: {
+    editWorker,
     projectId: v.optional(v.string()),
     ownerId: v.optional(v.string()),
   },
-  handler: async (ctx, { projectId, ownerId }) => {
-    const identity = await ctx.auth.getUserIdentity();
-    const resolvedOwner = identity?.subject ?? ownerId;
+  handler: async (ctx, { projectId, editWorker }) => {
+    const { userId } = editWorker ? await editWorkerOwner(ctx, projectId, editWorker) : await requireAuthenticatedUser(ctx);
 
     if (projectId) {
       const rows = await ctx.db
@@ -150,20 +162,15 @@ export const listMediaRecords = query({
         .withIndex("by_projectId", (q) => q.eq("projectId", projectId))
         .order("desc")
         .collect();
-      return resolvedOwner
-        ? rows.filter((row) => row.ownerId === resolvedOwner)
-        : rows;
+      const legacyOwner = rows.some((row) => !row.ownerId) ? await projectOwner(ctx, projectId) : undefined;
+      return rows.filter((row) => (row.ownerId ?? legacyOwner) === userId);
     }
 
-    if (resolvedOwner) {
-      return await ctx.db
-        .query("backendMedia")
-        .withIndex("by_ownerId", (q) => q.eq("ownerId", resolvedOwner))
-        .order("desc")
-        .collect();
-    }
-
-    return await ctx.db.query("backendMedia").order("desc").take(100);
+    return await ctx.db
+      .query("backendMedia")
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", userId))
+      .order("desc")
+      .collect();
   },
 });
 
@@ -195,20 +202,8 @@ export const upsertMediaJob = mutation({
     updatedAt: v.string(),
   },
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    let ownerId = args.ownerId ?? identity?.subject;
-    if (!ownerId) {
-      const project = await ctx.db
-        .query("projects")
-        .withIndex("by_projectId", (q) => q.eq("projectId", args.projectId))
-        .unique();
-      if (project?.ownerId) ownerId = project.ownerId;
-    }
-
-    const payload = {
-      ...args,
-      ...(ownerId ? { ownerId } : {}),
-    };
+    const user = await requireMediaOwner(ctx, args.projectId);
+    const payload = { ...args, ownerId: user.userId };
 
     const existing = await ctx.db
       .query("mediaJobs")
@@ -216,6 +211,7 @@ export const upsertMediaJob = mutation({
       .unique();
 
     if (existing) {
+      if (!(await ownsRow(ctx, existing, user.userId))) throw new Error("Record not found.");
       await ctx.db.patch(existing._id, payload);
       return existing._id;
     }
@@ -225,15 +221,14 @@ export const upsertMediaJob = mutation({
 
 export const getMediaJob = query({
   args: { jobId: v.string(), ownerId: v.optional(v.string()) },
-  handler: async (ctx, { jobId, ownerId }) => {
-    const identity = await ctx.auth.getUserIdentity();
-    const resolvedOwner = identity?.subject ?? ownerId;
+  handler: async (ctx, { jobId }) => {
+    const { userId } = await requireAuthenticatedUser(ctx);
     const job = await ctx.db
       .query("mediaJobs")
       .withIndex("by_jobId", (q) => q.eq("jobId", jobId))
       .unique();
     if (!job) return null;
-    if (resolvedOwner && job.ownerId && job.ownerId !== resolvedOwner) {
+    if (!(await ownsRow(ctx, job, userId))) {
       return null;
     }
     return job;
@@ -246,9 +241,8 @@ export const findMediaJobByMedia = query({
     mediaId: v.string(),
     ownerId: v.optional(v.string()),
   },
-  handler: async (ctx, { projectId, mediaId, ownerId }) => {
-    const identity = await ctx.auth.getUserIdentity();
-    const resolvedOwner = identity?.subject ?? ownerId;
+  handler: async (ctx, { projectId, mediaId }) => {
+    const { userId } = await requireAuthenticatedUser(ctx);
     const matches = await ctx.db
       .query("mediaJobs")
       .withIndex("by_project_media", (q) =>
@@ -258,7 +252,7 @@ export const findMediaJobByMedia = query({
       .take(1);
     const match = matches[0] ?? null;
     if (!match) return null;
-    if (resolvedOwner && match.ownerId && match.ownerId !== resolvedOwner) {
+    if (!(await ownsRow(ctx, match, userId))) {
       return null;
     }
     return match;
@@ -266,23 +260,23 @@ export const findMediaJobByMedia = query({
 });
 
 export const listProjectMediaJobs = query({
-  args: { projectId: v.string(), ownerId: v.optional(v.string()) },
-  handler: async (ctx, { projectId, ownerId }) => {
-    const identity = await ctx.auth.getUserIdentity();
-    const resolvedOwner = identity?.subject ?? ownerId;
+  args: {
+    editWorker, projectId: v.string(), ownerId: v.optional(v.string()) },
+  handler: async (ctx, { projectId, editWorker }) => {
+    const { userId } = editWorker ? await editWorkerOwner(ctx, projectId, editWorker) : await requireAuthenticatedUser(ctx);
     const rows = await ctx.db
       .query("mediaJobs")
       .withIndex("by_projectId", (q) => q.eq("projectId", projectId))
       .order("desc")
       .collect();
-    return resolvedOwner
-      ? rows.filter((row) => row.ownerId === resolvedOwner)
-      : rows;
+    const legacyOwner = rows.some((row) => !row.ownerId) ? await projectOwner(ctx, projectId) : undefined;
+    return rows.filter((row) => (row.ownerId ?? legacyOwner) === userId);
   },
 });
 
 export const upsertTransformJob = mutation({
   args: {
+    editWorker,
     jobId: v.string(),
     ownerId: v.optional(v.string()),
     projectId: v.optional(v.string()),
@@ -295,20 +289,9 @@ export const upsertTransformJob = mutation({
     createdAt: v.string(),
     updatedAt: v.string(),
   },
-  handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    let ownerId = args.ownerId ?? identity?.subject;
-    if (!ownerId && args.projectId) {
-      const project = await ctx.db
-        .query("projects")
-        .withIndex("by_projectId", (q) => q.eq("projectId", args.projectId!))
-        .unique();
-      if (project?.ownerId) ownerId = project.ownerId;
-    }
-    const payload = {
-      ...args,
-      ...(ownerId ? { ownerId } : {}),
-    };
+  handler: async (ctx, { editWorker, ...args }) => {
+    const user = editWorker ? await editWorkerOwner(ctx, args.projectId, editWorker) : await requireMediaOwner(ctx, args.projectId);
+    const payload = { ...args, ownerId: user.userId };
 
     const existing = await ctx.db
       .query("transformJobs")
@@ -316,6 +299,7 @@ export const upsertTransformJob = mutation({
       .unique();
 
     if (existing) {
+      if (!(await ownsRow(ctx, existing, user.userId))) throw new Error("Record not found.");
       await ctx.db.patch(existing._id, payload);
       return existing._id;
     }
@@ -325,15 +309,14 @@ export const upsertTransformJob = mutation({
 
 export const getTransformJob = query({
   args: { jobId: v.string(), ownerId: v.optional(v.string()) },
-  handler: async (ctx, { jobId, ownerId }) => {
-    const identity = await ctx.auth.getUserIdentity();
-    const resolvedOwner = identity?.subject ?? ownerId;
+  handler: async (ctx, { jobId }) => {
+    const { userId } = await requireAuthenticatedUser(ctx);
     const job = await ctx.db
       .query("transformJobs")
       .withIndex("by_jobId", (q) => q.eq("jobId", jobId))
       .unique();
     if (!job) return null;
-    if (resolvedOwner && job.ownerId && job.ownerId !== resolvedOwner) {
+    if (!(await ownsRow(ctx, job, userId))) {
       return null;
     }
     return job;
@@ -345,26 +328,21 @@ export const listTransformJobs = query({
     projectId: v.optional(v.string()),
     ownerId: v.optional(v.string()),
   },
-  handler: async (ctx, { projectId, ownerId }) => {
-    const identity = await ctx.auth.getUserIdentity();
-    const resolvedOwner = identity?.subject ?? ownerId;
+  handler: async (ctx, { projectId }) => {
+    const { userId } = await requireAuthenticatedUser(ctx);
     if (projectId) {
       const rows = await ctx.db
         .query("transformJobs")
         .withIndex("by_projectId", (q) => q.eq("projectId", projectId))
         .order("desc")
         .collect();
-      return resolvedOwner
-        ? rows.filter((row) => row.ownerId === resolvedOwner)
-        : rows;
+      const legacyOwner = rows.some((row) => !row.ownerId) ? await projectOwner(ctx, projectId) : undefined;
+      return rows.filter((row) => (row.ownerId ?? legacyOwner) === userId);
     }
-    if (resolvedOwner) {
-      return await ctx.db
-        .query("transformJobs")
-        .withIndex("by_ownerId", (q) => q.eq("ownerId", resolvedOwner))
-        .order("desc")
-        .collect();
-    }
-    return await ctx.db.query("transformJobs").order("desc").take(100);
+    return await ctx.db
+      .query("transformJobs")
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", userId))
+      .order("desc")
+      .collect();
   },
 });

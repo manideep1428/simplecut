@@ -80,9 +80,10 @@ const VIDEO_DIR = join(UPLOAD_ROOT, "video");
 const AUDIO_DIR = join(UPLOAD_ROOT, "audio");
 const METADATA_FILE = join(UPLOAD_ROOT, "metadata.json");
 
-[UPLOAD_ROOT, VIDEO_DIR, AUDIO_DIR].forEach((dir) => {
-  ensureDir(dir);
-});
+function ensureUploadDirectories() {
+  for (const dir of [UPLOAD_ROOT, VIDEO_DIR, AUDIO_DIR]) ensureDir(dir);
+}
+if (!isWorkersRuntime()) ensureUploadDirectories();
 
 
 
@@ -160,6 +161,11 @@ function getMimeType(filePath: string, fallback = "application/octet-stream"): s
 
 // App setup
 const app = new Hono();
+app.use("*", async (_c, next) => {
+  if (isWorkersRuntime()) ensureUploadDirectories();
+  await next();
+});
+
 
 app.use("*", logger());
 app.use(

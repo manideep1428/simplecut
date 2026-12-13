@@ -63,7 +63,7 @@ function readSiblingSimplecutEnv(): { url: string | null; siteUrl: string | null
         const key = line.slice(0, eqIdx).trim();
         const val = line
           .slice(eqIdx + 1)
-          .split("#")[0]
+          .split("#")[0]!
           .trim()
           .replace(/^["']|["']$/g, "");
         if ((key === "CONVEX_URL" || key === "NEXT_PUBLIC_CONVEX_URL") && val) {
@@ -146,11 +146,11 @@ const backendHealthRef = makeFunctionReference<
 const getProjectOwnerRef = makeFunctionReference<"query", { projectId: string }, string | null>("backend:getProjectOwner");
 const upsertMediaRecordRef = makeFunctionReference<"mutation", Record<string, unknown>, string>("backend:upsertMediaRecord");
 const getMediaByProjectAndMediaIdRef = makeFunctionReference<"query", { projectId: string; mediaId: string; ownerId?: string }, Record<string, unknown> | null>("backend:getMediaByProjectAndMediaId");
-const listMediaRecordsRef = makeFunctionReference<"query", { projectId?: string; ownerId?: string }, Record<string, unknown>[]>("backend:listMediaRecords");
+const listMediaRecordsRef = makeFunctionReference<"query", { projectId?: string; ownerId?: string; editWorker?: EditWorkerClaim }, Record<string, unknown>[]>("backend:listMediaRecords");
 const upsertMediaJobRef = makeFunctionReference<"mutation", Record<string, unknown>, string>("backend:upsertMediaJob");
 const getMediaJobRef = makeFunctionReference<"query", { jobId: string; ownerId?: string }, Record<string, unknown> | null>("backend:getMediaJob");
 const findMediaJobByMediaRef = makeFunctionReference<"query", { projectId: string; mediaId: string; ownerId?: string }, Record<string, unknown> | null>("backend:findMediaJobByMedia");
-const listProjectMediaJobsRef = makeFunctionReference<"query", { projectId: string; ownerId?: string }, Record<string, unknown>[]>("backend:listProjectMediaJobs");
+const listProjectMediaJobsRef = makeFunctionReference<"query", { projectId: string; ownerId?: string; editWorker?: EditWorkerClaim }, Record<string, unknown>[]>("backend:listProjectMediaJobs");
 const upsertTransformJobRef = makeFunctionReference<"mutation", Record<string, unknown>, string>("backend:upsertTransformJob");
 const getTransformJobRef = makeFunctionReference<"query", { jobId: string; ownerId?: string }, Record<string, unknown> | null>("backend:getTransformJob");
 const listTransformJobsRef = makeFunctionReference<"query", { projectId?: string; ownerId?: string }, Record<string, unknown>[]>("backend:listTransformJobs");
@@ -225,11 +225,21 @@ const saveGeneratedUserSkillRef = makeFunctionReference<
   { skillId: string; ownerId: string }
 >("userSkills:saveGeneratedSkill");
 
+export interface EditWorkerClaim { jobId: string; workerKey: string }
+export const editWorkerContext = new AsyncLocalStorage<EditWorkerClaim>();
+const beginWorkflowRef = makeFunctionReference<"mutation", { jobId: string; workerKey: string }, string | null>("editJobs:beginWorkflow");
+export async function takeEditWorkflowInput(claim: EditWorkerClaim) {
+  const client = getBavkConvexClient();
+  if (!client) throw new Error("Convex is not configured.");
+  return client.mutation(beginWorkflowRef, { ...claim });
+}
+
 const startEditJobRef = makeFunctionReference<
   "mutation",
   {
     workerKey: string;
     jobId?: string;
+    workflowInput?: string;
     projectId: string;
     userMessageId: string;
     modelMessageId: string;
@@ -237,7 +247,7 @@ const startEditJobRef = makeFunctionReference<
     model?: string;
     step?: string;
   },
-  { created: boolean; job: PersistedEditJob }
+  { created: boolean; dispatch?: boolean; job: PersistedEditJob }
 >("editJobs:startEditJob");
 
 const updateEditJobRef = makeFunctionReference<
@@ -258,7 +268,7 @@ const updateEditJobRef = makeFunctionReference<
     usageJson?: string;
     error?: string;
   },
-  { jobId: string; stopped: boolean }
+  { jobId: string; stopped: boolean; status?: PersistedEditJob["status"] }
 >("editJobs:updateEditJob");
 
 const stopEditJobRef = makeFunctionReference<
@@ -268,6 +278,8 @@ const stopEditJobRef = makeFunctionReference<
 >("editJobs:stopEditJob");
 
 interface PersistedEditJob {
+  updatedAt?: number;
+  error?: string;
   jobId: string;
   ownerId: string;
   projectId: string;
@@ -381,6 +393,7 @@ export async function convexListMediaRecords(projectId?: string, ownerId?: strin
   const client = getBavkConvexClient();
   if (!client) return [];
   return await client.query(listMediaRecordsRef, {
+    editWorker: editWorkerContext.getStore(),
     ...(projectId ? { projectId } : {}),
     ...(ownerId ? { ownerId } : {}),
   });
@@ -409,6 +422,7 @@ export async function convexListProjectMediaJobs(projectId: string, ownerId?: st
   const client = getBavkConvexClient();
   if (!client) return [];
   return await client.query(listProjectMediaJobsRef, {
+    editWorker: editWorkerContext.getStore(),
     projectId,
     ...(ownerId ? { ownerId } : {}),
   });
@@ -515,6 +529,7 @@ export async function syncMediaRecordToConvex(record: {
 
   try {
     const docId = await client.mutation(upsertMediaRecordRef, {
+      editWorker: editWorkerContext.getStore(),
       recordId: record.id,
       ...(ownerId ? { ownerId } : {}),
       ...(ownerEmail ? { ownerEmail } : {}),
@@ -719,6 +734,7 @@ export async function syncTransformJobToConvex(job: {
 
   try {
     await client.mutation(upsertTransformJobRef, {
+      editWorker: editWorkerContext.getStore(),
       jobId: job.jobId,
       ...(job.ownerId ? { ownerId: job.ownerId } : {}),
       ...(job.projectId ? { projectId: job.projectId } : {}),
@@ -819,6 +835,7 @@ export async function convexStartEditJob(
   args: {
     workerKey: string;
     jobId?: string;
+    workflowInput?: string;
     projectId: string;
     userMessageId: string;
     modelMessageId: string;
@@ -826,7 +843,7 @@ export async function convexStartEditJob(
     model?: string;
     step?: string;
   },
-): Promise<{ created: boolean; job: PersistedEditJob }> {
+): Promise<{ created: boolean; dispatch?: boolean; job: PersistedEditJob }> {
   const client = getBavkConvexClientForUser(authToken);
   if (!authToken || !client) throw new Error("Authenticated Convex connection required.");
   return client.mutation(startEditJobRef, args);
@@ -849,7 +866,7 @@ export async function convexUpdateEditJob(
     usageJson?: string;
     error?: string;
   },
-): Promise<{ jobId: string; stopped: boolean } | null> {
+): Promise<{ jobId: string; stopped: boolean; status?: PersistedEditJob["status"] } | null> {
   const url = getConvexUrl();
   if (!url) throw new Error("Convex is not configured.");
   // A scoped worker claim remains valid after the launching user's JWT expires.

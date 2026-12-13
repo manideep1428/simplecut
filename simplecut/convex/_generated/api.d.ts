@@ -10,6 +10,7 @@
 
 import type * as auth from "../auth.js";
 import type * as backend from "../backend.js";
+import type * as crons from "../crons.js";
 import type * as editJobs from "../editJobs.js";
 import type * as http from "../http.js";
 import type * as projectChats from "../projectChats.js";
@@ -25,6 +26,7 @@ import type {
 declare const fullApi: ApiFromModules<{
   auth: typeof auth;
   backend: typeof backend;
+  crons: typeof crons;
   editJobs: typeof editJobs;
   http: typeof http;
   projectChats: typeof projectChats;

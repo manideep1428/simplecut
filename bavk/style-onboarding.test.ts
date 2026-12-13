@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, beforeAll, afterAll } from "bun:test";
 import { join } from "node:path";
 import { listSkills } from "./agent-skills";
 import { initAgentExtensions } from "./agent-plugins";
@@ -22,6 +22,34 @@ initAgentExtensions({
 });
 
 describe("style-onboarding backend pipeline", () => {
+  const oldSecret = process.env.BAVK_INTERNAL_SECRET;
+  beforeAll(() => { process.env.BAVK_INTERNAL_SECRET = "onboarding-test-proxy"; });
+  afterAll(() => {
+    if (oldSecret === undefined) delete process.env.BAVK_INTERNAL_SECRET;
+    else process.env.BAVK_INTERNAL_SECRET = oldSecret;
+  });
+  it("counts replacement chunks once and preserves incomplete sessions for retry", async () => {
+    const headers = { "Content-Type": "application/json", "x-workos-user-id": "tester",
+      "x-bavk-internal-secret": "onboarding-test-proxy" };
+    const init = await onboardingRoutes.request("/onboarding/upload-init", { method: "POST", headers,
+      body: JSON.stringify({ filename: "clip.mp4", mimeType: "video/mp4", fileSize: 4 }) });
+    const { uploadId } = await init.json() as { uploadId: string };
+    const chunk = (index: number, size: number) => onboardingRoutes.request(
+      "/onboarding/upload-chunk?uploadId=" + uploadId + "&index=" + index,
+      { method: "PUT", headers, body: new Uint8Array(size) });
+    const complete = () => onboardingRoutes.request("/onboarding/upload-complete", {
+      method: "POST", headers, body: JSON.stringify({ uploadId }) });
+    expect((await chunk(0, 3)).status).toBe(200);
+    expect((await chunk(0, 2)).status).toBe(200);
+    expect((await complete()).status).toBe(400);
+    expect((await chunk(1, 3)).status).toBe(400);
+    expect((await chunk(1, 2)).status).toBe(200);
+    const [first, duplicate] = await Promise.all([complete(), complete()]);
+    const receipt = await first.json();
+    expect(receipt).toMatchObject({ ok: true, sizeBytes: 4 });
+    expect(await duplicate.json()).toEqual(receipt);
+    expect(await (await complete()).json()).toEqual(receipt);
+  });
   it("scopes style sample storage keys per authenticated user", () => {
     const key = buildUserStyleSampleKey({
       userId: "user_01ABC",

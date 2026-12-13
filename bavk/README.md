@@ -197,6 +197,29 @@ The response includes `skillsUsed` and `pipelineDetails.selectedBy` (`heuristic`
 
 The sound-effects tool searches Openverse using the active skill's guidance. Use `action: "search"` to preview matches or `action: "insert"` to place the selected effect on the editor timeline. An insertion with no timestamp uses the playhead.
 
+### Editable camera motion and audio
+
+Select a clip in Simple Cut and ask in Studio chat. The background edit route
+receives the clip selection and timing with the request. Each tool creates one
+undoable batch of native keyframes. The original media stays unchanged.
+
+| Plugin | Skill | Example request |
+| --- | --- | --- |
+| `clip-motion` | `slow-zoom` | Slowly zoom in by 12% over the whole photo. |
+| `clip-motion` | `punch-in` | Punch in at 2 seconds for 0.8 seconds. |
+| `audio-mix` | `audio-fades` | Fade the music in and out over one second at each end. |
+| `audio-mix` | `audio-ducking` | Duck the music by 12 dB from 2 to 5 seconds. |
+
+Use a separate music track to lower music under speech. The tool needs a timed
+interval and cannot separate a mixed recording. Select the intended clip when
+multiple clips overlap. On timelines with more than 64 clips, the server receives
+only selected clips and clips at the playhead.
+
+Register trusted tools in `plugins/index.ts`. The Cloudflare package scripts
+refresh `bundled-assets.ts` from `skills/*/SKILL.md` and
+`plugins/*/skills/*/SKILL.md`. Run `bun run cf:sync-assets` before committing
+skill changes. New native edits also need a validated handler in Simple Cut.
+
 ### Editable Studio layers
 
 In Studio chat, try **At 8 seconds, add an editable PARIS title, a Paris route animation, and a soft click as separate layers.** The HTML Motion plugin returns native text, graphics, and Openverse cues alongside animation recipes. The **Layers** control also lets you add an installed HTML animation directly or save editing instructions as a project skill. Attach a video in chat when the skill needs a reference.

@@ -3,6 +3,12 @@
  * Kept separate from UI and audio side-effects for safe execution in tests and scripts.
  */
 
+export function isTimelinePluginPrompt(text: string): boolean {
+	return /\b(zoom(?:ing)?[ -](?:in|out|punch)|(?:slow|snap|punch) zoom|punch[ -]in|push[ -]in|pull[ -]out|ken burns)\b/i.test(text) ||
+		(/\b(fade|fades|fading|duck|ducking|lower .+ (?:under|from|during))\b/i.test(text) &&
+			/\b(audio|music|soundtrack|voice|volume|bgm)\b/i.test(text));
+}
+
 export function isTransformPrompt(text: string, routeMode?: string): boolean {
 	if (
 		routeMode === "transform" ||

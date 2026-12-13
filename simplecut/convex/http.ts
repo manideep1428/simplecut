@@ -1,6 +1,6 @@
 import { httpRouter } from "convex/server";
 import { httpAction } from "./_generated/server";
-import { api, internal } from "./_generated/api";
+import { api } from "./_generated/api";
 import { authKit } from "./auth";
 
 const http = httpRouter();
@@ -24,11 +24,8 @@ http.route({
   path: "/bavk/projects",
   method: "GET",
   handler: httpAction(async (ctx, request) => {
-    const url = new URL(request.url);
-    const ownerId = url.searchParams.get("ownerId") || undefined;
-    const projects = await ctx.runQuery(internal.projects.listForBackend, {
-      ...(ownerId ? { ownerId } : {}),
-    });
+    if (!await ctx.auth.getUserIdentity()) return new Response(null, { status: 401 });
+    const projects = await ctx.runQuery(api.projects.list, {});
     return new Response(JSON.stringify({ projects }), {
       status: 200,
       headers: { "Content-Type": "application/json" },
@@ -40,6 +37,7 @@ http.route({
   path: "/bavk/media-records",
   method: "GET",
   handler: httpAction(async (ctx, request) => {
+    if (!await ctx.auth.getUserIdentity()) return new Response(null, { status: 401 });
     const url = new URL(request.url);
     const projectId = url.searchParams.get("projectId") || undefined;
     const ownerId = url.searchParams.get("ownerId") || undefined;
@@ -58,6 +56,7 @@ http.route({
   path: "/bavk/media-records",
   method: "POST",
   handler: httpAction(async (ctx, request) => {
+    if (!await ctx.auth.getUserIdentity()) return new Response(null, { status: 401 });
     const body = await request.json();
     const id = await ctx.runMutation(api.backend.upsertMediaRecord, body);
     return new Response(JSON.stringify({ ok: true, id }), {
@@ -71,6 +70,7 @@ http.route({
   path: "/bavk/media-jobs",
   method: "POST",
   handler: httpAction(async (ctx, request) => {
+    if (!await ctx.auth.getUserIdentity()) return new Response(null, { status: 401 });
     const body = await request.json();
     const id = await ctx.runMutation(api.backend.upsertMediaJob, body);
     return new Response(JSON.stringify({ ok: true, id }), {
@@ -84,6 +84,7 @@ http.route({
   path: "/bavk/transform-jobs",
   method: "POST",
   handler: httpAction(async (ctx, request) => {
+    if (!await ctx.auth.getUserIdentity()) return new Response(null, { status: 401 });
     const body = await request.json();
     const id = await ctx.runMutation(api.backend.upsertTransformJob, body);
     return new Response(JSON.stringify({ ok: true, id }), {

@@ -180,7 +180,7 @@ class StorageService {
 		};
 	}
 
-	async saveProject({ project }: { project: TProject }): Promise<void> {
+	async saveProject({ project, completedEditJobIds }: { project: TProject; completedEditJobIds?: string[] }): Promise<void> {
 		const duration =
 			project.metadata.duration ??
 			getProjectDurationFromScenes({ scenes: project.scenes });
@@ -208,16 +208,18 @@ class StorageService {
 			currentSceneId: project.currentSceneId,
 			settings: project.settings,
 			version: project.version,
+			appliedEditTools: project.appliedEditTools,
 			timelineViewState: project.timelineViewState,
 		};
 
-		await this.writeProject({ serializedProject });
+		await this.writeProject({ serializedProject, completedEditJobIds });
 	}
 
 	private async writeProject({
-		serializedProject,
+		serializedProject, completedEditJobIds,
 	}: {
 		serializedProject: SerializedProject;
+		completedEditJobIds?: string[];
 	}): Promise<void> {
 		const { thumbnail, ...metadata } = serializedProject.metadata;
 		const duration =
@@ -228,6 +230,7 @@ class StorageService {
 
 		const client = await syncConvexHttpAuth();
 		await client.mutation(api.projects.save, {
+			...(completedEditJobIds?.length ? { completedEditJobIds } : {}),
 			metadata: {
 				projectId: metadata.id,
 				name: metadata.name,
@@ -293,6 +296,7 @@ class StorageService {
 			currentSceneId: serializedProject.currentSceneId || "",
 			settings: serializedProject.settings,
 			version: serializedProject.version,
+			appliedEditTools: serializedProject.appliedEditTools,
 			timelineViewState: serializedProject.timelineViewState,
 		};
 

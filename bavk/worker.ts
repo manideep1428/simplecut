@@ -2,7 +2,7 @@
  * Cloudflare Workers entrypoint for `bavk` (Hono Media & AI Backend).
  */
 import { app } from "./index";
-import { syncWorkerEnvToProcess } from "./runtime-io";
+import { withWorkerBindings } from "./runtime-io";
 
 type ExecutionContextLike = {
   waitUntil(promise: Promise<unknown>): void;
@@ -15,9 +15,8 @@ export default {
     env: Record<string, unknown>,
     ctx: ExecutionContextLike
   ): Promise<Response> {
-    syncWorkerEnvToProcess(env);
     try {
-      return await app.fetch(request, env as Record<string, unknown>, ctx as never);
+      return await withWorkerBindings(env, () => app.fetch(request, env, ctx as never));
     } catch (err) {
       console.error(
         JSON.stringify({

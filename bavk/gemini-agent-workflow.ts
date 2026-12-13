@@ -46,6 +46,7 @@ import {
 } from "./openverse-routes";
 
 export interface WorkflowContext {
+  timeline?: import("./plugins/timeline").EditTimeline;
   targetVideoPath?: string;
   safeVideoFilename?: string;
   sourceImagePaths?: string[];

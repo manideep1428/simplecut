@@ -210,6 +210,8 @@ export default defineSchema({
     .index("by_owner_active", ["ownerId", "isActive"]),
 
   editJobs: defineTable({
+    workflowInput: v.optional(v.string()),
+    workerKey: v.optional(v.string()),
     jobId: v.string(),
     ownerId: v.string(),
     projectId: v.string(),
@@ -240,6 +242,7 @@ export default defineSchema({
     createdAt: v.number(),
     updatedAt: v.number(),
   })
+    .index("by_status_updated", ["status", "updatedAt"])
     .index("by_jobId", ["jobId"])
     .index("by_ownerId", ["ownerId"])
     .index("by_owner_project", ["ownerId", "projectId"])

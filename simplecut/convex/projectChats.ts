@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
-import { requireAuthenticatedUser } from "./auth";
+import { getAuthenticatedIdentity, requireAuthenticatedUser } from "./auth";
 
 const MAX_MESSAGES_JSON_LENGTH = 850_000;
 
@@ -9,11 +9,12 @@ export const getForProject = query({
     projectId: v.string(),
   },
   handler: async (ctx, args) => {
-    const user = await requireAuthenticatedUser(ctx);
+    const identity = await getAuthenticatedIdentity(ctx);
+    if (!identity) return null;
     const doc = await ctx.db
       .query("projectChats")
       .withIndex("by_owner_project", (q) =>
-        q.eq("ownerId", user.userId).eq("projectId", args.projectId),
+        q.eq("ownerId", identity.subject).eq("projectId", args.projectId),
       )
       .order("desc")
       .first();

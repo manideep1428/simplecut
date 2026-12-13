@@ -189,7 +189,7 @@ export async function deleteGeminiFile({ name }: { name: string }) {
 }
 
 /** Calls `onData` with each `data:` payload of a server-sent event stream. */
-async function readEventStream({
+export async function readEventStream({
 	body,
 	onData,
 }: {
@@ -204,14 +204,14 @@ async function readEventStream({
 		const { done, value } = await reader.read();
 		buffer += decoder.decode(value, { stream: !done });
 
-		let boundary = buffer.indexOf("\n\n");
-		while (boundary !== -1) {
-			const frame = buffer.slice(0, boundary);
-			buffer = buffer.slice(boundary + 2);
-			boundary = buffer.indexOf("\n\n");
+		let match = /\r?\n\r?\n/.exec(buffer);
+		while (match) {
+			const frame = buffer.slice(0, match.index);
+			buffer = buffer.slice(match.index + match[0].length);
+			match = /\r?\n\r?\n/.exec(buffer);
 
 			// Lines starting with ":" are keep-alive comments.
-			for (const line of frame.split("\n")) {
+			for (const line of frame.split(/\r?\n/)) {
 				if (!line.startsWith("data: ")) continue;
 				onData(JSON.parse(line.slice("data: ".length)));
 			}

@@ -91,7 +91,7 @@ export function UserAccountMenu() {
 			{activeEditJob && (
 				<div
 					data-testid="topbar-edit-job-pill"
-					className="border-sky-500/40 bg-sky-500/10 text-sky-500 hidden items-center gap-1.5 rounded-full border pl-2.5 pr-1 py-0.5 text-[11px] font-medium md:inline-flex"
+					className="border-border bg-muted/70 text-foreground hidden items-center gap-1.5 rounded-full border pl-2.5 pr-1 py-0.5 text-[11px] font-medium md:inline-flex"
 				>
 					<Link
 						href={`/editor/${encodeURIComponent(activeEditJob.projectId)}`}
@@ -197,8 +197,8 @@ export function UserAccountMenu() {
 					{activeEditJob && (
 						<>
 							<DropdownMenuSeparator />
-							<div className="bg-sky-500/5 border-sky-500/25 mx-1 my-1 rounded-lg border p-2.5 text-[11px]">
-								<div className="flex items-center justify-between gap-2 font-medium text-sky-500">
+							<div className="bg-muted/35 border-border mx-1 my-1 rounded-lg border p-2.5 text-[11px]">
+								<div className="flex items-center justify-between gap-2 font-medium text-foreground">
 									<span className="flex items-center gap-1.5">
 										<Loader2 className="size-3 animate-spin" />
 										Server Edit Job

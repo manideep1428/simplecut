@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { isTimelinePluginPrompt } from "../prompt-detection";
 import {
 	buildCompactHistoryTurns,
 	mergeConversationMessages,
@@ -6,9 +7,14 @@ import {
 	useGeminiChatStore,
 } from "../chat-store";
 import {
+	buildToolFallbackTextPatch,
+	computeEditJobThoughtSeconds,
 	parseEditJobToolCalls,
 	parseEditJobUsage,
+	resolveSyncedEditJobText,
+	startAndStreamBackgroundEditJob,
 	toHumanEditJobError,
+	type LiveEditJobStreamEvent,
 } from "../edit-jobs";
 import {
 	beginGeneration,
@@ -18,6 +24,15 @@ import {
 } from "../generation";
 
 const originalFetch = globalThis.fetch;
+
+it("routes native motion and audio requests through the server ahead of visual effect shortcuts", () => {
+	for (const text of ["Slow zoom in", "Add a punch-in", "Fade out the audio", "Duck the music from 1s to 3s"]) {
+		expect(isTimelinePluginPrompt(text)).toBe(true);
+	}
+	for (const text of ["Add a fade out transition", "Set volume to 50%", "Generate new music"]) {
+		expect(isTimelinePluginPrompt(text)).toBe(false);
+	}
+});
 
 describe("client background edit jobs & user-only Stop semantics", () => {
 	beforeEach(() => {
@@ -305,5 +320,146 @@ describe("per-project agent chat history persistence", () => {
 				text: "Applied warm LUT",
 			},
 		]);
+	});
+
+	it("keeps thoughts separate from main text, sets thoughtSeconds, and preserves tool fallback main text across polls", () => {
+		const createdAt = 1_000_000;
+
+		const poll1Text = resolveSyncedEditJobText({
+			existingText: "",
+			incomingServerText: "",
+			prevServerText: undefined,
+		});
+		expect(poll1Text).toEqual({ shouldUpdate: true, nextText: "" });
+		expect(
+			computeEditJobThoughtSeconds({
+				thoughts: "Planning 15s anime transformation...",
+				hasMainOutput: false,
+				isTerminal: false,
+				createdAt,
+				updatedAt: createdAt + 4_000,
+			}),
+		).toBeUndefined();
+
+		const fallbackPatch = buildToolFallbackTextPatch({
+			currentText: poll1Text.nextText,
+			fallbackText: "### AI Video Edit Complete\n\nRestyled the clip cleanly.",
+			preserveStreamedText: true,
+		});
+		expect(fallbackPatch.text).toContain("AI Video Edit Complete");
+
+		const thoughtSeconds = computeEditJobThoughtSeconds({
+			thoughts: "Planning 15s anime transformation...",
+			hasMainOutput: Boolean(fallbackPatch.text),
+			isTerminal: true,
+			createdAt,
+			updatedAt: createdAt + 6_000,
+		});
+		expect(thoughtSeconds).toBe(6);
+
+		const poll2Text = resolveSyncedEditJobText({
+			existingText: fallbackPatch.text!,
+			incomingServerText: "",
+			prevServerText: "",
+		});
+		expect(poll2Text).toEqual({
+			shouldUpdate: false,
+			nextText: fallbackPatch.text!,
+		});
+	});
+
+	it("streams live SSE events immediately and falls back gracefully on mid-stream disconnect after job_started", async () => {
+		const bodyPayload = {
+			jobId: "job_live_stream_1",
+			userMessageId: "u_1",
+			modelMessageId: "m_1",
+			text: "Add captions",
+			attachments: [],
+			thinkingLevel: "medium" as const,
+			model: "gemini-4-neon" as const,
+			projectId: "proj_1",
+		};
+
+		const encoder = new TextEncoder();
+		let sawAcceptHeader = "";
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			sawAcceptHeader =
+				(init?.headers as Record<string, string>)?.Accept ?? "";
+			const stream = new ReadableStream<Uint8Array>({
+				start(controller) {
+					controller.enqueue(
+						encoder.encode(
+							`data: ${JSON.stringify({
+								type: "job_started",
+								job: { jobId: "job_live_stream_1", ownerId: "u", projectId: "proj_1", userMessageId: "u_1", modelMessageId: "m_1", prompt: "Add captions", status: "queued", stage: "queued", step: "Starting...", progress: 6, createdAt: 1, updatedAt: 1 },
+							})}\n\n`,
+						),
+					);
+					controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "thought", text: "Planning captions..." })}\n\n`));
+					controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text", text: "Added captions cleanly." })}\n\n`));
+					controller.enqueue(
+						encoder.encode(
+							`data: ${JSON.stringify({
+								type: "done",
+								job: { jobId: "job_live_stream_1", ownerId: "u", projectId: "proj_1", userMessageId: "u_1", modelMessageId: "m_1", prompt: "Add captions", status: "completed", stage: "completed", step: "Completed", progress: 100, text: "Added captions cleanly.", thoughts: "Planning captions...", createdAt: 1, updatedAt: 2 },
+							})}\n\n`,
+						),
+					);
+					controller.close();
+				},
+			});
+			return new Response(stream, {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+			});
+		}) as unknown as typeof fetch;
+
+		const events: LiveEditJobStreamEvent[] = [];
+		const liveRes = await startAndStreamBackgroundEditJob({
+			body: bodyPayload,
+			signal: new AbortController().signal,
+			onEvent: (ev) => events.push(ev),
+		});
+
+		expect(sawAcceptHeader).toBe("text/event-stream");
+		expect(liveRes.jobStarted).toBe(true);
+		expect(liveRes.streamedToTerminal).toBe(true);
+		expect(events.map((e) => e.type)).toEqual(["job_started", "thought", "text", "done"]);
+
+		// Simulate connection drop after job_started -> must return { streamedToTerminal: false } for background recovery
+		globalThis.fetch = (async () => {
+			let reads = 0;
+			const stream = new ReadableStream<Uint8Array>({
+				pull(controller) {
+					reads++;
+					if (reads === 1) {
+						controller.enqueue(
+							encoder.encode(
+								`data: ${JSON.stringify({
+									type: "job_started",
+									job: { jobId: "job_live_stream_2", ownerId: "u", projectId: "proj_1", userMessageId: "u_1", modelMessageId: "m_1", prompt: "Add captions", status: "queued", stage: "queued", step: "Starting...", progress: 6, createdAt: 1, updatedAt: 1 },
+								})}\n\n`,
+							),
+						);
+						return;
+					}
+					controller.error(new TypeError("network interrupted"));
+				},
+			});
+			return new Response(stream, {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		}) as unknown as typeof fetch;
+
+		const dropEvents: LiveEditJobStreamEvent[] = [];
+		const droppedRes = await startAndStreamBackgroundEditJob({
+			body: { ...bodyPayload, jobId: "job_live_stream_2" },
+			signal: new AbortController().signal,
+			onEvent: (ev) => dropEvents.push(ev),
+		});
+		expect(droppedRes.jobStarted).toBe(true);
+		expect(droppedRes.streamedToTerminal).toBe(false);
+		expect(dropEvents.map((e) => e.type)).toEqual(["job_started"]);
 	});
 });

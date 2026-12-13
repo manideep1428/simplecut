@@ -111,11 +111,16 @@ export const get = query({
   },
 });
 
+function savedToolCounts(data: string): Record<string, number> {
+  if (!data.includes('"appliedEditTools"')) return {};
+  return JSON.parse(data)?.appliedEditTools ?? {};
+}
+
 /** Create or replace a project owned by the authenticated WorkOS user. */
 export const save = mutation({
-  args: { metadata: projectMetadata, data: v.string() },
+  args: { metadata: projectMetadata, data: v.string(), completedEditJobIds: v.optional(v.array(v.string())) },
   returns: v.null(),
-  handler: async (ctx, { metadata, data }) => {
+  handler: async (ctx, { metadata, data, completedEditJobIds }) => {
     const { userId, email } = await requireAuthenticatedUser(ctx);
     if (!metadata.projectId) throw new Error("projectId is required");
     const name = metadata.name.trim().slice(0, MAX_NAME_LENGTH) || "Untitled";
@@ -141,6 +146,12 @@ export const save = mutation({
       if (existingData.ownerId && existingData.ownerId !== userId) {
         throw new Error("Forbidden: You do not own this project.");
       }
+      // An older tab or an in-flight autosave must not erase a committed edit.
+      const previous = savedToolCounts(existingData.data);
+      const next = savedToolCounts(data);
+      if (Object.entries(previous).some(([id, count]) => (next[id] ?? 0) < count)) {
+        throw new Error("A newer edit was saved. Reload this project before saving.");
+      }
       await ctx.db.patch(existingData._id, { data, ownerId: userId });
     } else {
       await ctx.db.insert("projectData", {
@@ -148,6 +159,12 @@ export const save = mutation({
         ownerId: userId,
         data,
       });
+    }
+    for (const jobId of completedEditJobIds ?? []) {
+      const job = await ctx.db.query("editJobs").withIndex("by_jobId", (q) => q.eq("jobId", jobId)).unique();
+      if (job?.ownerId === userId && job.projectId === metadata.projectId && job.status === "completed" && !job.appliedToTimeline) {
+        await ctx.db.patch(job._id, { appliedToTimeline: true });
+      }
     }
     return null;
   },

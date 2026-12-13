@@ -24,6 +24,30 @@ export const BUNDLED_PROJECT_SKILLS: BundledSkillSource[] = [
 ];
 
 export const BUNDLED_PLUGIN_SKILLS: Record<string, BundledSkillSource[]> = {
+  "audio-mix": [
+    {
+      "name": "audio-ducking",
+      "location": "bundle://plugins/audio-mix/skills/audio-ducking/SKILL.md",
+      "raw": "---\nname: audio-ducking\ndescription: Lower background audio under a timed phrase or voiceover and restore its level afterwards.\nallowed-tools: mix_clip_audio\nmetadata:\n  triggers: duck music, duck the music, duck audio, duck the audio, audio ducking, ducking, lower the music, lower music under\n---\n\nCall mix_clip_audio with operation duck and source audio for a separate music bed.\nProvide startSeconds relative to the music clip and durationSeconds for the entire dip.\nFor example, a voice from timeline seconds 7 to 10 over music starting at 5 needs startSeconds 2\nand durationSeconds 3. Default to a 12 dB reduction. The tool handles both ramps.\nAsk for the interval if it is missing and the dialogue timing is unknown.\nNever duck a combined dialogue and music track to isolate the voice.\n"
+    },
+    {
+      "name": "audio-fades",
+      "location": "bundle://plugins/audio-mix/skills/audio-fades/SKILL.md",
+      "raw": "---\nname: audio-fades\ndescription: Fade existing music, voice, or clip audio in or out with editable volume keyframes.\nallowed-tools: mix_clip_audio\nmetadata:\n  triggers: fade audio, audio fade, fade music, fade the music, fade in audio, fade out audio, fade in the music, fade out the music, fade the audio, fade in music, fade out music\n---\n\nUse mix_clip_audio on an existing clip. Choose source audio for a separate music track,\nor video for embedded clip audio. Use fade_in for the entrance and fade_out for the exit.\nOmit startSeconds to anchor a fade to its corresponding edge. Default to one second.\nFor both edges, call once per edge and keep the two fades from overlapping.\nPreserve the existing mix level. Only generate music when the user requests new music.\n"
+    }
+  ],
+  "clip-motion": [
+    {
+      "name": "punch-in",
+      "location": "bundle://plugins/clip-motion/skills/punch-in/SKILL.md",
+      "raw": "---\nname: punch-in\ndescription: Briefly zoom into a moment, hold, and restore the original framing on a timeline clip.\nallowed-tools: animate_clip_zoom\nmetadata:\n  triggers: punch in, punch-in, punch zoom, snap zoom, zoom punch\n---\n\nCall animate_clip_zoom with motion punch_in. Use the requested emphasis time as the start\nin clip-local seconds. The duration includes both ramps and the hold.\nDefault to a single 0.8 second accent at 1.25 times the original scale.\nKeep it inside the clip and ask for a timestamp if the moment cannot be identified.\nThe tool restores framing automatically. Avoid adding a separate pull-out.\n"
+    },
+    {
+      "name": "slow-zoom",
+      "location": "bundle://plugins/clip-motion/skills/slow-zoom/SKILL.md",
+      "raw": "---\nname: slow-zoom\ndescription: Add a gradual push-in or pull-out using editable scale keyframes on an existing video or photo.\nallowed-tools: animate_clip_zoom\nmetadata:\n  triggers: slow zoom, zoom in, zoom out, push in, push-in, pull out, pull-out, ken burns\n---\n\nUse animate_clip_zoom once per requested camera move on an existing timeline clip.\nChoose push_in to grow from the original framing or pull_out to start closer and return to it.\nUse a factor of 1.12 for a subtle move or convert a requested 20% increase to 1.2.\nOmit timing for the full clip. Convert absolute timeline times to seconds from the clip start.\nFor a brief emphasis that returns to the original framing, use punch_in instead.\nIf the user asks for new footage, keep the camera direction in the generation prompt.\n"
+    }
+  ],
   "html-motion": [
     {
       "name": "studio-motion-layers",

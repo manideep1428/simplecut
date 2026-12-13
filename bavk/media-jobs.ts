@@ -27,7 +27,8 @@ import {
   syncMediaJobToConvex,
 } from "./convex-client";
 import { quoteSandboxArg, runMediaTaskInE2B } from "./plugins/e2b-sandbox";
-import { isWorkersRuntime, readFileBytes, writeFileData } from "./runtime-io";
+import { beginUpload, putUploadPart, publishUpload, uploadPrefix } from "./storage/worker-uploads";
+import { workerMediaBucket, isWorkersRuntime, readFileBytes, writeFileData } from "./runtime-io";
 
 export interface MediaJobRecord {
   jobId: string;
@@ -180,6 +181,13 @@ export async function initDirectUpload({
   });
 
   if (strategy.kind === "chunked-server") {
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) {
+      await beginUpload(bucket, uploadPrefix("media", userId, strategy.uploadId), {
+        projectId, mediaId, filename, mimeType, fileSize, chunkSize: strategy.chunkSizeBytes, objectKey: strategy.objectKey,
+      });
+      return strategy;
+    }
     const tempDir = join(tmpdir(), "bavk-chunks", strategy.uploadId);
     mkdirSync(tempDir, { recursive: true });
     chunkSessions.set(strategy.uploadId, {
@@ -210,6 +218,11 @@ export async function storeUploadChunk({
   chunkIndex: number;
   data: Uint8Array;
 }): Promise<{ uploadId: string; chunkIndex: number; size: number }> {
+  const bucket = workerMediaBucket.getStore();
+  if (bucket) {
+    await putUploadPart(bucket, uploadPrefix("media", ownerId, uploadId), chunkIndex, data);
+    return { uploadId, chunkIndex, size: data.byteLength };
+  }
   const session = chunkSessions.get(uploadId);
   if (!session || !ownerId || session.ownerId !== ownerId) {
     throw new Error(`Upload session not found: ${uploadId}`);
@@ -238,6 +251,12 @@ export async function completeChunkedUpload({
   filename: string;
   savedToConvex: boolean;
 }> {
+  const bucket = workerMediaBucket.getStore();
+  if (bucket) {
+    const upload = await publishUpload(bucket, uploadPrefix("media", ownerId, uploadId), totalChunks);
+    if (!upload.projectId || !upload.mediaId) throw new Error("Invalid media upload session.");
+    return registerChunkedMedia({ ...upload, ownerId, projectId: upload.projectId, mediaId: upload.mediaId }, upload.fileSize);
+  }
   const session = chunkSessions.get(uploadId);
   if (!session || !ownerId || session.ownerId !== ownerId) {
     throw new Error(`Upload session not found: ${uploadId}`);
@@ -269,6 +288,16 @@ export async function completeChunkedUpload({
     contentType: session.mimeType,
   });
 
+  const result = await registerChunkedMedia(session, uploaded.size);
+  rmSync(session.tempDir, { recursive: true, force: true });
+  chunkSessions.delete(uploadId);
+  return result;
+}
+
+async function registerChunkedMedia(session: Pick<ChunkUploadSession,
+  "ownerId" | "ownerEmail" | "projectId" | "mediaId" | "filename" | "mimeType" | "objectKey">, size: number) {
+  const storage = getStorageProvider();
+  const cdnUrl = storage.getCdnUrl(session.objectKey);
   const convexSync = await syncCdnMediaToConvex({
     ownerId: session.ownerId,
     ownerEmail: session.ownerEmail,
@@ -276,20 +305,17 @@ export async function completeChunkedUpload({
     mediaId: session.mediaId,
     filename: session.filename,
     mimeType: session.mimeType,
-    size: uploaded.size,
+    size,
     storageProvider: storage.name,
-    storageKey: uploaded.key,
-    cdnUrl: uploaded.cdnUrl,
-    originalUrl: uploaded.cdnUrl,
+    storageKey: session.objectKey,
+    cdnUrl,
+    originalUrl: cdnUrl,
   });
 
-  rmSync(session.tempDir, { recursive: true, force: true });
-  chunkSessions.delete(uploadId);
-
   return {
-    objectKey: uploaded.key,
-    cdnUrl: uploaded.cdnUrl,
-    size: uploaded.size,
+    objectKey: session.objectKey,
+    cdnUrl,
+    size,
     storageProvider: storage.name,
     projectId: session.projectId,
     mediaId: session.mediaId,

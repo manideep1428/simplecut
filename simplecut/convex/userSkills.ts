@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
-import { requireAuthenticatedUser } from "./auth";
+import { getAuthenticatedIdentity, requireAuthenticatedUser } from "./auth";
 
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB per reference clip
 const MIN_SOURCE_VIDEOS = 3;
@@ -43,15 +43,17 @@ function clampString(value: string, fieldName: string, min: number, max: number)
 export const getOnboardingState = query({
   args: {},
   handler: async (ctx) => {
-    const user = await requireAuthenticatedUser(ctx);
+    // An absent session differs from a signed-in user with pending onboarding.
+    const identity = await getAuthenticatedIdentity(ctx);
+    if (!identity) return null;
     const onboarding = await ctx.db
       .query("userOnboarding")
-      .withIndex("by_ownerId", (q) => q.eq("ownerId", user.userId))
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", identity.subject))
       .unique();
 
     const skills = await ctx.db
       .query("userSkills")
-      .withIndex("by_ownerId", (q) => q.eq("ownerId", user.userId))
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", identity.subject))
       .collect();
 
     const sortedSkills = [...skills].sort((a, b) => {
@@ -67,7 +69,7 @@ export const getOnboardingState = query({
         : "pending";
 
     return {
-      ownerId: user.userId,
+      ownerId: identity.subject,
       status,
       activeSkillId: activeSkill?.skillId ?? onboarding?.activeSkillId ?? null,
       activeSkill,
@@ -473,10 +475,11 @@ export const deleteMySkill = mutation({
 export const getLatestStyleJob = query({
   args: {},
   handler: async (ctx) => {
-    const user = await requireAuthenticatedUser(ctx);
+    const identity = await getAuthenticatedIdentity(ctx);
+    if (!identity) return null;
     const jobs = await ctx.db
       .query("styleJobs")
-      .withIndex("by_ownerId", (q) => q.eq("ownerId", user.userId))
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", identity.subject))
       .collect();
     if (jobs.length === 0) return null;
     return [...jobs].sort((a, b) => b.createdAt - a.createdAt)[0] ?? null;
@@ -486,10 +489,11 @@ export const getLatestStyleJob = query({
 export const listMyStyleJobs = query({
   args: {},
   handler: async (ctx) => {
-    const user = await requireAuthenticatedUser(ctx);
+    const identity = await getAuthenticatedIdentity(ctx);
+    if (!identity) return [];
     const jobs = await ctx.db
       .query("styleJobs")
-      .withIndex("by_ownerId", (q) => q.eq("ownerId", user.userId))
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", identity.subject))
       .collect();
     return [...jobs].sort((a, b) => b.createdAt - a.createdAt).slice(0, 8);
   },

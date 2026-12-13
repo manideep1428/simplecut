@@ -71,6 +71,7 @@ export interface MigrationState {
 
 export class ProjectManager {
 	private active: TProject | null = null;
+	private completedEdits = new Map<string, Set<string>>();
 	private savedProjects: TProjectMetadata[] = [];
 	private isLoading = true;
 	private isInitialized = false;
@@ -159,10 +160,8 @@ export class ProjectManager {
 	}
 
 	async loadProject({ id }: { id: string }): Promise<void> {
-		if (!this.isInitialized) {
-			this.isLoading = true;
-			this.notify();
-		}
+		this.isLoading = true;
+		this.notify();
 
 		this.editor.save.pause();
 		await this.ensureStorageMigrations();
@@ -222,25 +221,46 @@ export class ProjectManager {
 		}
 	}
 
+	recordEditProgress(jobId: string, count: number, complete: boolean): void {
+		const project = this.active;
+		if (!project) return;
+		const projectId = project.metadata.id;
+		const pending = this.completedEdits.get(projectId) ?? new Set<string>();
+		const previous = project.appliedEditTools?.[jobId] ?? 0;
+		if (previous === count && (!complete || pending.has(jobId))) return;
+		this.active = { ...project, appliedEditTools: { ...project.appliedEditTools, [jobId]: count } };
+		if (complete) {
+			pending.add(jobId);
+			this.completedEdits.set(projectId, pending);
+		}
+		this.editor.save.markDirty();
+	}
+
 	async saveCurrentProject(): Promise<void> {
-		if (!this.active) return;
+		const project = this.active;
+		if (!project) return;
+		const pending = this.completedEdits.get(project.metadata.id);
+		const completedEditJobIds = [...(pending ?? [])];
 
 		try {
 			const scenes = this.editor.scenes.getScenes();
 			const updatedProject = {
-				...this.active,
+				...project,
 				scenes,
 				metadata: {
-					...this.active.metadata,
+					...project.metadata,
 					duration: getProjectDurationFromScenes({ scenes }),
 					updatedAt: new Date(),
 				},
 			};
 
-			await storageService.saveProject({ project: updatedProject });
-			this.active = updatedProject;
+			await storageService.saveProject({ project: updatedProject, completedEditJobIds });
+			if (this.active === project) this.active = updatedProject;
+			for (const id of completedEditJobIds) pending?.delete(id);
+			if (!pending?.size) this.completedEdits.delete(project.metadata.id);
 			this.updateMetadata(updatedProject);
 		} catch (error) {
+			if (completedEditJobIds.length) this.editor.save.markDirty();
 			console.error("Failed to save project:", error);
 			toast.error("Couldn't save project", {
 				id: "project-save-error",

@@ -29,6 +29,7 @@ import {
   getTranscriptionProvider,
 } from "./transcribe-service";
 import {
+  workerMediaBucket,
   createFileResponse,
   scheduleBackgroundTask,
   writeFileData,
@@ -351,6 +352,21 @@ mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
     if (!access.ok) return c.json({ error: access.error }, access.status);
   } else if (scope !== "users" || id !== sanitizeStorageSegment(userId)) {
     return c.json({ error: "Object not found." }, 404);
+  }
+  const bucket = workerMediaBucket.getStore();
+  if (bucket) {
+    const object = await bucket.get(key, { range: c.req.raw.headers });
+    if (!object) return c.json({ error: "Object not found." }, 404);
+    const headers = new Headers({ "Accept-Ranges": "bytes", "Cache-Control": "private, max-age=3600",
+      "Content-Type": object.httpMetadata?.contentType ?? "application/octet-stream" });
+    const range = object.range;
+    if (range && "offset" in range && range.offset !== undefined && range.length !== undefined) {
+      headers.set("Content-Range", `bytes ${range.offset}-${range.offset + range.length - 1}/${object.size}`);
+      headers.set("Content-Length", String(range.length));
+      return new Response(object.body, { status: 206, headers });
+    }
+    headers.set("Content-Length", String(object.size));
+    return new Response(object.body, { headers });
   }
   const filePath = storage.getLocalFilePath(key);
   if (!existsSync(filePath)) {

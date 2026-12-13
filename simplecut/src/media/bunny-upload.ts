@@ -1,6 +1,6 @@
 import { toast } from "sonner";
 import { api } from "@convex/_generated/api";
-import { getConvexHttpClient } from "@/lib/convex";
+import { syncConvexHttpAuth } from "@/lib/convex";
 import { uploadMediaToCloudAndStartJobs } from "@/captions/proxy-cache";
 import type { MediaAsset } from "@/media/types";
 import type { MediaAssetData } from "@/services/storage/types";
@@ -85,7 +85,7 @@ async function persistCdnUrlInClientConvex({
 }): Promise<boolean> {
 	if (typeof window === "undefined") return false;
 	try {
-		const client = getConvexHttpClient();
+		const client = await syncConvexHttpAuth();
 		const now = new Date().toISOString();
 		await client.mutation(api.backend.upsertMediaRecord, {
 			recordId: `med_${projectId}_${mediaId}`,

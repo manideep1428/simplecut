@@ -45,6 +45,7 @@ export interface TTimelineViewState {
 }
 
 export interface TProject {
+	appliedEditTools?: Record<string, number>;
 	metadata: TProjectMetadata;
 	scenes: TScene[];
 	currentSceneId: string;

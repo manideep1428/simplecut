@@ -13,7 +13,6 @@ import {
 	useGeminiChatStore,
 } from "@/gemini/chat-store";
 import {
-	fetchBackgroundEditJob,
 	isBackgroundEditJobActive,
 	toHumanEditJobError,
 	type BackgroundEditJobRecord,
@@ -49,7 +48,6 @@ export function BackgroundEditJobSync() {
 	const pathname = usePathname();
 	const { isAuthenticated } = useConvexAuth();
 	const currentChatProjectId = useGeminiChatStore((state) => state.projectId);
-	const localActiveJobId = useGeminiChatStore((state) => state.activeEditJobId);
 	const chatMessages = useGeminiChatStore((state) => state.messages);
 	const previousInteractionId = useGeminiChatStore(
 		(state) => state.previousInteractionId,
@@ -75,11 +73,8 @@ export function BackgroundEditJobSync() {
 			: "skip",
 	);
 
-	const updateEditJob = useMutation(api.editJobs.updateEditJob);
-	const markEditJobApplied = useMutation(api.editJobs.markEditJobApplied);
 	const saveProjectChat = useMutation(api.projectChats.saveForProject);
 	const announcedKeysRef = useRef<Set<string>>(new Set());
-	const lastSyncedSigRef = useRef<Map<string, string>>(new Map());
 	const lastSavedChatSigRef = useRef<Map<string, string>>(new Map());
 	const lastHydratedRemoteKeyRef = useRef<Map<string, string>>(new Map());
 
@@ -217,13 +212,9 @@ export function BackgroundEditJobSync() {
 
 		const syncIntoCurrentProject = () => {
 			let activeFoundJobId: string | null = null;
-			let activeEditorProjectId: string | null = null;
-			try {
-				activeEditorProjectId =
-					EditorCore.getInstance().project.getActiveOrNull()?.metadata.id ?? null;
-			} catch {
-				activeEditorProjectId = null;
-			}
+			const editor = EditorCore.getInstance();
+			const editorReady = editor.project.getActiveOrNull()?.metadata.id === currentChatProjectId
+				&& !editor.project.getIsLoading() && Boolean(editor.scenes.getActiveSceneOrNull());
 
 			for (const rawJob of projectJobs) {
 				const job = rawJob as unknown as BackgroundEditJobRecord;
@@ -239,14 +230,11 @@ export function BackgroundEditJobSync() {
 					continue;
 				}
 				const canApplyTimeline =
-					activeEditorProjectId === job.projectId && !job.appliedToTimeline;
-				const { appliedNewTimelineChanges } = syncEditJobToChatAndTimeline({
+					editorReady && currentChatProjectId === job.projectId && !job.appliedToTimeline;
+				syncEditJobToChatAndTimeline({
 					job,
 					applyTimeline: canApplyTimeline,
 				});
-				if (job.status === "completed" && appliedNewTimelineChanges) {
-					void markEditJobApplied({ jobId: job.jobId }).catch(() => null);
-				}
 			}
 
 			const chatStore = useGeminiChatStore.getState();
@@ -264,9 +252,10 @@ export function BackgroundEditJobSync() {
 				chatStore.setActiveEditJobId(null);
 				chatStore.setGenerating(false);
 			}
+			return editorReady;
 		};
 
-		syncIntoCurrentProject();
+		const editorReady = syncIntoCurrentProject();
 		const hasPendingTimelineApply = projectJobs.some(
 			(j) =>
 				j.status === "completed" &&
@@ -275,17 +264,34 @@ export function BackgroundEditJobSync() {
 					j.createdAt >= effectiveClearedAt ||
 					j.updatedAt >= effectiveClearedAt),
 		);
-		if (!hasPendingTimelineApply) return;
+		if (!hasPendingTimelineApply || !pathname?.startsWith("/editor/")) return;
+
+		// Keyframe plans wait for their original scene. Track updates also notify
+		// this listener, so only retry on a change of the active scene ID.
+		const scenes = EditorCore.getInstance().scenes;
+		let sceneId = scenes.getActiveSceneOrNull()?.id;
+		const unsubscribe = scenes.subscribe(() => {
+			const next = scenes.getActiveSceneOrNull()?.id;
+			if (next === sceneId) return;
+			sceneId = next;
+			if (next) syncIntoCurrentProject();
+		});
+		if (editorReady) return unsubscribe;
 
 		// If EditorProvider is still loading the project on mount, re-check briefly until active project matches
-		const timer = setInterval(syncIntoCurrentProject, 600);
-		return () => clearInterval(timer);
+		const timer = setInterval(() => {
+			if (syncIntoCurrentProject()) clearInterval(timer);
+		}, 600);
+		return () => {
+			clearInterval(timer);
+			unsubscribe();
+		};
 	}, [
 		isAuthenticated,
 		currentChatProjectId,
 		projectJobs,
 		remoteProjectChat,
-		markEditJobApplied,
+		pathname,
 	]);
 
 	// Celebrate completions / notify failures across all routes
@@ -332,73 +338,6 @@ export function BackgroundEditJobSync() {
 			}
 		}
 	}, [recentJobs, pathname, router]);
-
-	// Keep active server jobs polled cleanly even while user navigates across /projects or /settings
-	const activeJobIdsKey = (recentJobs ?? [])
-		.filter((job) => isBackgroundEditJobActive(job as unknown as BackgroundEditJobRecord))
-		.map((job) => job.jobId)
-		.join(",");
-
-	useEffect(() => {
-		if (!isAuthenticated || !activeJobIdsKey) return;
-		let cancelled = false;
-		const jobIds = activeJobIdsKey.split(",").filter(Boolean);
-
-		const pollAll = async () => {
-			for (const jobId of jobIds) {
-				if (cancelled) return;
-				if (jobId === localActiveJobId) continue; // runTurn watcher already polls this
-				try {
-					const remote = await fetchBackgroundEditJob(jobId);
-					if (!remote || cancelled) continue;
-
-					if (remote.projectId === useGeminiChatStore.getState().projectId) {
-						syncEditJobToChatAndTimeline({ job: remote, applyTimeline: true });
-					}
-
-					const sig = `${remote.status}|${remote.stage}|${remote.progress}|${remote.step}|${remote.toolCalls?.length ?? 0}`;
-					if (lastSyncedSigRef.current.get(jobId) !== sig) {
-						lastSyncedSigRef.current.set(jobId, sig);
-						await updateEditJob({
-							jobId: remote.jobId,
-							status: remote.status,
-							stage: remote.stage,
-							step: remote.step,
-							...(remote.detail ? { detail: remote.detail } : {}),
-							progress: remote.progress,
-							...(remote.thoughts ? { thoughts: remote.thoughts } : {}),
-							...(remote.text ? { text: remote.text } : {}),
-							...(typeof remote.processingSteps === "number"
-								? { processingSteps: remote.processingSteps }
-								: {}),
-							...(remote.toolCalls && remote.toolCalls.length > 0
-								? { toolCallsJson: JSON.stringify(remote.toolCalls) }
-								: {}),
-							...(remote.interactionId
-								? { interactionId: remote.interactionId }
-								: {}),
-							...(remote.usage
-								? { usageJson: JSON.stringify(remote.usage) }
-								: {}),
-							...(remote.error ? { error: remote.error } : {}),
-						}).catch(() => null);
-					}
-				} catch {
-					// Transient network issue; keep trying without stopping server job
-				}
-			}
-		};
-
-		void pollAll();
-		const timer = setInterval(() => {
-			void pollAll();
-		}, 2500);
-
-		return () => {
-			cancelled = true;
-			clearInterval(timer);
-		};
-	}, [isAuthenticated, activeJobIdsKey, localActiveJobId, updateEditJob]);
 
 	return null;
 }

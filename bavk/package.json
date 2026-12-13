@@ -6,10 +6,10 @@
     "start": "bun run index.ts",
     "dev": "bun --watch index.ts",
     "cf:sync-assets": "bun run scripts/sync-worker-assets.ts",
-    "cf:dev": "npx cf dev",
-    "cf:build": "npx cf build",
-    "cf:deploy": "npx cf deploy",
-    "cf:deploy:prod": "bun run scripts/deploy-cf.ts",
+    "cf:dev": "bun run cf:sync-assets && npx cf dev",
+    "cf:build": "bun run cf:sync-assets && npx cf build",
+    "cf:deploy": "bun run cf:sync-assets && npx cf deploy",
+    "cf:deploy:prod": "bun run cf:sync-assets && bun run scripts/deploy-cf.ts",
     "test": "bun test",
     "effects:setup": "bun run plugins/video-effects/setup.ts",
     "e2b:build-template": "bun run scripts/build-e2b-template.ts"
@@ -24,6 +24,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "5.20261208.1",
     "@cloudflare/vite-plugin": "^2.0.3",
     "@types/bun": "latest",
     "cf": "^1.1.0",

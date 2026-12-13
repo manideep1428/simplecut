@@ -3,9 +3,17 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as convex from "./convex-client";
-import { geminiRoutes, resolveChatSessionPriorHistory } from "./gemini-routes";
+import * as studio from "./gemini-studio";
+import * as vertex from "./gemini-veo-client";
+import {
+  executeGeminiChatLoop,
+  geminiRoutes,
+  resolveChatSessionPriorHistory,
+} from "./gemini-routes";
 import { getServiceAccountPath } from "./gemini-veo-client";
-import { parseSkillContent } from "./agent-skills";
+import { matchSkillsByTrigger, parseSkillContent } from "./agent-skills";
+import { getNeonToolBundle, getTool, type WorkflowContext } from "./gemini-agent-workflow";
+import { describeTimeline, timelineSchema } from "./plugins/timeline";
 import { BUNDLED_PLUGIN_SKILLS, BUNDLED_PROJECT_SKILLS } from "./bundled-assets";
 import { buildVertexOAuthGenAiClientForWorkers } from "./vertex-workers-auth";
 import workerEntry from "./worker";
@@ -35,6 +43,72 @@ function makeAuthHeaders(userId: string): Record<string, string> {
     ...(internalSecret ? { "x-bavk-internal-secret": internalSecret } : {}),
   };
 }
+
+describe("editable timeline plugins", () => {
+  const video = {
+    trackId: "main", elementId: "video-1", type: "video" as const,
+    startSeconds: 0, durationSeconds: 5, selected: true, atPlayhead: false, canMix: true,
+  };
+  const audio = { ...video, trackId: "music", elementId: "music-1", type: "audio" as const, selected: false };
+  const timeline = { sceneId: "scene", clips: [video, audio] };
+  const context: WorkflowContext = { audioDir: "", videoDir: "", recordId: "test", timeline };
+  const zoom = (args: object, ctx = context) => getTool("animate_clip_zoom")!.execute(args, ctx);
+  const mix = (args: object, ctx = context) => getTool("mix_clip_audio")!.execute(args, ctx);
+
+  it("activates all four skills by prompt and declares both native tools to Gemini", () => {
+    const activeSkills = matchSkillsByTrigger("Slow zoom then a punch-in. Fade the music and duck audio.");
+    const bundle = getNeonToolBundle({ activeSkills, baseInstruction: "" });
+    for (const name of ["slow-zoom", "punch-in", "audio-fades", "audio-ducking"]) {
+      expect(bundle.systemInstruction).toContain('<skill_content name="' + name + '">');
+    }
+    const tools = bundle.functionDeclarations.map(tool => tool.name);
+    expect(tools).toContain("animate_clip_zoom");
+    expect(tools).toContain("mix_clip_audio");
+    expect(describeTimeline(timeline)).not.toContain("video-1");
+    expect(timelineSchema.safeParse({ ...timeline, clips: Array(65).fill(video) }).success).toBe(false);
+  });
+
+  it("targets the selected visual, respects local times and restores a punch-in", async () => {
+    const push = await zoom({ motion: "push_in", factor: 1.2 });
+    expect(push.target.elementId).toBe("video-1");
+    expect(push.points).toEqual([{ seconds: 0, value: 1 }, { seconds: 5, value: 1.2 }]);
+    const pull = await zoom({ motion: "pull_out", startSeconds: 2 });
+    expect(pull.points).toEqual([{ seconds: 2, value: 1.12 }, { seconds: 5, value: 1 }]);
+    const punch = await zoom({ motion: "punch_in", startSeconds: 1, durationSeconds: 1 });
+    expect(punch.points).toEqual([
+      { seconds: 1, value: 1 }, { seconds: 1.15, value: 1.25 },
+      { seconds: 1.85, value: 1.25 }, { seconds: 2, value: 1 },
+    ]);
+  });
+
+  it("anchors fades to clip edges and restores audio after timed ducking", async () => {
+    const intro = await mix({ operation: "fade_in", durationSeconds: 2 });
+    expect(intro.target.elementId).toBe("video-1");
+    expect(intro.points).toEqual([{ seconds: 0, value: -60 }, { seconds: 2, value: 0 }]);
+    const outro = await mix({ operation: "fade_out", source: "audio" });
+    expect(outro.target.elementId).toBe("music-1");
+    expect(outro.points).toEqual([{ seconds: 4, value: 0 }, { seconds: 5, value: -60 }]);
+    const dip = await mix({ operation: "duck", clipIndex: 2, startSeconds: 1, durationSeconds: 3 });
+    expect(dip.points).toEqual([
+      { seconds: 1, value: 0 }, { seconds: 1.2, value: -12 },
+      { seconds: 3.8, value: -12 }, { seconds: 4, value: 0 },
+    ]);
+  });
+
+  it("rejects ambiguous, missing, muted, incompatible and out-of-bounds requests", async () => {
+    const ambiguous = { ...context, timeline: { ...timeline, clips: [video, { ...video, elementId: "v2" }] } };
+    expect((await zoom({ motion: "push_in" }, ambiguous)).success).toBe(false);
+    expect((await zoom({ motion: "push_in" }, { ...context, timeline: undefined })).success).toBe(false);
+    expect((await zoom({ motion: "push_in", clipIndex: 2 })).success).toBe(false);
+    expect((await zoom({ motion: "push_in", factor: 99 })).success).toBe(false);
+    expect((await zoom({ motion: "push_in", startSeconds: 4, durationSeconds: 2 })).success).toBe(false);
+    expect((await mix({ operation: "duck" })).success).toBe(false);
+    expect((await mix({ operation: "fade_out", durationSeconds: 8 })).success).toBe(false);
+    expect((await mix({ operation: "fade_in" }, {
+      ...context, timeline: { ...timeline, clips: [{ ...video, canMix: false }, audio] },
+    })).success).toBe(false);
+  });
+});
 
 describe("persistent server background edit jobs", () => {
   it("requires authentication to start, query, or stop background edit jobs", async () => {
@@ -429,7 +503,10 @@ describe("Cloudflare Workers bavk runtime compatibility", () => {
         skills: Array<{ name: string }>;
       };
       expect(skillsBody.success).toBe(true);
-      expect(skillsBody.count).toBeGreaterThanOrEqual(6);
+      expect(skillsBody.count).toBeGreaterThanOrEqual(10);
+      for (const name of ["slow-zoom", "punch-in", "audio-fades", "audio-ducking"]) {
+        expect(skillsBody.skills.map(s => s.name)).toContain(name);
+      }
       expect(skillsBody.skills.map((s) => s.name)).toContain("doodle-video-editing");
       expect(waitedPromise).toBeNull();
     } finally {
@@ -437,7 +514,7 @@ describe("Cloudflare Workers bavk runtime compatibility", () => {
     }
   });
 
-  it("parses nested YAML metadata.triggers with pure JS fallback and bundles all 6 built-in skills", () => {
+  it("parses nested YAML metadata.triggers with pure JS fallback and bundles all built-in skills", () => {
     const raw = `---
 name: worker-test-skill
 description: Pure JS frontmatter test
@@ -459,6 +536,8 @@ Body text`;
       "video-captions-and-sfx",
     ]);
     expect(Object.keys(BUNDLED_PLUGIN_SKILLS)).toEqual([
+      "audio-mix",
+      "clip-motion",
       "html-motion",
       "social-video",
       "video-effects",
@@ -478,4 +557,250 @@ Body text`;
     expect(client.models).toBeDefined();
     expect(client.interactions).toBeDefined();
   });
+
+  it("discards a partial tool call when the model attempt is retried", async () => {
+    let attempts = 0;
+    const mockClient = { models: { async *generateContentStream() {
+      attempts++;
+      if (attempts <= 2) {
+        yield { candidates: [{ content: { parts: [{ functionCall: { name: "list_available_effects", args: {} } }] } }] };
+        if (attempts === 1) throw Object.assign(new Error("RESOURCE EXHAUSTED"), { status: 429 });
+      } else yield { text: "Finished." };
+    } } };
+    const results: string[] = [];
+    await executeGeminiChatLoop({
+      clientCandidates: [mockClient as any], modelCandidates: ["first-fixture", "fallback-fixture"],
+      baseGenerationConfig: {}, baseInstruction: "Test", initialContents: [{ role: "user", parts: [{ text: "list" }] }],
+      promptText: "list", interactionId: "model-retry", signal: new AbortController().signal,
+      send: event => { if (event.type === "tool_result") results.push(event.toolName); },
+    });
+    expect(results).toEqual(["list_available_effects"]);
+    expect(attempts).toBe(3);
+  });
+
+  it("reports a retryable error if a thought-only turn still has no answer after the retry", async () => {
+    let attempts = 0;
+    const model = { models: { async *generateContentStream() {
+      attempts++;
+      yield { candidates: [{ content: { parts: [{ thought: true, text: "thinking" }] } }] };
+    } } };
+    await expect(executeGeminiChatLoop({
+      clientCandidates: [model as any], modelCandidates: ["thought-fixture"], baseGenerationConfig: {},
+      baseInstruction: "Test", initialContents: [{ role: "user", parts: [{ text: "help" }] }],
+      promptText: "help", interactionId: "empty-turn", signal: new AbortController().signal, send: () => {},
+    })).rejects.toThrow("Please retry");
+    expect(attempts).toBe(2);
+  });
+
+  it("separates thought summaries from main text output and synthesizes main output after MAX_TOOL_ROUNDS", async () => {
+    const seenConfigs: Array<Record<string, unknown>> = [];
+    let callCount = 0;
+    const mockClient = {
+      models: {
+        async generateContentStream({ config }: { config: Record<string, unknown> }) {
+          seenConfigs.push(config);
+          callCount++;
+          const currentCall = callCount;
+          return {
+            async *[Symbol.asyncIterator]() {
+              if (currentCall <= 6) {
+                yield {
+                  candidates: [
+                    {
+                      content: {
+                        parts: [
+                          { thought: true, text: `Thinking round ${currentCall}... ` },
+                          { functionCall: { name: "list_available_effects", args: {} } },
+                        ],
+                      },
+                    },
+                  ],
+                };
+              } else {
+                yield {
+                  candidates: [
+                    {
+                      finishReason: "STOP",
+                      content: {
+                        parts: [
+                          { thought: true, text: "Synthesizing final answer." },
+                          { text: "All effects are ready to use on your timeline." },
+                        ],
+                      },
+                    },
+                  ],
+                };
+              }
+            },
+          };
+        },
+      },
+    };
+
+    const events: Array<{ type: string; text?: string }> = [];
+    const res = await executeGeminiChatLoop({
+      clientCandidates: [mockClient as any],
+      modelCandidates: ["gemini-3.8-flash"],
+      baseGenerationConfig: { maxOutputTokens: 4096 },
+      baseInstruction: "You are Simple Cut.",
+      initialContents: [{ role: "user", parts: [{ text: "list effects" }] }],
+      promptText: "list effects",
+      interactionId: "test-thought-vs-main",
+      signal: new AbortController().signal,
+      send: (ev) => events.push(ev as { type: string; text?: string }),
+    });
+
+    expect(res.status).toBe("STOP");
+    const thoughtText = events.filter((e) => e.type === "thought").map((e) => e.text).join("");
+    const mainText = events.filter((e) => e.type === "text").map((e) => e.text).join("");
+    expect(thoughtText).toContain("Thinking round 1");
+    expect(thoughtText).toContain("Synthesizing final answer.");
+    expect(thoughtText).not.toContain("All effects are ready to use");
+    expect(mainText).toBe("All effects are ready to use on your timeline.");
+    expect(mainText).not.toContain("Thinking round");
+    // Final synthesis round runs without tool declarations so Gemini always produces main text.
+    expect(seenConfigs).toHaveLength(7);
+    expect(seenConfigs[6]?.tools).toBeUndefined();
+  });
+
+  it("falls back to a tool summary when Gemini emits only thoughts and no main text", async () => {
+    let callCount = 0;
+    const mockClient = {
+      models: {
+        async generateContentStream() {
+          callCount++;
+          const currentCall = callCount;
+          return {
+            async *[Symbol.asyncIterator]() {
+              if (currentCall === 1) {
+                yield {
+                  candidates: [
+                    {
+                      content: {
+                        parts: [
+                          { thought: true, text: "Checking available effects..." },
+                          { functionCall: { name: "list_available_effects", args: {} } },
+                        ],
+                      },
+                    },
+                  ],
+                };
+              } else {
+                yield {
+                  candidates: [
+                    {
+                      finishReason: "STOP",
+                      content: {
+                        parts: [{ thought: true, text: "Still only reasoning..." }],
+                      },
+                    },
+                  ],
+                };
+              }
+            },
+          };
+        },
+      },
+    };
+
+    const events: Array<{ type: string; text?: string }> = [];
+    await executeGeminiChatLoop({
+      clientCandidates: [mockClient as any],
+      modelCandidates: ["gemini-3.8-flash"],
+      baseGenerationConfig: { maxOutputTokens: 4096 },
+      baseInstruction: "You are Simple Cut.",
+      initialContents: [{ role: "user", parts: [{ text: "list effects" }] }],
+      promptText: "list effects",
+      interactionId: "test-empty-main-fallback",
+      signal: new AbortController().signal,
+      send: (ev) => events.push(ev as { type: string; text?: string }),
+    });
+
+    const mainText = events.filter((e) => e.type === "text").map((e) => e.text).join("");
+    expect(mainText).toContain("### Edit Summary");
+    expect(mainText).toContain("list_available_effects");
+    expect(mainText).not.toContain("Still only reasoning");
+  });
+
+  for (const scenario of ["disconnect", "failed terminal write", "timeout"] as const) {
+    it(`publishes only confirmed edit completion after ${scenario}`, async () => {
+      const oldSecret = process.env.BAVK_INTERNAL_SECRET;
+      process.env.BAVK_INTERNAL_SECRET = "live-sse-proxy-secret";
+      const jobId = "edit-" + scenario.replaceAll(" ", "-");
+      const ownerId = "user_live_1";
+      const projectId = "proj_live_1";
+      let resume!: () => void;
+      const ready = new Promise<void>(resolve => { resume = resolve; });
+      let finished!: () => void;
+      const terminal = new Promise<void>(resolve => { finished = resolve; });
+      const timeout = new AbortController();
+      const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+      const statuses: string[] = [];
+      const model = {
+        models: {
+          async *generateContentStream() {
+            await ready;
+            yield { text: "Finished." };
+            if (scenario === "timeout") timeout.abort();
+          },
+        },
+      } as unknown as NonNullable<ReturnType<typeof studio.getGeminiClient>>;
+      const mocks = [
+        spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+          ms === 3_600_000 ? timeout.signal : originalTimeout(ms)),
+        spyOn(studio, "hasGeminiCredentials").mockReturnValue(true),
+        spyOn(studio, "getGeminiClient").mockReturnValue(model),
+        spyOn(vertex, "getGoogleGenAiClient").mockReturnValue(model),
+        spyOn(convex, "convexListMediaRecords").mockResolvedValue([]),
+        spyOn(convex, "convexListProjectMediaJobs").mockResolvedValue([]),
+        spyOn(convex, "convexGetProjectOwner").mockResolvedValue(ownerId),
+        spyOn(convex, "convexStartEditJob").mockResolvedValue({
+          created: true, job: { jobId, ownerId, projectId, status: "queued" },
+        }),
+        spyOn(convex, "convexUpdateEditJob").mockImplementation(async patch => {
+          if (patch.status) statuses.push(patch.status);
+          if (patch.status === "completed" && scenario === "failed terminal write") {
+            throw new Error("Simulated Convex outage");
+          }
+          if (patch.status === "completed" || patch.status === "failed") finished();
+          return { jobId, stopped: false, status: patch.status };
+        }),
+      ];
+      try {
+        const res = await geminiRoutes.request("/edit-jobs/start", {
+          method: "POST",
+          headers: { ...makeAuthHeaders(ownerId), Accept: "text/event-stream" },
+          body: JSON.stringify({ jobId, projectId, text: "Test edit", attachments: [], thinkingLevel: "medium" }),
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers.get("content-type")).toContain("text/event-stream");
+        if (scenario === "disconnect") {
+          const reader = res.body!.getReader();
+          expect(new TextDecoder().decode((await reader.read()).value)).toContain('"type":"job_started"');
+          await reader.cancel();
+          resume();
+          await terminal;
+          expect(statuses.at(-1)).toBe("completed");
+          expect(statuses).not.toContain("stopped");
+        } else {
+          resume();
+          const events = await res.text();
+          expect(events).not.toContain('"type":"done"');
+          if (scenario === "timeout") {
+            expect(statuses).not.toContain("completed");
+            expect(statuses.at(-1)).toBe("failed");
+            expect(events).toContain("one-hour server limit");
+          } else {
+            expect(statuses.filter(status => status === "completed")).toHaveLength(3);
+            expect(events).toContain('"type":"sync_lost"');
+          }
+        }
+      } finally {
+        resume();
+        for (const mock of mocks) mock.mockRestore();
+        if (oldSecret === undefined) delete process.env.BAVK_INTERNAL_SECRET;
+        else process.env.BAVK_INTERNAL_SECRET = oldSecret;
+      }
+    });
+  }
 });

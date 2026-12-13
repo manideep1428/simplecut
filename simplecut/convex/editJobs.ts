@@ -1,6 +1,7 @@
 import { v } from "convex/values";
-import { mutation, query } from "./_generated/server";
-import { requireAuthenticatedUser } from "./auth";
+import type { Doc } from "./_generated/dataModel";
+import { internalMutation, mutation, query } from "./_generated/server";
+import { getAuthenticatedIdentity, requireAuthenticatedUser } from "./auth";
 
 const editJobStatusValidator = v.union(
   v.literal("queued"),
@@ -10,9 +11,15 @@ const editJobStatusValidator = v.union(
   v.literal("stopped"),
 );
 
+function publicJob({ workerKey: _workerKey, workflowInput: _input, ...job }: Doc<"editJobs">) {
+  return job;
+}
+
 export const startEditJob = mutation({
   args: {
     jobId: v.optional(v.string()),
+    workflowInput: v.optional(v.string()),
+    workerKey: v.string(),
     projectId: v.string(),
     userMessageId: v.string(),
     modelMessageId: v.string(),
@@ -36,30 +43,15 @@ export const startEditJob = mutation({
       if (existing.ownerId !== user.userId) {
         throw new Error("Edit job not found.");
       }
-      await ctx.db.patch(existing._id, {
-        projectId: args.projectId,
-        userMessageId: args.userMessageId,
-        modelMessageId: args.modelMessageId,
-        prompt: args.prompt.slice(0, 8000),
-        model: args.model,
-        status: "queued",
-        stage: "queued",
-        step: args.step || "Queued background edit on server...",
-        detail: undefined,
-        progress: 5,
-        thoughts: "",
-        text: "",
-        processingSteps: 0,
-        toolCallsJson: undefined,
-        error: undefined,
-        stopRequestedByUser: false,
-        appliedToTimeline: false,
-        updatedAt: now,
-      });
-      return { jobId, ownerId: user.userId };
+      if (existing.projectId !== args.projectId) throw new Error("Job ID already in use.");
+      const dispatch = Boolean(existing.workflowInput) &&
+        existing.workerKey === args.workerKey && existing.status === "queued";
+      return { created: false, dispatch, job: publicJob(existing) };
     }
 
-    await ctx.db.insert("editJobs", {
+    const id = await ctx.db.insert("editJobs", {
+      workerKey: args.workerKey,
+      workflowInput: args.workflowInput,
       jobId,
       ownerId: user.userId,
       projectId: args.projectId,
@@ -80,12 +72,26 @@ export const startEditJob = mutation({
       updatedAt: now,
     });
 
-    return { jobId, ownerId: user.userId };
+    return { created: true, job: publicJob((await ctx.db.get(id))!) };
+  },
+});
+
+// Only the instance holding this reservation may begin executing its stored input.
+export const beginWorkflow = mutation({
+  args: { jobId: v.string(), workerKey: v.string() },
+  handler: async (ctx, args) => {
+    const job = await ctx.db.query("editJobs").withIndex("by_jobId", q => q.eq("jobId", args.jobId)).unique();
+    if (!job || job.workerKey !== args.workerKey) throw new Error("Invalid worker claim.");
+    const input = job.workflowInput;
+    if (job.status !== "queued" || !input) return null;
+    await ctx.db.patch(job._id, { status: "running", updatedAt: Date.now(), workflowInput: undefined });
+    return input;
   },
 });
 
 export const updateEditJob = mutation({
   args: {
+    workerKey: v.string(),
     jobId: v.string(),
     status: v.optional(editJobStatusValidator),
     stage: v.optional(v.string()),
@@ -101,22 +107,11 @@ export const updateEditJob = mutation({
     error: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const user = await requireAuthenticatedUser(ctx);
-    const existing = await ctx.db
-      .query("editJobs")
-      .withIndex("by_jobId", (q) => q.eq("jobId", args.jobId))
-      .unique();
-
-    if (!existing || existing.ownerId !== user.userId) {
-      throw new Error("Edit job not found.");
-    }
-
-    // Immutable user-stop rule: once the user stops a job, background worker updates cannot overwrite it.
-    if (
-      (existing.stopRequestedByUser || existing.status === "stopped") &&
-      args.status !== "stopped"
-    ) {
-      return { jobId: args.jobId, stopped: true };
+    const existing = await ctx.db.query("editJobs")
+      .withIndex("by_jobId", (q) => q.eq("jobId", args.jobId)).unique();
+    if (!existing || existing.workerKey !== args.workerKey) throw new Error("Invalid worker claim.");
+    if (existing.status !== "running" && existing.status !== "queued") {
+      return { jobId: args.jobId, stopped: true, status: existing.status };
     }
 
     await ctx.db.patch(existing._id, {
@@ -135,7 +130,7 @@ export const updateEditJob = mutation({
         ? { processingSteps: args.processingSteps }
         : {}),
       ...(args.toolCallsJson !== undefined
-        ? { toolCallsJson: args.toolCallsJson.slice(0, 200_000) }
+        ? { toolCallsJson: args.toolCallsJson }
         : {}),
       ...(args.interactionId !== undefined
         ? { interactionId: args.interactionId }
@@ -145,7 +140,7 @@ export const updateEditJob = mutation({
       updatedAt: Date.now(),
     });
 
-    return { jobId: args.jobId, stopped: false };
+    return { jobId: args.jobId, stopped: false, status: args.status ?? existing.status };
   },
 });
 
@@ -173,34 +168,11 @@ export const stopEditJob = mutation({
       stage: "stopped",
       step: "Stopped by user",
       stopRequestedByUser: true,
+      workflowInput: undefined,
       updatedAt: Date.now(),
     });
 
     return { jobId: args.jobId, status: "stopped" as const };
-  },
-});
-
-export const markEditJobApplied = mutation({
-  args: {
-    jobId: v.string(),
-  },
-  handler: async (ctx, args) => {
-    const user = await requireAuthenticatedUser(ctx);
-    const existing = await ctx.db
-      .query("editJobs")
-      .withIndex("by_jobId", (q) => q.eq("jobId", args.jobId))
-      .unique();
-
-    if (!existing || existing.ownerId !== user.userId) {
-      return { jobId: args.jobId, ok: false };
-    }
-
-    if (!existing.appliedToTimeline) {
-      await ctx.db.patch(existing._id, {
-        appliedToTimeline: true,
-      });
-    }
-    return { jobId: args.jobId, ok: true };
   },
 });
 
@@ -215,7 +187,17 @@ export const getByJobId = query({
       .withIndex("by_jobId", (q) => q.eq("jobId", args.jobId))
       .unique();
     if (!job || job.ownerId !== user.userId) return null;
-    return job;
+    return publicJob(job);
+  },
+});
+
+export const latestForOwner = query({
+  args: {},
+  handler: async (ctx) => {
+    const { userId } = await requireAuthenticatedUser(ctx);
+    const latest = await ctx.db.query("editJobs")
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", userId)).order("desc").first();
+    return latest ? publicJob(latest) : null;
   },
 });
 
@@ -224,25 +206,27 @@ export const listForProject = query({
     projectId: v.string(),
   },
   handler: async (ctx, args) => {
-    const user = await requireAuthenticatedUser(ctx);
+    const identity = await getAuthenticatedIdentity(ctx);
+    if (!identity) return [];
     const jobs = await ctx.db
       .query("editJobs")
       .withIndex("by_owner_project", (q) =>
-        q.eq("ownerId", user.userId).eq("projectId", args.projectId),
+        q.eq("ownerId", identity.subject).eq("projectId", args.projectId),
       )
       .collect();
 
-    return [...jobs].sort((a, b) => a.createdAt - b.createdAt).slice(-25);
+    return [...jobs].sort((a, b) => a.createdAt - b.createdAt).slice(-25).map(publicJob);
   },
 });
 
 export const listActiveOrRecent = query({
   args: {},
   handler: async (ctx) => {
-    const user = await requireAuthenticatedUser(ctx);
+    const identity = await getAuthenticatedIdentity(ctx);
+    if (!identity) return [];
     const jobs = await ctx.db
       .query("editJobs")
-      .withIndex("by_ownerId", (q) => q.eq("ownerId", user.userId))
+      .withIndex("by_ownerId", (q) => q.eq("ownerId", identity.subject))
       .collect();
 
     const cutoff = Date.now() - 24 * 60 * 60 * 1000;
@@ -254,6 +238,27 @@ export const listActiveOrRecent = query({
           job.updatedAt >= cutoff,
       )
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, 15);
+      .slice(0, 15).map(publicJob);
+  },
+});
+
+
+// Workers send a heartbeat even while a single tool is silent. The indexed sweep
+// also recovers jobs written by versions that predate worker claims.
+export const expireInterrupted = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const now = Date.now();
+    for (const status of ["queued", "running"] as const) {
+      const expired = await ctx.db.query("editJobs")
+        .withIndex("by_status_updated", (q) => q.eq("status", status).lt("updatedAt", now - 120_000))
+        .take(50);
+      for (const job of expired) {
+        await ctx.db.patch(job._id, {
+          status: "failed", workflowInput: undefined, stage: "interrupted", step: "Edit interrupted",
+          error: "The edit worker disconnected. Retry this edit.", updatedAt: now,
+        });
+      }
+    }
   },
 });

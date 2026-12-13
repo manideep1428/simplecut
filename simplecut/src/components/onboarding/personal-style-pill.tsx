@@ -29,7 +29,7 @@ export function PersonalStylePill() {
 	);
 	const setActiveSkill = useMutation(api.userSkills.setActiveSkill);
 
-	if (!isAuthenticated || onboardingState === undefined) {
+	if (!isAuthenticated || !onboardingState) {
 		return null;
 	}
 

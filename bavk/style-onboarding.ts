@@ -1,3 +1,5 @@
+import { beginUpload, putUploadPart, publishUpload, uploadPrefix } from "./storage/worker-uploads";
+import { workerMediaBucket } from "./runtime-io";
 import { Hono } from "hono";
 import type { GoogleGenAI, Part } from "@google/genai";
 import { randomUUID } from "node:crypto";
@@ -1445,7 +1447,6 @@ onboardingRoutes.post("/onboarding/upload-init", async (c) => {
   }
 
   const uploadId = randomUUID();
-  const dir = mkdtempSync(join(tmpdir(), `simplecut-onboard-${uploadId.slice(0, 8)}-`));
   const objectKey = buildUserStyleSampleKey({
     userId: userCtx.userId,
     sampleId: uploadId,
@@ -1454,19 +1455,26 @@ onboardingRoutes.post("/onboarding/upload-init", async (c) => {
   const storage = getStorageProvider();
   const cdnUrl = storage.getCdnUrl(objectKey);
 
-  uploadSessions.set(uploadId, {
-    uploadId,
-    userId: userCtx.userId,
-    filename,
-    mimeType,
-    fileSize,
-    objectKey,
-    cdnUrl,
-    dir,
-    receivedBytes: 0,
-    chunkSizes: new Map(),
-    createdAt: Date.now(),
-  });
+  const bucket = workerMediaBucket.getStore();
+  if (bucket) {
+    await beginUpload(bucket, uploadPrefix("style", userCtx.userId, uploadId), {
+      filename, mimeType, fileSize, objectKey, chunkSize: ONBOARDING_CHUNK_SIZE_BYTES,
+    });
+  } else {
+    uploadSessions.set(uploadId, {
+      uploadId,
+      userId: userCtx.userId,
+      filename,
+      mimeType,
+      fileSize,
+      objectKey,
+      cdnUrl,
+      dir: mkdtempSync(join(tmpdir(), `simplecut-onboard-${uploadId.slice(0, 8)}-`)),
+      receivedBytes: 0,
+      chunkSizes: new Map(),
+      createdAt: Date.now(),
+    });
+  }
 
   return c.json({
     ok: true,
@@ -1493,6 +1501,16 @@ onboardingRoutes.put("/onboarding/upload-chunk", async (c) => {
   const indexRaw = c.req.query("index")?.trim() || "";
   const index = /^\d+$/.test(indexRaw) ? Number(indexRaw) : NaN;
 
+  const bucket = workerMediaBucket.getStore();
+  if (bucket) {
+    try {
+      const bytes = new Uint8Array(await c.req.arrayBuffer());
+      await putUploadPart(bucket, uploadPrefix("style", userCtx.userId, uploadId), index, bytes);
+      return c.json({ ok: true, index, receivedBytes: bytes.byteLength });
+    } catch (error) {
+      return c.json({ ok: false, error: toHumanStyleError(error, "Could not save upload part.") }, 400);
+    }
+  }
   const session = uploadSessions.get(uploadId);
   if (!session) {
     return c.json({ ok: false, error: "Upload session not found or expired." }, 404);
@@ -1539,6 +1557,33 @@ onboardingRoutes.post("/onboarding/upload-complete", async (c) => {
     return c.json({ ok: false, error: "Invalid uploadId." }, 400);
   }
 
+  const bucket = workerMediaBucket.getStore();
+  if (bucket) {
+    const prefix = uploadPrefix("style", userCtx.userId, parsed.data.uploadId);
+    const receiptKey = prefix + "receipt";
+    try {
+      const previous = await bucket.get(receiptKey);
+      if (previous) return new Response(previous.body, { headers: { "Content-Type": "application/json" } });
+      const upload = await publishUpload(bucket, prefix);
+      const storage = getStorageProvider();
+      const dir = mkdtempSync(join(tmpdir(), "style-probe-"));
+      try {
+        const path = join(dir, "sample" + extname(upload.filename));
+        await storage.getObjectToFile({ key: upload.objectKey, destPath: path });
+        const probe = await runFfprobe(path);
+        const receipt = { ok: true, storageProvider: storage.name, storageKey: upload.objectKey,
+          cdnUrl: storage.getCdnUrl(upload.objectKey), fileName: upload.filename, mimeType: upload.mimeType,
+          sizeBytes: upload.fileSize, durationSeconds: probe.durationSeconds ?? parsed.data.durationSeconds,
+          width: probe.width, height: probe.height };
+        await bucket.put(receiptKey, JSON.stringify(receipt), { onlyIf: { etagDoesNotMatch: "*" } });
+        const saved = await bucket.get(receiptKey);
+        if (!saved) throw new Error("Missing upload receipt.");
+        return new Response(saved.body, { headers: { "Content-Type": "application/json" } });
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    } catch (error) {
+      return c.json({ ok: false, error: toHumanStyleError(error, "Could not finish saving this clip.") }, 400);
+    }
+  }
   const session = uploadSessions.get(parsed.data.uploadId);
   if (!session) {
     return c.json({ ok: false, error: "Upload session not found or expired." }, 404);

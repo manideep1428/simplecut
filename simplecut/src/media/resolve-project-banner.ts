@@ -1,5 +1,5 @@
 import { api } from "@convex/_generated/api";
-import { getConvexHttpClient } from "@/lib/convex";
+import { syncConvexHttpAuth } from "@/lib/convex";
 import { storageService } from "@/services/storage/service";
 import {
 	captureVideoFrameFromUrl,
@@ -69,7 +69,7 @@ export async function resolveFirstProjectVideoThumbnail({
 
 	// 2. Check Convex cloud media records for this project's first video.
 	try {
-		const records = await getConvexHttpClient().query(
+		const records = await (await syncConvexHttpAuth()).query(
 			api.backend.listMediaRecords,
 			{ projectId },
 		);

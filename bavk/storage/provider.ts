@@ -13,13 +13,11 @@ import {
   existsSync,
   mkdirSync,
   readdirSync,
-  readFileSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { dirname, join, normalize } from "node:path";
-import { getUploadRoot, readFileBytes, writeFileData } from "../runtime-io";
+import { getUploadRoot, readFileBytes, writeFileData, workerMediaBucket } from "../runtime-io";
 
 export type UploadStrategy =
   | {
@@ -379,6 +377,14 @@ export class BunnyStorageProvider implements StorageProvider {
     data: Uint8Array;
     contentType: string;
   }): Promise<StorageObjectMetadata> {
+    return this.upload(key, data as BodyInit, data.byteLength, contentType);
+  }
+
+  async putStream(key: string, stream: ReadableStream<Uint8Array>, size: number, contentType: string) {
+    return this.upload(key, stream, size, contentType);
+  }
+
+  private async upload(key: string, body: BodyInit, size: number, contentType: string) {
     const cleanKey = key.replace(/^\/+/, "");
     const res = await fetch(`${this.storageBaseUrl}/${cleanKey}`, {
       method: "PUT",
@@ -386,7 +392,7 @@ export class BunnyStorageProvider implements StorageProvider {
         AccessKey: this.config.accessKey,
         "Content-Type": contentType || "application/octet-stream",
       },
-      body: data as unknown as BodyInit,
+      body,
     });
     if (!res.ok) {
       const msg = await res.text().catch(() => "");
@@ -396,7 +402,7 @@ export class BunnyStorageProvider implements StorageProvider {
     }
     return {
       key: cleanKey,
-      size: data.byteLength,
+      size,
       cdnUrl: this.getCdnUrl(cleanKey),
     };
   }
@@ -608,11 +614,10 @@ export class LocalStorageProvider implements StorageProvider {
       mediaId: params.mediaId,
       filename: params.filename,
     });
-    const retentionPath = this.resolveSafePath(keys.retentionMetaKey);
-    mkdirSync(dirname(retentionPath), { recursive: true });
-    writeFileSync(
-      retentionPath,
-      JSON.stringify({
+    await this.putBuffer({
+      key: keys.retentionMetaKey,
+      contentType: "application/json",
+      data: new TextEncoder().encode(JSON.stringify({
         ...(params.userId ? { userId: params.userId } : {}),
         projectId: params.projectId,
         mediaId: params.mediaId,
@@ -621,8 +626,8 @@ export class LocalStorageProvider implements StorageProvider {
         expiresAt: new Date(
           Date.now() + this.originalRetentionDays * 86_400_000
         ).toISOString(),
-      })
-    );
+      })),
+    });
 
     const uploadId = `up_${randomUUID().slice(0, 12)}`;
     const base = (params.baseServerUrl || "").replace(/\/+$/, "");
@@ -640,30 +645,29 @@ export class LocalStorageProvider implements StorageProvider {
   async putObject({
     key,
     filePath,
+    contentType,
   }: {
     key: string;
     filePath: string;
     contentType: string;
   }): Promise<StorageObjectMetadata> {
-    const dest = this.resolveSafePath(key);
-    mkdirSync(dirname(dest), { recursive: true });
-    const bytes = await readFileBytes(filePath);
-    await writeFileData(dest, bytes);
-    return {
-      key: key.replace(/^\/+/, ""),
-      size: bytes.byteLength,
-      cdnUrl: this.getCdnUrl(key),
-    };
+    return this.putBuffer({ key, data: await readFileBytes(filePath), contentType });
   }
 
   async putBuffer({
     key,
     data,
+    contentType,
   }: {
     key: string;
     data: Uint8Array;
     contentType: string;
   }): Promise<StorageObjectMetadata> {
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) {
+      await bucket.put(key, data, { httpMetadata: { contentType } });
+      return { key, size: data.byteLength, cdnUrl: this.getCdnUrl(key) };
+    }
     const dest = this.resolveSafePath(key);
     mkdirSync(dirname(dest), { recursive: true });
     await writeFileData(dest, data);
@@ -681,6 +685,13 @@ export class LocalStorageProvider implements StorageProvider {
     key: string;
     destPath: string;
   }): Promise<string> {
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) {
+      const object = await bucket.get(key);
+      if (!object) throw new Error("Media object not found.");
+      await writeFileData(destPath, await object.arrayBuffer());
+      return destPath;
+    }
     const src = this.resolveSafePath(key);
     if (!existsSync(src)) {
       throw new Error(`Local storage object not found: ${key}`);
@@ -692,6 +703,8 @@ export class LocalStorageProvider implements StorageProvider {
   }
 
   async objectExists(key: string): Promise<boolean> {
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) return Boolean(await bucket.head(key));
     return existsSync(this.resolveSafePath(key));
   }
 
@@ -704,10 +717,26 @@ export class LocalStorageProvider implements StorageProvider {
   }
 
   async deleteObject(key: string): Promise<void> {
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) return bucket.delete(key);
     const target = this.resolveSafePath(key);
     if (existsSync(target)) {
       rmSync(target, { force: true });
     }
+  }
+
+  private async deleteBucketFiles(bucket: R2Bucket, prefix: string, derivedOnly = false) {
+    const deleted: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await bucket.list({ prefix, cursor });
+      const keys = page.objects.map(object => object.key)
+        .filter(key => !derivedOnly || /\/(proxy_|audio_)[^/]+$/.test(key));
+      if (keys.length) await bucket.delete(keys);
+      deleted.push(...keys);
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+    return deleted;
   }
 
   private collectLocalFilesRecursively(dir: string, relBase = ""): string[] {
@@ -742,6 +771,11 @@ export class LocalStorageProvider implements StorageProvider {
     const deletedKeys: string[] = [];
 
     for (const mediaPrefix of prefixes) {
+      const bucket = workerMediaBucket.getStore();
+      if (bucket) {
+        deletedKeys.push(...await this.deleteBucketFiles(bucket, mediaPrefix + "/", true));
+        continue;
+      }
       const mediaDir = this.resolveSafePath(mediaPrefix);
       if (!existsSync(mediaDir)) continue;
       for (const mediaFolder of readdirSync(mediaDir)) {
@@ -777,6 +811,11 @@ export class LocalStorageProvider implements StorageProvider {
     const deletedKeys: string[] = [];
 
     for (const prefix of prefixes) {
+      const bucket = workerMediaBucket.getStore();
+      if (bucket) {
+        deletedKeys.push(...await this.deleteBucketFiles(bucket, prefix + "/"));
+        continue;
+      }
       const dir = this.resolveSafePath(prefix);
       if (!existsSync(dir)) continue;
       deletedKeys.push(...this.collectLocalFilesRecursively(dir, prefix));
@@ -791,6 +830,11 @@ export class LocalStorageProvider implements StorageProvider {
     deletedKeys: string[];
   }> {
     const cleanPrefix = prefix.replace(/^\/+/, "").replace(/\/+$/, "");
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) {
+      const deletedKeys = await this.deleteBucketFiles(bucket, cleanPrefix ? cleanPrefix + "/" : "");
+      return { deletedCount: deletedKeys.length, deletedKeys };
+    }
     const targetDir = cleanPrefix ? this.resolveSafePath(cleanPrefix) : this.rootDir;
     const deletedKeys = this.collectLocalFilesRecursively(targetDir, cleanPrefix);
     if (cleanPrefix) {

@@ -24,8 +24,10 @@ import {
 	isMusicPrompt,
 	isRemoveAudioPrompt,
 	isSoundEffectPrompt,
+	isTimelinePluginPrompt,
 	isTransformPrompt,
 } from "./prompt-detection";
+import { applyTimelinePlugin, captureEditTimeline } from "./timeline-plugins";
 import { insertOpenverseSoundEffect } from "@/sound-effects/timeline-insert";
 import type { OpenverseSoundEffect } from "@/sound-effects/types";
 import type { MediaAsset } from "@/media/types";
@@ -74,12 +76,17 @@ import {
 	stopGenerating,
 } from "./generation";
 import {
+	buildToolFallbackTextPatch,
+	computeEditJobThoughtSeconds,
 	fetchBackgroundEditJob,
+	liveStreamingJobIds,
 	parseEditJobToolCalls,
 	parseEditJobUsage,
-	startBackgroundEditJob,
+	resolveSyncedEditJobText,
+	startAndStreamBackgroundEditJob,
 	toHumanEditJobError,
 	type BackgroundEditJobRecord,
+	type LiveEditJobStreamEvent,
 } from "./edit-jobs";
 import {
 	forgetEdits,
@@ -88,6 +95,7 @@ import {
 	stopPicking,
 } from "./edit/run-edit";
 import type { GeminiEditTarget } from "./edit/types";
+import type { ElementRef } from "@/timeline/types";
 
 /** Something to attach: a project media asset or a file from disk. */
 export type GeminiAttachmentSource =
@@ -102,6 +110,7 @@ const uploadControllers = new Map<string, AbortController>();
 const attachedFileObjects = new Map<string, File>();
 const uploadedBackendVideos = new Map<string, string>();
 const displayedJobTools = new Set<string>();
+const syncedServerTextByJob = new Map<string, string>();
 
 function applyToolCallOutcome({
 	toolName,
@@ -116,6 +125,22 @@ function applyToolCallOutcome({
 	update: (change: (message: GeminiModelMessage) => GeminiModelMessage) => void;
 	applyTimeline: boolean;
 }) {
+	if (toolName === "animate_clip_zoom" || toolName === "mix_clip_audio") {
+		if (!applyTimeline) return;
+		if (result.success === false) {
+			toast.error(result.error || "Could not prepare clip keyframes.");
+			return;
+		}
+		try {
+			return applyTimelinePlugin(EditorCore.getInstance(), toolName, result);
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : "Could not apply clip keyframes.";
+			toast.error(reason);
+			update(message => ({ ...message, error: reason }));
+			// A stale or invalid target must not block later tools or run on a replacement clip.
+			return;
+		}
+	}
 	if (toolName === "compose_studio_layers") {
 		if (!applyTimeline) return;
 		const plan = result;
@@ -151,6 +176,10 @@ function applyToolCallOutcome({
 							? "Studio layers added. Animation is queued."
 							: "Studio layers added.",
 					);
+					const fallbackBlock = `### Studio Layers Added\n\n- Added **${outcome.count}** editable layer(s) to the timeline.${outcome.queued > 0 ? " Motion animation is queued." : ""}`;
+					update((message) =>
+						message.text.trim() ? message : { ...message, text: fallbackBlock },
+					);
 				}
 				if (outcome.errors.length > 0) toast.error(outcome.errors.join(" "));
 				return outcome.count > 0;
@@ -174,7 +203,9 @@ function applyToolCallOutcome({
 export function syncEditJobToChatAndTimeline({
 	job,
 	applyTimeline = true,
+	fromLiveStream = false,
 }: {
+	fromLiveStream?: boolean;
 	job: BackgroundEditJobRecord;
 	applyTimeline?: boolean;
 }): void {
@@ -198,7 +229,23 @@ export function syncEditJobToChatAndTimeline({
 			m.role === "model" &&
 			(m.id === job.modelMessageId || m.editJobId === job.jobId),
 	);
+	// While live SSE is actively streaming tokens for this job in this tab,
+	// ignore older in-flight Convex snapshots so tokens never roll backwards.
+	if (!fromLiveStream && isActiveJob && existingModel && liveStreamingJobIds.has(job.jobId)) {
+		return;
+	}
 	const modelId = existingModel?.id ?? job.modelMessageId;
+
+	const parsedUsage = parseEditJobUsage(job);
+	const isTerminal =
+		job.status === "completed" ||
+		job.status === "failed" ||
+		job.status === "stopped";
+	const incomingServerText = typeof job.text === "string" ? job.text : undefined;
+	const prevServerText = syncedServerTextByJob.get(job.jobId);
+	if (incomingServerText !== undefined) {
+		syncedServerTextByJob.set(job.jobId, incomingServerText);
+	}
 
 	if (!existingModel) {
 		const hasUserMsg = store.messages.some((m) => m.id === job.userMessageId);
@@ -211,12 +258,22 @@ export function syncEditJobToChatAndTimeline({
 				attachments: [],
 			});
 		}
+		const initialThoughtSeconds = computeEditJobThoughtSeconds({
+			thoughts: job.thoughts ?? "",
+			hasMainOutput: (job.text ?? "").length > 0,
+			isTerminal,
+			createdAt: job.createdAt,
+			updatedAt: job.updatedAt,
+		});
 		missing.push({
 			id: modelId,
 			role: "model",
 			editJobId: job.jobId,
 			text: job.text ?? "",
 			thoughts: job.thoughts ?? "",
+			...(initialThoughtSeconds !== undefined
+				? { thoughtSeconds: initialThoughtSeconds }
+				: {}),
 			processingSteps: job.processingSteps ?? 0,
 			status:
 				job.status === "completed"
@@ -234,12 +291,6 @@ export function syncEditJobToChatAndTimeline({
 	const update = (change: (message: GeminiModelMessage) => GeminiModelMessage) =>
 		getState().updateModelMessage({ id: modelId, update: change });
 
-	const parsedUsage = parseEditJobUsage(job);
-	const isTerminal =
-		job.status === "completed" ||
-		job.status === "failed" ||
-		job.status === "stopped";
-
 	update((message) => {
 		const prevUpdates = message.liveProgress?.updates ?? [];
 		const entry = job.detail ? `${job.step} (${job.detail})` : job.step;
@@ -250,11 +301,28 @@ export function syncEditJobToChatAndTimeline({
 					: [...prevUpdates.slice(-7), entry]
 				: prevUpdates;
 
+		const textSync = resolveSyncedEditJobText({
+			existingText: message.text,
+			incomingServerText,
+			prevServerText,
+		});
+		const computedThoughtSeconds = computeEditJobThoughtSeconds({
+			currentThoughtSeconds: message.thoughtSeconds,
+			thoughts: typeof job.thoughts === "string" ? job.thoughts : message.thoughts,
+			hasMainOutput: textSync.nextText.length > 0,
+			isTerminal,
+			createdAt: job.createdAt,
+			updatedAt: job.updatedAt,
+		});
+
 		return {
 			...message,
 			editJobId: job.jobId,
 			...(typeof job.thoughts === "string" ? { thoughts: job.thoughts } : {}),
-			...(typeof job.text === "string" ? { text: job.text } : {}),
+			...(textSync.shouldUpdate ? { text: textSync.nextText } : {}),
+			...(computedThoughtSeconds !== undefined
+				? { thoughtSeconds: computedThoughtSeconds }
+				: {}),
 			...(typeof job.processingSteps === "number"
 				? { processingSteps: job.processingSteps }
 				: {}),
@@ -289,6 +357,23 @@ export function syncEditJobToChatAndTimeline({
 		};
 	});
 
+	syncEditJobTools(job, applyTimeline, update);
+
+	if (job.status === "completed") {
+		getState().finishTurn({
+			interactionId: job.interactionId ?? null,
+			usage: parsedUsage,
+		});
+	}
+
+}
+
+// The snapshot and live paths share the same ordered, persisted timeline cursor.
+function syncEditJobTools(
+	job: BackgroundEditJobRecord,
+	applyTimeline: boolean,
+	update: (change: (message: GeminiModelMessage) => GeminiModelMessage) => void,
+) {
 	const calls = parseEditJobToolCalls(job);
 	const editor = EditorCore.getInstance();
 	const project = editor.project.getActiveOrNull();
@@ -312,14 +397,29 @@ export function syncEditJobToChatAndTimeline({
 	if (ready && job.status === "completed" && count === calls.length) {
 		editor.project.recordEditProgress(job.jobId, count, true);
 	}
+}
 
-	if (job.status === "completed") {
-		getState().finishTurn({
-			interactionId: job.interactionId ?? null,
-			usage: parsedUsage,
-		});
-	}
-
+// A new subscription starts with the server's complete prefix, even after a reconnect.
+export function createLiveEditJobSync() {
+	let job: BackgroundEditJobRecord | undefined;
+	return (event: LiveEditJobStreamEvent) => {
+		if (event.type === "job_started" || event.type === "snapshot" ||
+			event.type === "done" || event.type === "stopped" || event.type === "error") {
+			if (event.job) {
+				job = { ...event.job, toolCalls: parseEditJobToolCalls(event.job) };
+				syncEditJobToChatAndTimeline({ job, fromLiveStream: true });
+			}
+			return;
+		}
+		if (event.type !== "tool_result" || !job || getState().projectId !== job.projectId) return;
+		const calls = job.toolCalls ?? [];
+		// A duplicate is already covered. A missing prefix is reconciled by the next snapshot.
+		if (event.toolIndex !== calls.length) return;
+		const { toolName, result } = event;
+		job = { ...job, toolCalls: [...calls, { toolName, result }] };
+		const id = job.modelMessageId;
+		syncEditJobTools(job, true, (update) => getState().updateModelMessage({ id, update }));
+	};
 }
 
 function toBackendUrl(rawUrl?: unknown): string | undefined {
@@ -490,6 +590,25 @@ async function resolveActiveVideoFilename({
 	}
 
 	return { projectId };
+}
+
+function toolFallbackPatch({
+	message,
+	fallbackText,
+	preserveStreamedText,
+	failed = false,
+}: {
+	message: GeminiModelMessage;
+	fallbackText: string;
+	preserveStreamedText: boolean;
+	failed?: boolean;
+}) {
+	return buildToolFallbackTextPatch({
+		currentText: message.text,
+		fallbackText,
+		preserveStreamedText,
+		failed,
+	});
 }
 
 function applyBackendToolResult({
@@ -881,7 +1000,7 @@ function applyBackendToolResult({
 
 		update((message) => ({
 			...message,
-			...(preserveStreamedText ? {} : { status: "done", text: fallbackText }),
+			...toolFallbackPatch({ message, fallbackText, preserveStreamedText }),
 			transform: {
 				backend: "gemini",
 				mode: "caption",
@@ -953,7 +1072,7 @@ function applyBackendToolResult({
 
 		update((message) => ({
 			...message,
-			...(preserveStreamedText ? {} : { status: "done", text: fallbackText }),
+			...toolFallbackPatch({ message, fallbackText, preserveStreamedText }),
 			transform: {
 				backend: "hono",
 				mode: "sound_effects",
@@ -988,7 +1107,7 @@ function applyBackendToolResult({
 
 		update((message) => ({
 			...message,
-			...(preserveStreamedText ? {} : { status: "done", text: fallbackText }),
+			...toolFallbackPatch({ message, fallbackText, preserveStreamedText }),
 			transform: {
 				backend: "hono",
 				mode: "create_music",
@@ -1023,7 +1142,7 @@ function applyBackendToolResult({
 
 		update((message) => ({
 			...message,
-			...(preserveStreamedText ? {} : { status: "done", text: fallbackText }),
+			...toolFallbackPatch({ message, fallbackText, preserveStreamedText }),
 			transform: {
 				backend: "hono",
 				mode: "remove_audio",
@@ -1080,7 +1199,7 @@ function applyBackendToolResult({
 		update((message) => ({
 			...message,
 			liveProgress: undefined,
-			...(preserveStreamedText ? {} : { status: failed ? "error" : "done", text: fallbackText }),
+			...toolFallbackPatch({ message, fallbackText, preserveStreamedText, failed }),
 			transform: {
 				backend: "veo",
 				mode: "veo_generate",
@@ -1123,7 +1242,7 @@ function applyBackendToolResult({
 
 		update((message) => ({
 			...message,
-			...(preserveStreamedText ? {} : { status: "done", text: fallbackText }),
+			...toolFallbackPatch({ message, fallbackText, preserveStreamedText }),
 			transform: {
 				backend: "colab",
 				mode: "colab_faceswap",
@@ -1164,7 +1283,7 @@ function applyBackendToolResult({
 
 	update((message) => ({
 		...message,
-		...(preserveStreamedText ? {} : { status: failed ? "error" : "done", text: fallbackText }),
+		...toolFallbackPatch({ message, fallbackText, preserveStreamedText, failed }),
 		transform: {
 			backend: "hono",
 			mode: toolName === "video_effects" || result.tool === "video_effects" ? "video_effects" : "hono_direct",
@@ -1614,6 +1733,7 @@ export async function sendDraft() {
 	const state = getState();
 	if (!isDraftSendable(state)) return;
 	const draftPrompt = state.draftText.trim();
+	const wantsTimelinePlugin = isTimelinePluginPrompt(draftPrompt);
 	const editorForSkill = EditorCore.getInstance();
 	const wantsStudioLayers = Boolean(getActiveStudioSkill(editorForSkill.project.getActiveOrNull()?.settings)) ||
 		/\b(?:editable layers|animation layers?|transparent overlays?|paris|eiffel tower|(?:brush|hand-drawn) underline)\b/i.test(draftPrompt);
@@ -1635,6 +1755,7 @@ export async function sendDraft() {
 
 	if (state.editTarget) {
 		const isToolOrCaptionStyleOnVideo =
+			wantsTimelinePlugin ||
 			wantsStudioLayers ||
 			(isCaptionStylePrompt(draftPrompt) && hasExistingCaptions) ||
 			isEffectEditPrompt(draftPrompt) ||
@@ -1726,6 +1847,7 @@ export async function sendDraft() {
 	}
 
 	const wantsAgentEffectTools =
+		wantsTimelinePlugin ||
 		wantsStudioLayers ||
 		userMessage.attachments.length > 0 ||
 		isSoundEffectPrompt(userMessage.text) ||
@@ -1756,7 +1878,7 @@ export async function sendDraft() {
 		}
 	}
 
-	if (!wantsStudioLayers && isCaptionStylePrompt(userMessage.text) && hasExistingCaptions && !isSoundEffectPrompt(userMessage.text)) {
+	if (!wantsTimelinePlugin && !wantsStudioLayers && isCaptionStylePrompt(userMessage.text) && hasExistingCaptions && !isSoundEffectPrompt(userMessage.text)) {
 		try {
 			const editor = EditorCore.getInstance();
 			const { summary, applied } = await runCaptionAiEditTurn({
@@ -1779,7 +1901,7 @@ export async function sendDraft() {
 		}
 	}
 
-	await runTurn({ userMessage, modelMessageId: modelMessage.id });
+	await runTurn({ userMessage, modelMessageId: modelMessage.id, picked: state.editTarget });
 }
 
 /** Runs the last turn again after it failed or was stopped. */
@@ -1810,15 +1932,18 @@ export async function retryLastTurn() {
 async function runTurn({
 	userMessage,
 	modelMessageId,
+	picked,
 }: {
 	userMessage: GeminiUserMessage;
 	modelMessageId: string;
+	picked?: ElementRef | null;
 }) {
 	const state = getState();
 	const controller = beginGeneration();
 	const editor = EditorCore.getInstance();
 	const project = editor.project.getActiveOrNull();
 	const projectSkill = getActiveStudioSkill(project?.settings);
+	const timeline = captureEditTimeline(editor, picked);
 	const jobId = `edit-job-${Date.now()}-${generateUUID().slice(0, 8)}`;
 
 	setActiveServerEditJobId(jobId);
@@ -1851,10 +1976,10 @@ async function runTurn({
 		editJobId: jobId,
 		status: "streaming",
 		liveProgress: {
-			step: "Starting edit on server...",
+			step: "Connecting live to AI editor...",
 			current: 4,
 			total: 100,
-			updates: ["Starting edit on server..."],
+			updates: ["Connecting live to AI editor..."],
 		},
 	}));
 
@@ -1880,73 +2005,208 @@ async function runTurn({
 			(m) => m.id !== userMessage.id && m.id !== modelMessageId,
 		);
 		const historyTurns = buildCompactHistoryTurns(priorMessages);
+		const startedAt = Date.now();
+		const syncLiveEdit = createLiveEditJobSync();
 
-		const startedJob = await startBackgroundEditJob({
-			jobId,
-			userMessageId: userMessage.id,
-			modelMessageId,
-			text: userMessage.text,
-			attachments: userMessage.attachments.flatMap((attachment) =>
-				attachment.fileName
-					? [
-							{
-								name: attachment.fileName,
-								agentic:
-									attachment.kind === "video" &&
-									(attachment.durationSeconds ?? 0) >=
-										GEMINI_AGENTIC_VIDEO_MIN_SECONDS,
+		const appendLiveStep = (
+			prev: string[] | undefined,
+			step: string,
+			detail?: string,
+		) => {
+			const entry = detail ? `${step} (${detail})` : step;
+			const list = prev ?? [];
+			return list.at(-1) === entry ? list : [...list.slice(-7), entry];
+		};
+
+		liveStreamingJobIds.add(jobId);
+
+		const streamResult = await startAndStreamBackgroundEditJob({
+			body: {
+				jobId,
+				userMessageId: userMessage.id,
+				modelMessageId,
+				text: userMessage.text,
+				attachments: userMessage.attachments.flatMap((attachment) =>
+					attachment.fileName
+						? [
+								{
+									name: attachment.fileName,
+									agentic:
+										attachment.kind === "video" &&
+										(attachment.durationSeconds ?? 0) >=
+											GEMINI_AGENTIC_VIDEO_MIN_SECONDS,
+								},
+							]
+						: [],
+				),
+				previousInteractionId: state.previousInteractionId ?? undefined,
+				...(historyTurns.length > 0 ? { historyTurns } : {}),
+				thinkingLevel: state.thinkingLevel,
+				model: state.model,
+				videoFilename,
+				projectId: resolvedProjectId,
+				timeline,
+				projectSkill,
+				userSkill,
+				usePersonalStyle,
+			},
+			signal: controller.signal,
+			onEvent: (event) => {
+				if (controller.signal.aborted) return;
+				syncLiveEdit(event);
+				switch (event.type) {
+					case "stage":
+						update((message) => ({
+							...message,
+							status: "streaming",
+							liveProgress: {
+								step: event.step,
+								detail: event.detail,
+								current: event.progress ?? message.liveProgress?.current,
+								total: 100,
+								updates: appendLiveStep(
+									message.liveProgress?.updates,
+									event.step,
+									event.detail,
+								),
 							},
-						]
-					: [],
-			),
-			previousInteractionId: state.previousInteractionId ?? undefined,
-			...(historyTurns.length > 0 ? { historyTurns } : {}),
-			thinkingLevel: state.thinkingLevel,
-			model: state.model,
-			videoFilename,
-			projectId: resolvedProjectId,
-			projectSkill,
-			userSkill,
-			usePersonalStyle,
+						}));
+						break;
+					case "interaction":
+						getState().finishTurn({ interactionId: event.id, usage: null });
+						break;
+					case "thought":
+						update((message) => ({
+							...message,
+							status: "streaming",
+							thoughts: message.thoughts + event.text,
+						}));
+						break;
+					case "text":
+						update((message) => ({
+							...message,
+							status: "streaming",
+							text: message.text + event.text,
+							thoughtSeconds:
+								message.thoughtSeconds ??
+								(message.thoughts.trim()
+									? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
+									: undefined),
+						}));
+						break;
+					case "processing":
+						update((message) => ({
+							...message,
+							status: "streaming",
+							processingSteps: message.processingSteps + 1,
+						}));
+						break;
+					case "progress": {
+						const currentProgress =
+							typeof event.current === "number" &&
+							typeof event.total === "number" &&
+							event.total > 0
+								? Math.round(
+										25 +
+											Math.min(1, Math.max(0, event.current / event.total)) *
+												65,
+									)
+								: undefined;
+						update((message) => ({
+							...message,
+							status: "streaming",
+							liveProgress: {
+								step: event.step,
+								detail: event.detail,
+								current: Math.max(
+									message.liveProgress?.current ?? 20,
+									currentProgress ?? message.liveProgress?.current ?? 20,
+								),
+								total: 100,
+								updates: appendLiveStep(
+									message.liveProgress?.updates,
+									event.step,
+									event.detail,
+								),
+							},
+						}));
+						break;
+					}
+					case "error":
+						liveStreamingJobIds.delete(jobId);
+						if (!event.job) {
+							update((message) => ({
+								...message,
+								status: "error",
+								liveProgress: undefined,
+								error: toHumanEditJobError(
+									event.message,
+									"Editing paused due to a temporary issue. Please retry.",
+								),
+							}));
+						}
+						break;
+				}
+			},
 		});
 
-		syncEditJobToChatAndTimeline({ job: startedJob, applyTimeline: true });
+		liveStreamingJobIds.delete(jobId);
 
-		// Watch server job until terminal state OR UI watcher is detached.
-		// Closing browser/tab or switching routes NEVER stops the server job; only user Stop does.
-		while (!controller.signal.aborted) {
-			await new Promise<void>((resolve) => {
-				const timer = setTimeout(resolve, 1050);
-				controller.signal.addEventListener(
-					"abort",
-					() => {
-						clearTimeout(timer);
-						resolve();
-					},
-					{ once: true },
-				);
-			});
-			if (controller.signal.aborted) break;
+		// If the SSE stream closed early or returned 202 JSON, recover seamlessly from
+		// the background job on the server until terminal completion.
+		if (!streamResult.streamedToTerminal && !controller.signal.aborted) {
+			update((message) =>
+				message.liveProgress
+					? {
+							...message,
+							liveProgress: {
+								...message.liveProgress,
+								step: "Continuing live sync from background job...",
+								updates: appendLiveStep(
+									message.liveProgress.updates,
+									"Continuing live sync from background job...",
+								),
+							},
+						}
+					: message,
+			);
 
-			try {
-				const snapshot = await fetchBackgroundEditJob(jobId);
+			// Watch server job until terminal state OR UI watcher is detached.
+			// Closing browser/tab or switching routes NEVER stops the server job; only user Stop does.
+			while (!controller.signal.aborted) {
+				await new Promise<void>((resolve) => {
+					const timer = setTimeout(resolve, 1050);
+					controller.signal.addEventListener(
+						"abort",
+						() => {
+							clearTimeout(timer);
+							resolve();
+						},
+						{ once: true },
+					);
+				});
 				if (controller.signal.aborted) break;
-				if (!snapshot) {
-					update((message) => ({
-						...message, status: "error", liveProgress: undefined,
-						error: "This edit is no longer available. Retry the edit.",
-					}));
-					break;
-				}
 
-				syncEditJobToChatAndTimeline({ job: snapshot, applyTimeline: true });
+				try {
+					const snapshot = await fetchBackgroundEditJob(jobId);
+					if (controller.signal.aborted) break;
+					if (!snapshot) {
+						update((message) => ({
+							...message, status: "error", liveProgress: undefined,
+							error: "This edit is no longer available. Retry the edit.",
+						}));
+						break;
+					}
 
-				if (snapshot.status === "completed") break;
-				if (snapshot.status === "failed" || snapshot.status === "stopped") {
-					break;
+					syncEditJobToChatAndTimeline({ job: snapshot, applyTimeline: true });
+
+					if (snapshot.status === "completed") break;
+					if (snapshot.status === "failed" || snapshot.status === "stopped") {
+						break;
+					}
+				} catch {
+					// Transient poll error; keep watching without stopping server job
 				}
-			} catch {
-				// Transient poll error; keep watching without stopping server job
 			}
 		}
 	} catch (error) {
@@ -1962,6 +2222,7 @@ async function runTurn({
 			}));
 		}
 	} finally {
+		liveStreamingJobIds.delete(jobId);
 		endGeneration({ controller });
 	}
 }

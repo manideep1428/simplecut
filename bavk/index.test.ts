@@ -1,3 +1,4 @@
+import * as convex from "./convex-client";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -593,67 +594,73 @@ describe("Hono Media Backend Tests", () => {
 
   describe("Captions, Bunny/Local Storage & Vertex AI Routes", () => {
     it("supports chunked upload session, Range CDN streaming, and project derived-file cleanup", async () => {
-      const initRes = await server.fetch(
-        new Request("http://localhost:3000/api/media/upload-init", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            projectId: "proj_cap_test",
-            mediaId: "med_cap_1",
-            filename: "sample.mp4",
-            mimeType: "video/mp4",
-            fileSize: 10,
-          }),
-        })
-      );
-      expect(initRes.status).toBe(200);
-      const initBody = (await initRes.json()) as {
-        success: boolean;
-        strategy: { kind: string; uploadId: string; objectKey: string; cdnUrl: string };
-      };
-      expect(initBody.success).toBe(true);
-      expect(initBody.strategy.objectKey).toBe(
-        "projects/proj_cap_test/media/med_cap_1/original/sample.mp4"
-      );
+      const oldSecret = process.env.BAVK_INTERNAL_SECRET;
+      process.env.BAVK_INTERNAL_SECRET = "upload-test-proxy";
+      const headers = { "x-workos-user-id": "upload-user", "x-bavk-internal-secret": "upload-test-proxy" };
+      const owner = spyOn(convex, "convexGetProjectOwner").mockResolvedValue("upload-user");
+      try {
+        const initRes = await server.fetch(
+          new Request("http://localhost:3000/api/media/upload-init", {
+            method: "POST",
+            headers: { ...headers, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              projectId: "proj_cap_test",
+              mediaId: "med_cap_1",
+              filename: "sample.mp4",
+              mimeType: "video/mp4",
+              fileSize: 10,
+            }),
+          })
+        );
+        expect(initRes.status).toBe(200);
+        const initBody = (await initRes.json()) as {
+          success: boolean;
+          strategy: { kind: string; uploadId: string; objectKey: string; cdnUrl: string };
+        };
+        expect(initBody.success).toBe(true);
+        expect(initBody.strategy.objectKey).toBe(
+          "users/upload-user/projects/proj_cap_test/media/med_cap_1/original/sample.mp4"
+        );
 
-      const chunkRes = await server.fetch(
-        new Request(
-          `http://localhost:3000/api/media/upload-chunk?uploadId=${initBody.strategy.uploadId}&chunkIndex=0`,
-          {
-            method: "PUT",
-            body: new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
-          }
-        )
-      );
-      expect(chunkRes.status).toBe(200);
+        const chunkRes = await server.fetch(
+          new Request(
+            `http://localhost:3000/api/media/upload-chunk?uploadId=${initBody.strategy.uploadId}&chunkIndex=0`,
+            {
+              method: "PUT", headers,
+              body: new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            }
+          )
+        );
+        expect(chunkRes.status).toBe(200);
 
-      const completeRes = await server.fetch(
-        new Request("http://localhost:3000/api/media/upload-complete", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ uploadId: initBody.strategy.uploadId, totalChunks: 1 }),
-        })
-      );
-      expect(completeRes.status).toBe(200);
+        const completeRes = await server.fetch(
+          new Request("http://localhost:3000/api/media/upload-complete", {
+            method: "POST",
+            headers: { ...headers, "Content-Type": "application/json" },
+            body: JSON.stringify({ uploadId: initBody.strategy.uploadId, totalChunks: 1 }),
+          })
+        );
+        expect(completeRes.status).toBe(200);
 
-      const rangeUrl = initBody.strategy.cdnUrl.startsWith("http")
-        ? initBody.strategy.cdnUrl
-        : `http://localhost:3000${initBody.strategy.cdnUrl}`;
-      const rangeRes = initBody.strategy.cdnUrl.startsWith("http")
-        ? await fetch(rangeUrl, { headers: { Range: "bytes=0-3" } })
-        : await server.fetch(new Request(rangeUrl, { headers: { Range: "bytes=0-3" } }));
-      expect([200, 206]).toContain(rangeRes.status);
-      if (rangeRes.status === 206) {
+        const rangeUrl = initBody.strategy.cdnUrl.startsWith("http")
+          ? initBody.strategy.cdnUrl
+          : `http://localhost:3000${initBody.strategy.cdnUrl}`;
+        const rangeRes = await server.fetch(new Request(rangeUrl, { headers: { ...headers, Range: "bytes=0-3" } }));
+        expect(rangeRes.status).toBe(206);
         expect(rangeRes.headers.get("Content-Range")).toContain("bytes 0-3/");
-      }
 
-      const cleanupRes = await server.fetch(
-        new Request("http://localhost:3000/api/media/project/proj_cap_test", {
-          method: "DELETE",
-        })
-      );
-      expect(cleanupRes.status).toBe(200);
-      await getStorageProvider().deleteObject(initBody.strategy.objectKey).catch(() => {});
+        const cleanupRes = await server.fetch(
+          new Request("http://localhost:3000/api/media/project/proj_cap_test", {
+            method: "DELETE", headers,
+          })
+        );
+        expect(cleanupRes.status).toBe(200);
+        await getStorageProvider().deleteObject(initBody.strategy.objectKey).catch(() => {});
+      } finally {
+        owner.mockRestore();
+        if (oldSecret === undefined) delete process.env.BAVK_INTERNAL_SECRET;
+        else process.env.BAVK_INTERNAL_SECRET = oldSecret;
+      }
     }, 20000);
 
     it("rejects video uploads on /api/captions/transcribe (only compact audio allowed)", async () => {
@@ -755,18 +762,10 @@ describe("Hono Media Backend Tests", () => {
       expect(typeof body.counts?.projects).toBe("number");
     }, 15000);
 
-    it("GET /api/convex/projects reads projects from Convex via bavk", async () => {
+    it("requires a session to list Convex projects", async () => {
       const res = await server.fetch(new Request("http://localhost:3000/api/convex/projects"));
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as {
-        success: boolean;
-        count: number;
-        projects: Array<{ projectId: string; name: string }>;
-      };
-      expect(body.success).toBe(true);
-      expect(Array.isArray(body.projects)).toBe(true);
-      expect(body.count).toBe(body.projects.length);
-    }, 15000);
+      expect(res.status).toBe(401);
+    });
 
     it("POST /api/gemini/chat streams SSE tool_result for Gemini tool calls by default", async () => {
       const res = await server.fetch(
@@ -788,52 +787,69 @@ describe("Hono Media Backend Tests", () => {
       expect(sse).toContain('"type":"done"');
     }, 70000);
 
-    it("GET /api/convex/media returns persisted records and POST /api/convex/media validates input", async () => {
-      const badRes = await server.fetch(
-        new Request("http://localhost:3000/api/convex/media", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ projectId: "proj_only" }),
-        })
-      );
-      expect(badRes.status).toBe(400);
+    it("requires a session to read or write Convex media", async () => {
+      for (const method of ["GET", "POST"]) {
+        const res = await server.fetch(new Request("http://localhost:3000/api/convex/media", { method }));
+        expect(res.status).toBe(401);
+      }
+    });
 
-      const listRes = await server.fetch(
-        new Request("http://localhost:3000/api/convex/media")
-      );
-      expect(listRes.status).toBe(200);
-      const listJson = (await listRes.json()) as {
-        success: boolean;
-        count: number;
-        media: unknown[];
-      };
-      expect(listJson.success).toBe(true);
-      expect(Array.isArray(listJson.media)).toBe(true);
-    }, 15000);
+    it("lists records for the signed-in user and validates media registration", async () => {
+      const oldSecret = process.env.BAVK_INTERNAL_SECRET;
+      process.env.BAVK_INTERNAL_SECRET = "list-test-proxy";
+      const headers = { "x-workos-user-id": "viewer", "x-bavk-internal-secret": "list-test-proxy" };
+      const projects = spyOn(convex, "convexListProjects").mockResolvedValue([]);
+      const media = spyOn(convex, "convexListMediaRecords").mockResolvedValue([{ mediaId: "clip" }]);
+      try {
+        const list = await server.fetch(new Request("http://localhost/api/convex/projects", { headers }));
+        expect(await list.json()).toMatchObject({ count: 0, projects: [] });
+        const records = await server.fetch(new Request("http://localhost/api/convex/media", { headers }));
+        expect(await records.json()).toMatchObject({ count: 1, media: [{ mediaId: "clip" }] });
+        expect(media).toHaveBeenCalledWith(undefined, "viewer");
+        const invalid = await server.fetch(new Request("http://localhost/api/convex/media", {
+          method: "POST", headers, body: "{}",
+        }));
+        expect(invalid.status).toBe(400);
+      } finally {
+        media.mockRestore();
+        projects.mockRestore();
+        if (oldSecret === undefined) delete process.env.BAVK_INTERNAL_SECRET;
+        else process.env.BAVK_INTERNAL_SECRET = oldSecret;
+      }
+    });
 
     it("POST /api/media/upload-register returns CDN objectKey and storageProvider", async () => {
-      const res = await server.fetch(
-        new Request("http://localhost:3000/api/media/upload-register", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            projectId: "proj_test_bunny",
-            mediaId: "med_bunny_1",
-            filename: "sample.mp4",
-          }),
-        })
-      );
-      expect(res.status).toBe(200);
-      const body = (await res.json()) as {
-        success: boolean;
-        objectKey: string;
-        cdnUrl: string;
-        storageProvider: string;
-      };
-      expect(body.success).toBe(true);
-      expect(body.objectKey).toContain("proj_test_bunny/media/med_bunny_1/original/sample.mp4");
-      expect(body.cdnUrl).toContain("sample.mp4");
-      expect(["bunny", "local"]).toContain(body.storageProvider);
+      const oldSecret = process.env.BAVK_INTERNAL_SECRET;
+      process.env.BAVK_INTERNAL_SECRET = "register-test-proxy";
+      const owner = spyOn(convex, "convexGetProjectOwner").mockResolvedValue("upload-user");
+      try {
+        const res = await server.fetch(
+          new Request("http://localhost:3000/api/media/upload-register", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "x-workos-user-id": "upload-user", "x-bavk-internal-secret": "register-test-proxy" },
+            body: JSON.stringify({
+              projectId: "proj_test_bunny",
+              mediaId: "med_bunny_1",
+              filename: "sample.mp4",
+            }),
+          })
+        );
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as {
+          success: boolean;
+          objectKey: string;
+          cdnUrl: string;
+          storageProvider: string;
+        };
+        expect(body.success).toBe(true);
+        expect(body.objectKey).toContain("proj_test_bunny/media/med_bunny_1/original/sample.mp4");
+        expect(body.cdnUrl).toContain("sample.mp4");
+        expect(["bunny", "local"]).toContain(body.storageProvider);
+      } finally {
+        owner.mockRestore();
+        if (oldSecret === undefined) delete process.env.BAVK_INTERNAL_SECRET;
+        else process.env.BAVK_INTERNAL_SECRET = oldSecret;
+      }
     });
 
     it("getStorageProvider normalizes Bunny CDN URL when configured and safely ignores placeholders", () => {
@@ -855,9 +871,12 @@ describe("Hono Media Backend Tests", () => {
           "https://my-test-zone.b-cdn.net/projects/p1/media/m1/original/clip.mp4"
         );
       } finally {
-        process.env.BUNNY_STORAGE_ZONE = prevZone;
-        process.env.BUNNY_STORAGE_ACCESS_KEY = prevKey;
-        process.env.BUNNY_CDN_URL = prevCdn;
+        if (prevZone === undefined) delete process.env.BUNNY_STORAGE_ZONE;
+        else process.env.BUNNY_STORAGE_ZONE = prevZone;
+        if (prevKey === undefined) delete process.env.BUNNY_STORAGE_ACCESS_KEY;
+        else process.env.BUNNY_STORAGE_ACCESS_KEY = prevKey;
+        if (prevCdn === undefined) delete process.env.BUNNY_CDN_URL;
+        else process.env.BUNNY_CDN_URL = prevCdn;
         getStorageProvider();
       }
     });

@@ -3,7 +3,7 @@
  * and Gemini Files API upload/poll/delete/content streaming.
  */
 import { Hono } from "hono";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { open, readFile, rm, stat } from "node:fs/promises";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +20,7 @@ import {
 } from "@google/genai";
 import { generateImage } from "ai";
 import { z } from "zod";
+import { describeTimeline, timelineSchema, type EditTimeline } from "./plugins/timeline";
 import {
   DEFAULT_GEMINI_MODEL,
   GEMINI_EDIT_ELEMENT_TYPES,
@@ -74,6 +75,9 @@ import {
 } from "./agent-skills";
 import {
   convexGetActiveUserSkill,
+  editWorkerContext,
+  takeEditWorkflowInput,
+  type EditWorkerClaim,
   convexReadEditJob,
   convexListEditJobs,
   convexLatestEditJob,
@@ -85,17 +89,18 @@ import {
   syncCdnMediaToConvex,
   syncTransformJobToConvex,
 } from "./convex-client";
+import { getBavkInternalSecret } from "./env-config";
 import { assertProjectAccess, getRequestUserContext } from "./auth-context";
 import { getStorageProvider } from "./storage/provider";
 import { toHumanStyleError } from "./style-onboarding";
-import { getUploadRoot, scheduleBackgroundTask, writeFileData } from "./runtime-io";
+import { getUploadRoot, isWorkersRuntime, scheduleBackgroundTask, workerMediaBucket, writeFileData } from "./runtime-io";
 
 const UPLOAD_ROOT = getUploadRoot();
 const VIDEO_UPLOAD_DIR = join(UPLOAD_ROOT, "video");
 const AUDIO_UPLOAD_DIR = join(UPLOAD_ROOT, "audio");
 const IMAGE_UPLOAD_DIR = join(UPLOAD_ROOT, "image");
 const MAX_INLINE_MEDIA_BYTES = 18 * 1024 * 1024;
-const MAX_TOOL_ROUNDS = 4;
+const MAX_TOOL_ROUNDS = 6;
 const BACKGROUND_EDIT_TIMEOUT_MS = 60 * 60 * 1000;
 
 export interface BackgroundEditJobRecord {
@@ -123,7 +128,65 @@ export interface BackgroundEditJobRecord {
   updatedAt: number;
 }
 
+const liveJobs = new Map<string, BackgroundEditJobRecord>();
 const editJobAbortControllers = new Map<string, AbortController>();
+type LiveEditJobListener = (event: Record<string, unknown>) => void;
+const editJobListeners = new Map<string, Set<LiveEditJobListener>>();
+
+function emitEditJobEvent(jobId: string, event: Record<string, unknown>) {
+  const listeners = editJobListeners.get(jobId);
+  if (!listeners || listeners.size === 0) return;
+  for (const listener of listeners) {
+    try {
+      listener(event);
+    } catch {
+      // Listener closed
+    }
+  }
+}
+
+function describeToolProgressStep(toolName: string): string {
+  switch (toolName) {
+    case "veo_video_generate":
+      return "Editing / generating AI video (Omni Flash 1.2)...";
+    case "hono_media_transform":
+      return "Rendering video transformation...";
+    case "caption":
+      return "Transcribing speech & building captions...";
+    case "style_captions":
+      return "Styling captions on timeline...";
+    case "apply_timeline_effect":
+      return "Applying visual effect to timeline...";
+    case "list_available_effects":
+      return "Checking available video effects...";
+    case "animate_clip_zoom":
+      return "Preparing camera movement...";
+    case "mix_clip_audio":
+      return "Preparing volume keyframes...";
+    case "edit_timeline_timing":
+      return "Adjusting timeline clip timing...";
+    case "undo_last_edit":
+      return "Undoing recent timeline edit...";
+    case "create_music":
+      return "Composing AI background music...";
+    case "sound_effects":
+      return "Searching & placing sound effects...";
+    case "remove_audio":
+      return "Removing audio track from video...";
+    case "video_effects":
+      return "Applying face-tracking video effect...";
+    case "face_swap":
+      return "Running face swap & depth mask pipeline...";
+    case "compose_studio_layers":
+      return "Composing editable Studio layers...";
+    case "open_live_preview":
+      return "Opening live video preview...";
+    case "open_studio_editor":
+      return "Opening Studio timeline editor...";
+    default:
+      return `Running ${toolName.replace(/_/g, " ")}...`;
+  }
+}
 
 const chatSessions = new Map<string, Content[]>();
 const vertexModelCooldown = new Map<string, number>();
@@ -226,6 +289,11 @@ function resolveBavkFilePath(name: string): {
   };
 }
 
+function attachmentStorageKey(ownerId: string | undefined, name: string) {
+  if (!ownerId) throw new AttachmentError("Sign in to access this file.");
+  return `_attachments/${encodeURIComponent(ownerId)}/${name}`;
+}
+
 function resolveUploadedMediaPath(filename?: string): {
   filePath?: string;
   filename?: string;
@@ -309,6 +377,7 @@ CORE RULES:
 - Keep responses and context lean: activate only the matching skill when needed and immediately invoke the matching tool—never output checklists of suggested manual steps instead of performing the edit.
 - Use "hono_media_transform" for rendered cuts, trims, speed adjustments, audio extraction, and basic filters. Use "remove_audio" for a rendered mute. The backend runs bounded work locally and routes heavier renders to E2B. Use "video_effects" for the face-tracking effects.
 - Use "veo_video_generate" with task="edit" and useSourceClip=true for ANY AI visual video editing or style transformation on an attached or active video (e.g. "make into anime style", cartoon, Pixar, Ghibli, cyberpunk, background swap, lighting/weather edit), or task="extend" to continue a clip. Never use FFmpeg filters for generative restyling and never force durationSeconds to 5s when editing a source clip—the workflow dynamically reads input video duration, splits clips > 15s (e.g. 30s -> 15s + 15s) inside an isolated sandbox, runs Omni Flash per segment, and combines all edited segments into one final playable video. If the tool returns success=false, clearly explain the exact error returned instead of claiming the video was transformed.
+- For existing timeline clips, use "animate_clip_zoom" for zooms and punch-ins, and "mix_clip_audio" for audio fades or timed ducking. These produce editable keyframes. Keep camera instructions for newly generated footage in the generation prompt.
 - Use live timeline tools ("edit_timeline_timing", "apply_timeline_effect", "style_captions", "undo_last_edit") for non-destructive timeline edits, and "open_live_preview" / "open_studio_editor" to control the view.
 - For standard captions, use "caption" for editable speech cues or "style_captions" for native fonts, placement, and presets. Plain requests for captions use this standard path. If a request for stylized captions could mean either a built-in style or a custom animation, ask "Standard editable captions or custom animated captions?" once. When custom animation is requested, keep the words editable and use separate animation layers for supported accents. Use "create_music" or "face_swap" for AI music or masking.
 - For a composition with editable layers, call "compose_studio_layers" once. Use it for Paris animations, transparent overlays, hand-drawn underlines, and mixed text and sound compositions. When provided, inspect the reference video to identify placement and timing. Describe a returned animation as queued; Studio reports when it is ready.
@@ -362,6 +431,7 @@ const chatRequestSchema = z
     model: z
       .enum(GEMINI_MODELS.map((m) => m.id) as [GeminiModelId, ...GeminiModelId[]])
       .optional(),
+    timeline: timelineSchema.optional(),
     videoFilename: z.string().trim().max(260).optional(),
     projectId: z.string().trim().max(120).optional(),
     projectSkill: z.object({
@@ -409,6 +479,7 @@ const backgroundEditJobStartSchema = z
     model: z
       .enum(GEMINI_MODELS.map((m) => m.id) as [GeminiModelId, ...GeminiModelId[]])
       .optional(),
+    timeline: timelineSchema.optional(),
     videoFilename: z.string().trim().max(260).optional(),
     projectId: z.string().trim().min(1).max(120),
     projectSkill: z
@@ -490,7 +561,7 @@ async function resolveChatExecutionInputs({
   interactionId: string;
 }> {
   const resolvedMedia = await Promise.all(
-    attachments.map((attachment) => toMediaPart({ ai, attachment }))
+    attachments.map((attachment) => toMediaPart({ ai, attachment, ownerId: userId }))
   );
 
   let activeMedia = resolvedMedia.find(
@@ -640,7 +711,7 @@ async function persistGeneratedEditMedia({
       filePath: localPath,
       contentType: mimeType,
     });
-    if (putRes.cdnUrl && storage.name !== "local") {
+    if (putRes.cdnUrl && (storage.name !== "local" || workerMediaBucket.getStore())) {
       toolResult.cdnUrl = putRes.cdnUrl;
       toolResult.storageKey = putRes.key;
     }
@@ -661,6 +732,7 @@ async function persistGeneratedEditMedia({
         typeof toolResult.streamUrl === "string" ? toolResult.streamUrl : putRes.cdnUrl,
     });
   } catch (err) {
+    if (isWorkersRuntime()) throw err;
     console.warn("[GeminiRoutes] Cloud persistence for generated edit media warning:", err);
   }
 }
@@ -728,7 +800,7 @@ geminiRoutes.post("/chat", async (c) => {
   let resolvedMedia: Array<{ part: Part; localPath?: string; localFilename?: string; kind?: string }>;
   try {
     resolvedMedia = await Promise.all(
-      attachments.map((attachment) => toMediaPart({ ai, attachment }))
+      attachments.map((attachment) => toMediaPart({ ai, attachment, ownerId: userCtx.userId }))
     );
   } catch (error) {
     if (error instanceof AttachmentError) {
@@ -871,6 +943,7 @@ geminiRoutes.post("/chat", async (c) => {
       baseInstruction,
       initialContents: [...priorHistory, { role: "user", parts: userParts }],
       promptText: text,
+      timeline: parsed.data.timeline,
       targetVideoPath: activeMedia?.localPath,
       safeVideoFilename: activeMedia?.localFilename,
       projectId,
@@ -892,12 +965,20 @@ geminiRoutes.post("/chat", async (c) => {
 async function toMediaPart({
   ai,
   attachment,
+  ownerId,
 }: {
+  ownerId?: string;
   ai: GoogleGenAI;
   attachment: GeminiChatAttachment;
 }): Promise<{ part: Part; localPath?: string; localFilename?: string; kind?: string }> {
   const local = resolveBavkFilePath(attachment.name);
   if (local) {
+    const bucket = workerMediaBucket.getStore();
+    if (bucket && attachment.name.startsWith("bavk-files/")) {
+      const object = await bucket.get(attachmentStorageKey(ownerId, attachment.name));
+      if (!object) throw new AttachmentError("The attached file is no longer available.");
+      await writeFileData(local.filePath, object.body);
+    }
     if (!existsSync(local.filePath)) {
       throw new AttachmentError(`${local.filename} is no longer on the backend.`);
     }
@@ -989,13 +1070,142 @@ function isRetryableModelFailure(error: unknown): boolean {
   );
 }
 
-async function executeGeminiChatLoop({
+interface StreamRoundResult {
+  collectedParts: Part[];
+  collectedCalls: Array<{ name: string; args?: Record<string, unknown> }>;
+  emittedMainText: boolean;
+  status?: string;
+  usage?: GeminiUsage;
+}
+
+async function streamGeminiChatRound({
+  clientCandidates,
+  modelCandidates,
+  config,
+  contents,
+  signal,
+  send,
+}: {
+  clientCandidates: GoogleGenAI[];
+  modelCandidates: string[];
+  config: Record<string, unknown>;
+  contents: Content[];
+  signal: AbortSignal;
+  send: (event: GeminiStreamEvent) => void;
+}): Promise<StreamRoundResult> {
+  let lastAttemptError: unknown;
+  for (const candidateClient of clientCandidates) {
+    const activeModels = modelCandidates.filter((m) => !isModelInCooldown(m));
+    const modelsToTry =
+      activeModels.length > 0 ? activeModels : modelCandidates;
+    for (const candidateModel of modelsToTry) {
+      signal.throwIfAborted();
+      const collectedParts: Part[] = [];
+      const collectedCalls: Array<{
+        name: string;
+        args?: Record<string, unknown>;
+      }> = [];
+      let emittedMainText = false;
+      let roundEmittedOutput = false;
+      let status: string | undefined;
+      let usage: GeminiUsage | undefined;
+      try {
+        const stream = await candidateClient.models.generateContentStream({
+          model: candidateModel,
+          contents,
+          config: { ...config, abortSignal: signal },
+        });
+
+        for await (const chunk of stream) {
+          if (signal.aborted) break;
+
+          const candidate = chunk.candidates?.[0];
+          const parts = candidate?.content?.parts;
+
+          if (Array.isArray(parts)) {
+            for (const part of parts) {
+              collectedParts.push(part as Part);
+              if (part.thought && part.text) {
+                roundEmittedOutput = true;
+                send({ type: "thought", text: part.text });
+              } else if (!part.thought && part.text) {
+                roundEmittedOutput = true;
+                emittedMainText ||= Boolean(part.text.trim());
+                send({ type: "text", text: part.text });
+              }
+              if (part.functionCall?.name) {
+                collectedCalls.push({
+                  name: part.functionCall.name,
+                  args: part.functionCall.args as
+                    | Record<string, unknown>
+                    | undefined,
+                });
+              }
+            }
+          } else if (chunk.text) {
+            roundEmittedOutput = true;
+            emittedMainText ||= Boolean(chunk.text.trim());
+            collectedParts.push({ text: chunk.text });
+            send({ type: "text", text: chunk.text });
+          }
+
+          if (candidate?.finishReason) {
+            status = candidate.finishReason;
+          }
+
+          if (chunk.usageMetadata) {
+            usage = {
+              totalTokens: chunk.usageMetadata.totalTokenCount ?? 0,
+              inputTokens: chunk.usageMetadata.promptTokenCount ?? 0,
+              outputTokens: chunk.usageMetadata.candidatesTokenCount ?? 0,
+              thoughtTokens: chunk.usageMetadata.thoughtsTokenCount ?? 0,
+              cachedTokens: chunk.usageMetadata.cachedContentTokenCount ?? 0,
+              toolUseTokens: chunk.usageMetadata.toolUsePromptTokenCount ?? 0,
+            };
+          }
+        }
+
+        signal.throwIfAborted();
+        return { collectedParts, collectedCalls, emittedMainText, status, usage };
+      } catch (attemptError) {
+        lastAttemptError = attemptError;
+        if (roundEmittedOutput || !isRetryableModelFailure(attemptError)) {
+          throw attemptError;
+        }
+        recordModelFailureCooldown(candidateModel, attemptError);
+      }
+    }
+  }
+  signal.throwIfAborted();
+  throw lastAttemptError ?? new Error("Gemini stream failed.");
+}
+
+function buildMainOutputFallbackFromTools(
+  executedTools: Array<{ toolName: string; result: Record<string, unknown> }>,
+): string {
+  const lines = executedTools.map(({ toolName, result }) => {
+    const failed = result.success === false;
+    const msg =
+      typeof result.error === "string" && failed
+        ? result.error
+        : typeof result.message === "string" && result.message.trim()
+          ? result.message.trim()
+          : failed
+            ? `\`${toolName}\` could not finish.`
+            : `Completed \`${toolName}\`.`;
+    return `- ${msg}`;
+  });
+  return `### Edit Summary\n\n${lines.join("\n")}`;
+}
+
+export async function executeGeminiChatLoop({
   clientCandidates,
   modelCandidates,
   baseGenerationConfig,
   baseInstruction,
   initialContents,
   promptText,
+  timeline,
   targetVideoPath,
   safeVideoFilename,
   sourceImagePaths,
@@ -1012,6 +1222,7 @@ async function executeGeminiChatLoop({
   baseInstruction: string;
   initialContents: Content[];
   promptText: string;
+  timeline?: EditTimeline;
   targetVideoPath?: string;
   safeVideoFilename?: string;
   sourceImagePaths?: string[];
@@ -1024,8 +1235,11 @@ async function executeGeminiChatLoop({
 }): Promise<{ status: string; usage?: GeminiUsage }> {
   let status = "completed";
   let usage: GeminiUsage | undefined;
+  let emittedMainText = false;
   const activeSkills = matchSkillsByTrigger(promptText);
+  if (timeline?.clips.length) baseInstruction += "\n" + describeTimeline(timeline);
   const contents: Content[] = [...initialContents];
+  const executedTools: Array<{ toolName: string; result: Record<string, unknown> }> = [];
 
   [VIDEO_UPLOAD_DIR, AUDIO_UPLOAD_DIR, IMAGE_UPLOAD_DIR].forEach((dir) => {
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
@@ -1045,93 +1259,20 @@ async function executeGeminiChatLoop({
       systemInstruction,
     };
 
-    const collectedParts: Part[] = [];
-    const collectedCalls: Array<{
-      name: string;
-      args?: Record<string, unknown>;
-    }> = [];
-    let roundEmittedOutput = false;
-    let streamSucceeded = false;
-    let lastAttemptError: unknown;
+    const roundResult = await streamGeminiChatRound({
+      clientCandidates,
+      modelCandidates,
+      config: roundConfig,
+      contents,
+      signal,
+      send,
+    });
+    if (roundResult.status) status = roundResult.status;
+    if (roundResult.usage) usage = roundResult.usage;
+    if (roundResult.emittedMainText) emittedMainText = true;
 
-    for (const candidateClient of clientCandidates) {
-      const activeModels = modelCandidates.filter((m) => !isModelInCooldown(m));
-      const modelsToTry =
-        activeModels.length > 0 ? activeModels : modelCandidates;
-      for (const candidateModel of modelsToTry) {
-        if (signal.aborted) break;
-        try {
-          const stream = await candidateClient.models.generateContentStream({
-            model: candidateModel,
-            contents,
-            config: roundConfig,
-          });
-
-          for await (const chunk of stream) {
-            if (signal.aborted) break;
-
-            const candidate = chunk.candidates?.[0];
-            const parts = candidate?.content?.parts;
-
-            if (Array.isArray(parts)) {
-              for (const part of parts) {
-                collectedParts.push(part as Part);
-                if (part.thought && part.text) {
-                  roundEmittedOutput = true;
-                  send({ type: "thought", text: part.text });
-                } else if (!part.thought && part.text) {
-                  roundEmittedOutput = true;
-                  send({ type: "text", text: part.text });
-                }
-                if (part.functionCall?.name) {
-                  collectedCalls.push({
-                    name: part.functionCall.name,
-                    args: part.functionCall.args as
-                      | Record<string, unknown>
-                      | undefined,
-                  });
-                }
-              }
-            } else if (chunk.text) {
-              roundEmittedOutput = true;
-              collectedParts.push({ text: chunk.text });
-              send({ type: "text", text: chunk.text });
-            }
-
-            if (candidate?.finishReason) {
-              status = candidate.finishReason;
-            }
-
-            if (chunk.usageMetadata) {
-              usage = {
-                totalTokens: chunk.usageMetadata.totalTokenCount ?? 0,
-                inputTokens: chunk.usageMetadata.promptTokenCount ?? 0,
-                outputTokens: chunk.usageMetadata.candidatesTokenCount ?? 0,
-                thoughtTokens: chunk.usageMetadata.thoughtsTokenCount ?? 0,
-                cachedTokens: chunk.usageMetadata.cachedContentTokenCount ?? 0,
-                toolUseTokens: chunk.usageMetadata.toolUsePromptTokenCount ?? 0,
-              };
-            }
-          }
-
-          streamSucceeded = true;
-          break;
-        } catch (attemptError) {
-          lastAttemptError = attemptError;
-          if (roundEmittedOutput || !isRetryableModelFailure(attemptError)) {
-            throw attemptError;
-          }
-          recordModelFailureCooldown(candidateModel, attemptError);
-        }
-      }
-      if (streamSucceeded || signal.aborted) break;
-    }
-
+    const { collectedParts, collectedCalls } = roundResult;
     if (signal.aborted) break;
-
-    if (!streamSucceeded) {
-      throw lastAttemptError ?? new Error("Gemini stream failed.");
-    }
 
     if (collectedCalls.length === 0) {
       if (collectedParts.length > 0) {
@@ -1159,6 +1300,11 @@ async function executeGeminiChatLoop({
         if (skill && !activeSkills.includes(skill)) {
           activeSkills.push(skill);
         }
+        send({
+          type: "progress",
+          toolName: SKILL_ACTIVATION_TOOL_NAME,
+          step: `Loading skill: ${requested}`,
+        });
         responseParts.push({
           functionResponse: {
             name: SKILL_ACTIVATION_TOOL_NAME,
@@ -1182,6 +1328,11 @@ async function executeGeminiChatLoop({
       }
 
       send({ type: "processing" });
+      send({
+        type: "progress",
+        toolName: call.name,
+        step: describeToolProgressStep(call.name),
+      });
 
       const requestedVideo =
         typeof call.args?.videoFilename === "string"
@@ -1189,6 +1340,7 @@ async function executeGeminiChatLoop({
           : {};
       const recordId = `neon_${randomUUID().slice(0, 10)}`;
       const workflowContext: WorkflowContext = {
+        timeline,
         targetVideoPath: requestedVideo.filePath ?? targetVideoPath,
         safeVideoFilename: requestedVideo.filename ?? safeVideoFilename,
         sourceImagePaths: sourceImagePaths?.length ? sourceImagePaths : undefined,
@@ -1237,7 +1389,7 @@ async function executeGeminiChatLoop({
       }
 
       const now = new Date().toISOString();
-      void syncTransformJobToConvex({
+      await syncTransformJobToConvex({
         jobId: recordId,
         ownerId,
         projectId,
@@ -1251,6 +1403,7 @@ async function executeGeminiChatLoop({
         updatedAt: now,
       });
 
+      executedTools.push({ toolName: call.name, result: toolResult });
       send({
         type: "tool_result",
         toolName: call.name,
@@ -1275,6 +1428,87 @@ async function executeGeminiChatLoop({
     rememberChatSession(interactionId, contents);
   }
 
+  // Ensure a visible main text answer is emitted even if MAX_TOOL_ROUNDS ended
+  // right after tool calls or if Gemini only emitted thought parts.
+  if (!signal.aborted && (!emittedMainText || contents.at(-1)?.role === "user")) {
+    const { systemInstruction } = getNeonToolBundle({
+      activeSkills,
+      baseInstruction,
+    });
+    if (executedTools.length > 0 || contents.at(-1)?.role === "user") {
+      if (contents.at(-1)?.role === "model") {
+        contents.push({
+          role: "user",
+          parts: [{ text: "Provide the concise final response summarizing the edit result for the user." }],
+        });
+      }
+      try {
+        const finalRound = await streamGeminiChatRound({
+          clientCandidates,
+          modelCandidates,
+          config: {
+            ...baseGenerationConfig,
+            systemInstruction,
+          },
+          contents,
+          signal,
+          send,
+        });
+        if (finalRound.status) status = finalRound.status;
+        if (finalRound.usage) usage = finalRound.usage;
+        if (finalRound.emittedMainText) emittedMainText = true;
+        if (finalRound.collectedParts.length > 0) {
+          contents.push({ role: "model", parts: finalRound.collectedParts });
+          rememberChatSession(interactionId, contents);
+        }
+      } catch (err) {
+        console.warn("[GeminiRoutes] Final main-output synthesis pass failed:", err);
+      }
+
+      if (!emittedMainText && !signal.aborted && executedTools.length > 0) {
+        const fallbackText = buildMainOutputFallbackFromTools(executedTools);
+        emittedMainText = true;
+        send({ type: "text", text: fallbackText });
+        contents.push({ role: "model", parts: [{ text: fallbackText }] });
+        rememberChatSession(interactionId, contents);
+      }
+    } else if (contents.length > 0) {
+      if (contents.at(-1)?.role === "model") {
+        contents.pop();
+      }
+      if (contents.length > 0) {
+        try {
+          const retryRound = await streamGeminiChatRound({
+            clientCandidates,
+            modelCandidates,
+            config: {
+              ...baseGenerationConfig,
+              thinkingConfig: {
+                includeThoughts: true,
+                thinkingLevel: ThinkingLevel.LOW,
+              },
+              systemInstruction,
+            },
+            contents,
+            signal,
+            send,
+          });
+          emittedMainText ||= retryRound.emittedMainText;
+          if (retryRound.status) status = retryRound.status;
+          if (retryRound.usage) usage = retryRound.usage;
+          if (retryRound.collectedParts.length > 0) {
+            contents.push({ role: "model", parts: retryRound.collectedParts });
+            rememberChatSession(interactionId, contents);
+          }
+        } catch (err) {
+          console.warn("[GeminiRoutes] Low-thinking main-output retry failed:", err);
+        }
+      }
+    }
+  }
+
+  signal.throwIfAborted();
+  if (!emittedMainText) throw new Error("Gemini returned an empty answer. Please retry this edit.");
   return { status, usage };
 }
 
@@ -1285,6 +1519,7 @@ function toChatEventStream({
   baseInstruction,
   initialContents,
   promptText,
+  timeline,
   targetVideoPath,
   safeVideoFilename,
   sourceImagePaths,
@@ -1300,6 +1535,7 @@ function toChatEventStream({
   baseInstruction: string;
   initialContents: Content[];
   promptText: string;
+  timeline?: EditTimeline;
   targetVideoPath?: string;
   safeVideoFilename?: string;
   sourceImagePaths?: string[];
@@ -1344,6 +1580,7 @@ function toChatEventStream({
           baseInstruction,
           initialContents,
           promptText,
+          timeline,
           targetVideoPath,
           safeVideoFilename,
           sourceImagePaths,
@@ -1420,14 +1657,120 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
     return jsonError({ status: projectAccess.status, message: projectAccess.error });
   }
 
-  const clientCandidates = getChatClientsForAttachments(data.attachments);
-  const ai = clientCandidates[0];
-  if (!ai) return missingKeyResponse();
-
   const now = Date.now();
   const jobId = data.jobId || `edit-job-${now}-${randomUUID().slice(0, 8)}`;
   const interactionId = data.previousInteractionId || `interaction-${randomUUID()}`;
   const selectedModel = data.model ?? DEFAULT_GEMINI_MODEL;
+
+  const wantsLiveStream = (c.req.header("accept") ?? "")
+    .toLowerCase()
+    .includes("text/event-stream");
+
+  const makeLiveJobSseResponse = (
+    initialJob: Record<string, unknown>,
+    subscribeLive: boolean,
+  ) => {
+    const encoder = new TextEncoder();
+    let activeListener: LiveEditJobListener | null = null;
+    let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = () => {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      if (activeListener) {
+        const set = editJobListeners.get(jobId);
+        set?.delete(activeListener);
+        if (set && set.size === 0) editJobListeners.delete(jobId);
+        activeListener = null;
+      }
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let open = true;
+        const sendFrame = (payload: Record<string, unknown>) => {
+          if (!open) return;
+          try {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+          } catch {
+            open = false;
+            cleanup();
+          }
+        };
+
+        const closeStream = () => {
+          if (!open) return;
+          open = false;
+          cleanup();
+          try {
+            controller.close();
+          } catch {
+            // Stream already closed
+          }
+        };
+
+        sendFrame({ type: "job_started", job: initialJob });
+
+        const st = initialJob.status;
+        if (!subscribeLive || st === "completed" || st === "failed" || st === "stopped") {
+          if (st === "completed") sendFrame({ type: "done", job: initialJob });
+          else if (st === "stopped") sendFrame({ type: "stopped", job: initialJob });
+          else if (st === "failed") {
+            sendFrame({
+              type: "error",
+              message:
+                typeof initialJob.error === "string"
+                  ? initialJob.error
+                  : "Background edit failed.",
+              job: initialJob,
+            });
+          }
+          closeStream();
+          return;
+        }
+
+        const listener: LiveEditJobListener = (event) => {
+          sendFrame(event);
+          if (event.type === "done" || event.type === "stopped" || event.type === "error" || event.type === "sync_lost") {
+            closeStream();
+          }
+        };
+        activeListener = listener;
+        let listeners = editJobListeners.get(jobId);
+        if (!listeners) {
+          listeners = new Set();
+          editJobListeners.set(jobId, listeners);
+        }
+        listeners.add(listener);
+
+        keepaliveTimer = setInterval(() => {
+          if (!open) return;
+          try {
+            controller.enqueue(encoder.encode(": keepalive\n\n"));
+          } catch {
+            open = false;
+            cleanup();
+          }
+        }, 5000);
+      },
+      cancel() {
+        // Closing or disconnecting SSE ONLY unsubscribes this client listener;
+        // the detached background job keeps running until completion or explicit Stop.
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        "X-Accel-Buffering": "no",
+      },
+    });
+  };
 
   const record: BackgroundEditJobRecord = {
     jobId,
@@ -1439,7 +1782,7 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
     model: selectedModel,
     status: "queued",
     stage: "queued",
-    step: "Queued on server — runs even if you close the app",
+    step: wantsLiveStream ? "Starting live AI session..." : "Queued on server — runs even if you close the app",
     progress: 6,
     thoughts: "",
     text: "",
@@ -1452,236 +1795,344 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
   };
 
   const authToken = userCtx.authToken;
-  const workerKey = randomUUID();
+  const durable = isWorkersRuntime();
+  const dispatchSecret = durable && getBavkInternalSecret();
+  const workerKey = dispatchSecret
+    ? createHmac("sha256", dispatchSecret).update(JSON.stringify([userCtx.userId, jobId])).digest("hex")
+    : randomUUID();
   try {
+    let workflowInput: string | undefined;
+    if (durable) {
+      const skill = data.usePersonalStyle && authToken ? await convexGetActiveUserSkill(authToken) : null;
+      const userSkill = skill ? { ...data.userSkill, name: skill.name, instructions: skill.instructions,
+        description: skill.description, styleProfile: skill.styleProfile } : data.userSkill;
+      workflowInput = JSON.stringify({ record, data: { ...data, userSkill }, ownerEmail: userCtx.email });
+    }
     const claim = await convexStartEditJob(authToken, {
       workerKey, jobId, projectId: record.projectId, userMessageId: record.userMessageId,
       modelMessageId: record.modelMessageId, prompt: record.prompt, model: record.model, step: record.step,
+      ...(workflowInput ? { workflowInput } : {}),
     });
-    if (!claim.created) return c.json({ ok: true, job: claim.job }, 200);
+    if (durable) {
+      if (claim.created || claim.dispatch) {
+        const workflow = (c.executionCtx.exports as { EditWorkflow: EditWorkflowBinding }).EditWorkflow;
+        // createBatch deduplicates by instance ID, including on a lost dispatch acknowledgement.
+        await workflow.createBatch([{ id: workerKey, params: { jobId, workerKey } }]);
+      }
+      if (wantsLiveStream) return streamPersistedEditJob(claim.job, () => convexReadEditJob(authToken, jobId));
+      return c.json({ ok: true, job: claim.job }, claim.created ? 202 : 200);
+    }
+    if (!claim.created) {
+      if (wantsLiveStream) {
+        const live = claim.job.status === "running" || claim.job.status === "queued" ? liveJobs.get(jobId) : undefined;
+        return makeLiveJobSseResponse((live ?? claim.job) as unknown as Record<string, unknown>, !!live);
+      }
+      return c.json({ ok: true, job: claim.job }, 200);
+    }
   } catch (err) {
-    console.error("[edit-jobs] Failed to reserve edit job in Convex:", err);
+    console.error("[edit-jobs] Failed to reserve or dispatch edit:", err);
     return jsonError({ status: 503, message: "Could not reserve this edit. Please retry." });
   }
+
+  const editJobPromise = runReservedEdit({ record, data, ownerEmail: userCtx.email }, workerKey, authToken);
+  scheduleBackgroundTask(c, editJobPromise);
+  if (wantsLiveStream) return makeLiveJobSseResponse(record as unknown as Record<string, unknown>, true);
+  return c.json({ ok: true, job: record }, 202);
+});
+
+interface EditWorkflowBinding {
+  createBatch(instances: { id: string; params: EditWorkerClaim }[]): Promise<unknown>;
+}
+
+type PersistedJob = NonNullable<Awaited<ReturnType<typeof convexReadEditJob>>>;
+
+// Workflow execution and HTTP subscriptions can run in different isolates.
+function streamPersistedEditJob(initial: PersistedJob, read: () => Promise<PersistedJob | null>) {
+  const encoder = new TextEncoder();
+  let cancelled = false;
+  let first = true;
+  let lastVersion: number | undefined;
+  return new Response(new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const send = (event: Record<string, unknown>) =>
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+      try {
+        if (!first) await new Promise(resolve => setTimeout(resolve, 700));
+        if (cancelled) return;
+        const job = first ? initial : await read();
+        if (cancelled) return;
+        if (!job) { controller.close(); return; }
+        if (first) send({ type: "job_started", job });
+        if (job.status === "completed" || job.status === "failed" || job.status === "stopped") {
+          send({ type: job.status === "completed" ? "done" : job.status === "failed" ? "error" : "stopped",
+            job, message: job.error });
+          controller.close();
+        } else {
+          if (!first && job.updatedAt !== lastVersion) send({ type: "snapshot", job });
+          else if (!first) controller.enqueue(encoder.encode(": keepalive\n\n"));
+          first = false;
+          lastVersion = job.updatedAt;
+        }
+      } catch { if (!cancelled) controller.close(); }
+    },
+    cancel() { cancelled = true; },
+  }), { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache, no-transform" } });
+}
+
+interface EditExecution {
+  record: BackgroundEditJobRecord;
+  data: z.infer<typeof backgroundEditJobStartSchema>;
+  ownerEmail?: string;
+}
+
+export async function executeReservedWorkflow(claim: EditWorkerClaim) {
+  const input = await takeEditWorkflowInput(claim);
+  if (!input) return;
+  await editWorkerContext.run(claim, () => runReservedEdit(JSON.parse(input) as EditExecution, claim.workerKey));
+}
+
+async function runReservedEdit({ record, data, ownerEmail }: EditExecution, workerKey: string, authToken?: string) {
+  const { jobId, interactionId } = record;
   const jobController = new AbortController();
   editJobAbortControllers.set(jobId, jobController);
 
-  // Detached background worker — NEVER linked to HTTP request.signal
-  const editJobPromise = (async () => {
-    const serverTimeout = AbortSignal.timeout(BACKGROUND_EDIT_TIMEOUT_MS);
-    const workerSignal = AbortSignal.any([jobController.signal, serverTimeout]);
-    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  liveJobs.set(jobId, record);
 
-    let writes = Promise.resolve();
-    const pushSyncToConvex = () => {
-      if (flushTimer) clearTimeout(flushTimer);
-      flushTimer = null;
-      const snapshot = {
-        jobId, workerKey, status: record.status, stage: record.stage, step: record.step,
-        detail: record.detail, progress: record.progress, thoughts: record.thoughts,
-        text: record.text, processingSteps: record.processingSteps,
-        toolCallsJson: JSON.stringify(record.toolCalls), interactionId: record.interactionId,
-        usageJson: record.usage && JSON.stringify(record.usage), error: record.error,
-      };
-      writes = writes.then(async () => {
-        const ack = await convexUpdateEditJob(snapshot);
-        if (ack?.stopped) {
-          record.stopRequestedByUser = true;
-          jobController.abort();
-        }
-      }).catch(() => {
-        console.warn("[edit-jobs] Could not persist worker update", jobId);
-      });
-      return writes;
+  const serverTimeout = AbortSignal.timeout(BACKGROUND_EDIT_TIMEOUT_MS);
+  const workerSignal = AbortSignal.any([jobController.signal, serverTimeout]);
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let writes = Promise.resolve();
+  const pushSyncToConvex = (terminal = false) => {
+    if (flushTimer) clearTimeout(flushTimer);
+    flushTimer = null;
+    const snapshot = {
+      jobId, workerKey, status: record.status, stage: record.stage, step: record.step,
+      detail: record.detail, progress: record.progress, thoughts: record.thoughts,
+      text: record.text, processingSteps: record.processingSteps,
+      toolCallsJson: JSON.stringify(record.toolCalls), interactionId: record.interactionId,
+      usageJson: record.usage && JSON.stringify(record.usage), error: record.error,
     };
-
-    const heartbeat = setInterval(() => {
-      void convexUpdateEditJob({ jobId, workerKey }).then((ack) => {
-        if (ack?.stopped) jobController.abort();
-      }).catch(() => console.warn("[edit-jobs] Heartbeat failed", jobId));
-    }, 30_000);
-
-    const scheduleConvexFlush = () => {
-      if (flushTimer) return;
-      flushTimer = setTimeout(() => {
-        flushTimer = null;
-        void pushSyncToConvex();
-      }, 650);
-    };
-
-    try {
-      record.status = "running";
-      record.stage = "preparing";
-      record.step = "Preparing project media & AI workspace on server...";
-      record.progress = 10;
-      record.updatedAt = Date.now();
-      await pushSyncToConvex();
-
-      if (record.stopRequestedByUser || jobController.signal.aborted) {
-        throw new Error("STOPPED_BY_USER");
-      }
-
-      const prepared = await resolveChatExecutionInputs({
-        ai,
-        attachments: data.attachments,
-        videoFilename: data.videoFilename,
-        projectId: data.projectId,
-        text: data.text,
-        projectSkill: data.projectSkill,
-        requestedUserSkill: data.userSkill,
-        usePersonalStyle: data.usePersonalStyle,
-        requestedModel: data.model,
-        thinkingLevel: data.thinkingLevel,
-        previousInteractionId: interactionId,
-        historyTurns: data.historyTurns,
-        userId: userCtx.userId,
-        authToken,
-      });
-
-      if (record.stopRequestedByUser || jobController.signal.aborted) {
-        throw new Error("STOPPED_BY_USER");
-      }
-
-      record.stage = "thinking";
-      record.step = "Gemini AI is planning & executing your edit on server...";
-      record.progress = 18;
-      record.updatedAt = Date.now();
-      await pushSyncToConvex();
-
-      const loopRes = await executeGeminiChatLoop({
-        clientCandidates,
-        modelCandidates: prepared.modelCandidates,
-        baseGenerationConfig: prepared.baseGenerationConfig,
-        baseInstruction: prepared.baseInstruction,
-        initialContents: prepared.initialContents,
-        promptText: data.text,
-        targetVideoPath: prepared.activeMedia?.localPath,
-        safeVideoFilename: prepared.activeMedia?.localFilename,
-        projectId: data.projectId,
-        ownerId: userCtx.userId,
-        ownerEmail: userCtx.email,
-        interactionId: prepared.interactionId,
-        signal: workerSignal,
-        send: (event) => {
-          if (record.stopRequestedByUser) return;
-          record.updatedAt = Date.now();
-          switch (event.type) {
-            case "interaction":
-              record.interactionId = event.id;
-              break;
-            case "thought":
-              record.thoughts += event.text;
-              scheduleConvexFlush();
-              break;
-            case "text":
-              record.text += event.text;
-              if (record.progress < 90) record.progress = Math.max(record.progress, 82);
-              scheduleConvexFlush();
-              break;
-            case "processing":
-              record.processingSteps += 1;
-              record.stage = "tool";
-              record.step = "Running AI video editing tool on server...";
-              record.progress = Math.max(record.progress, 28);
-              void pushSyncToConvex();
-              break;
-            case "progress": {
-              record.stage = "tool";
-              record.step = event.step;
-              record.detail = event.detail;
-              if (
-                typeof event.current === "number" &&
-                typeof event.total === "number" &&
-                event.total > 0
-              ) {
-                const ratio = Math.min(1, Math.max(0, event.current / event.total));
-                record.progress = Math.max(record.progress, Math.round(25 + ratio * 65));
-              }
-              void pushSyncToConvex();
-              break;
-            }
-            case "tool_result":
-              if (JSON.stringify([...record.toolCalls, event]).length > 200_000) {
-                throw new Error("Edit output exceeds the saved job size limit. Retry with a shorter clip.");
-              }
-              record.toolCalls.push({
-                toolName: event.toolName,
-                result: event.result,
-              });
-              record.progress = Math.max(record.progress, 92);
-              void pushSyncToConvex();
-              break;
+    const commit = writes.then(async () => {
+      const attempts = terminal ? 3 : 1;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const ack = await convexUpdateEditJob(snapshot);
+          if (!ack) throw new Error("Missing edit persistence acknowledgement.");
+          if (ack.stopped) {
+            jobController.abort();
+            record.stopRequestedByUser = ack.status === "stopped" || !ack.status;
+            return ack.status === snapshot.status;
           }
-        },
-      });
-
-      if (flushTimer) {
-        clearTimeout(flushTimer);
-        flushTimer = null;
+          return true;
+        } catch (error) {
+          if (attempt >= attempts) throw error;
+          await new Promise(resolve => setTimeout(resolve, 200 * attempt));
+        }
       }
+    });
+    // Keep subsequent snapshots writable after a transient failure.
+    writes = commit.then(() => {}, () => console.warn("[edit-jobs] Could not persist worker update", jobId));
+    return terminal ? commit : writes;
+  };
 
-      if (record.stopRequestedByUser || jobController.signal.aborted) {
-        record.status = "stopped";
-        record.stage = "stopped";
-        record.step = "Stopped by user";
+  const publishTerminal = async (event: Record<string, unknown>) => {
+    const committed = await pushSyncToConvex(true).catch(() => false);
+    emitEditJobEvent(jobId, committed ? event : { type: "sync_lost" });
+  };
+
+  const heartbeat = setInterval(() => {
+    void convexUpdateEditJob({ jobId, workerKey }).then((ack) => {
+      if (ack?.stopped) jobController.abort();
+    }).catch(() => console.warn("[edit-jobs] Heartbeat failed", jobId));
+  }, 30_000);
+
+  const scheduleConvexFlush = () => {
+    if (flushTimer) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      void pushSyncToConvex();
+    }, 350);
+  };
+
+  try {
+    record.status = "running";
+    record.stage = "preparing";
+    record.step = "Reading project media & workspace...";
+    record.progress = 10;
+    record.updatedAt = Date.now();
+    emitEditJobEvent(jobId, {
+      type: "stage",
+      stage: record.stage,
+      step: record.step,
+      progress: record.progress,
+    });
+    await pushSyncToConvex();
+
+    workerSignal.throwIfAborted();
+
+    const clientCandidates = getChatClientsForAttachments(data.attachments);
+    const ai = clientCandidates[0];
+    if (!ai) throw new Error("No model credentials configured.");
+    const prepared = await resolveChatExecutionInputs({
+      ai,
+      attachments: data.attachments,
+      videoFilename: data.videoFilename,
+      projectId: data.projectId,
+      text: data.text,
+      projectSkill: data.projectSkill,
+      requestedUserSkill: data.userSkill,
+      usePersonalStyle: data.usePersonalStyle,
+      requestedModel: data.model,
+      thinkingLevel: data.thinkingLevel,
+      previousInteractionId: interactionId,
+      historyTurns: data.historyTurns,
+      userId: record.ownerId,
+      authToken,
+    });
+
+    workerSignal.throwIfAborted();
+
+    record.stage = "thinking";
+    record.step = "Gemini AI is analyzing your request...";
+    record.progress = 18;
+    record.updatedAt = Date.now();
+    emitEditJobEvent(jobId, {
+      type: "stage",
+      stage: record.stage,
+      step: record.step,
+      progress: record.progress,
+    });
+    await pushSyncToConvex();
+
+    const loopRes = await executeGeminiChatLoop({
+      clientCandidates,
+      modelCandidates: prepared.modelCandidates,
+      baseGenerationConfig: prepared.baseGenerationConfig,
+      baseInstruction: prepared.baseInstruction,
+      initialContents: prepared.initialContents,
+      promptText: data.text,
+      timeline: data.timeline,
+      targetVideoPath: prepared.activeMedia?.localPath,
+      safeVideoFilename: prepared.activeMedia?.localFilename,
+      projectId: data.projectId,
+      ownerId: record.ownerId,
+      ownerEmail,
+      interactionId: prepared.interactionId,
+      signal: workerSignal,
+      send: (event) => {
+        workerSignal.throwIfAborted();
         record.updatedAt = Date.now();
-        await pushSyncToConvex();
-        return;
-      }
-
-      record.usage = loopRes.usage;
-      record.status = "completed";
-      record.stage = "completed";
-      record.step = "Completed & saved on server";
-      record.progress = 100;
-      record.updatedAt = Date.now();
-      await pushSyncToConvex();
-    } catch (error) {
-      if (flushTimer) {
-        clearTimeout(flushTimer);
-        flushTimer = null;
-      }
-
-      if (record.stopRequestedByUser || jobController.signal.aborted) {
-        record.stopRequestedByUser = true;
-        record.status = "stopped";
-        record.stage = "stopped";
-        record.step = "Stopped by user";
-        record.updatedAt = Date.now();
-        await pushSyncToConvex();
-        return;
-      }
-
-      const errInfo = describeGeminiError({
-        error,
-        fallback: "Background AI edit ran into a temporary issue. Please retry.",
-      });
-      console.error("[GeminiRoutes] Background edit job failed:", {
-        jobId,
-        error: errInfo.message,
-        raw: error instanceof Error ? error.message : String(error),
-      });
-      record.status = "failed";
-      record.stage = "failed";
-      record.step = "Edit interrupted";
-      record.error = serverTimeout.aborted
-        ? "Editing exceeded the 20-minute server limit. Please retry with a shorter clip or request."
-        : toHumanStyleError(
-            errInfo.message,
-            "Background AI edit ran into a temporary issue. Please retry.",
-            false,
-          );
-      record.updatedAt = Date.now();
-      await pushSyncToConvex();
-    } finally {
-      clearInterval(heartbeat);
-      editJobAbortControllers.delete(jobId);
+        let immediate = true;
+        switch (event.type) {
+          case "interaction":
+            record.interactionId = event.id;
+            break;
+          case "thought":
+            immediate = !record.thoughts;
+            record.thoughts += event.text;
+            break;
+          case "text":
+            immediate = !record.text;
+            if (immediate) {
+              record.stage = "responding";
+              record.step = "Writing final response...";
+              record.progress = Math.max(record.progress, 82);
+              emitEditJobEvent(jobId, { type: "stage", stage: record.stage, step: record.step, progress: record.progress });
+            }
+            record.text += event.text;
+            break;
+          case "processing":
+            record.processingSteps++;
+            record.stage = "tool";
+            record.step = "Executing AI editing tool...";
+            record.progress = Math.max(record.progress, 28);
+            break;
+          case "progress":
+            record.stage = "tool";
+            record.step = event.step;
+            record.detail = event.detail;
+            if (typeof event.current === "number" && typeof event.total === "number" && event.total > 0) {
+              record.progress = Math.max(record.progress, Math.round(25 + 65 * Math.min(1, event.current / event.total)));
+            }
+            break;
+          case "tool_result": {
+            const toolIndex = record.toolCalls.length;
+            if (JSON.stringify([...record.toolCalls, event]).length > 200_000) {
+              throw new Error("Edit output exceeds the saved job size limit. Retry with a shorter clip.");
+            }
+            record.toolCalls.push({ toolName: event.toolName, result: event.result });
+            record.progress = Math.max(record.progress, 92);
+            emitEditJobEvent(jobId, { ...event, toolIndex });
+            void pushSyncToConvex();
+            return;
+          }
+          default: return;
+        }
+        emitEditJobEvent(jobId, event);
+        if (immediate) void pushSyncToConvex();
+        else scheduleConvexFlush();
+      },
+    });
+    await writes;
+    workerSignal.throwIfAborted();
+    liveJobs.delete(jobId);
+    record.usage = loopRes.usage;
+    record.status = "completed";
+    record.stage = "completed";
+    record.step = "Completed & saved";
+    record.progress = 100;
+    record.updatedAt = Date.now();
+    await publishTerminal({ type: "done", job: record, usage: loopRes.usage });
+  } catch (error) {
+    liveJobs.delete(jobId);
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
     }
-  })();
 
-  scheduleBackgroundTask(c, editJobPromise);
-  return c.json({ ok: true, job: record }, 202);
-});
+    if (record.stopRequestedByUser || jobController.signal.aborted) {
+      record.stopRequestedByUser = true;
+      record.status = "stopped";
+      record.stage = "stopped";
+      record.step = "Stopped by user";
+      record.updatedAt = Date.now();
+      await publishTerminal({ type: "stopped", job: record });
+      return;
+    }
+
+    const errInfo = describeGeminiError({
+      error,
+      fallback: "Background AI edit ran into a temporary issue. Please retry.",
+    });
+    console.error("[GeminiRoutes] Background edit job failed:", {
+      jobId,
+      error: errInfo.message,
+      raw: error instanceof Error ? error.message : String(error),
+    });
+    record.status = "failed";
+    record.stage = "failed";
+    record.step = "Edit interrupted";
+    record.error = serverTimeout.aborted
+      ? "Editing exceeded the one-hour server limit. Please retry with a shorter clip or request."
+      : toHumanStyleError(
+          errInfo.message,
+          "Background AI edit ran into a temporary issue. Please retry.",
+          false,
+        );
+    record.updatedAt = Date.now();
+    await publishTerminal({
+      type: "error",
+      message: record.error,
+      job: record,
+    });
+  } finally {
+    clearInterval(heartbeat);
+    editJobAbortControllers.delete(jobId);
+    liveJobs.delete(jobId);
+    editJobListeners.delete(jobId);
+  }
+}
 
 geminiRoutes.get("/edit-jobs/latest", async (c) => {
   const user = getRequestUserContext(c);
@@ -2629,7 +3080,7 @@ geminiRoutes.post("/files", async (c) => {
           config: { mimeType, displayName, abortSignal: request.signal },
         });
         const remoteInfo = toFileInfo({ file });
-        remoteFileLocalMap.set(remoteInfo.name, localInfo.name);
+        if (!isWorkersRuntime()) remoteFileLocalMap.set(remoteInfo.name, localInfo.name);
         return jsonResponse({ body: remoteInfo });
       } catch (uploadError) {
         if (!hasVertex || request.signal.aborted || !isRetryableModelFailure(uploadError)) {
@@ -2638,6 +3089,11 @@ geminiRoutes.post("/files", async (c) => {
       }
     }
 
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) {
+      const key = attachmentStorageKey(getRequestUserContext(c).userId, localInfo.name);
+      await bucket.put(key, readFileSync(tempPath), { httpMetadata: { contentType: mimeType } });
+    }
     return jsonResponse({ body: localInfo });
   } catch (error) {
     if (error instanceof FileTooLargeError) {
@@ -2669,7 +3125,11 @@ geminiRoutes.get("/files", async (c) => {
 
   const local = resolveBavkFilePath(name);
   if (local) {
-    if (!existsSync(local.filePath)) {
+    const bucket = workerMediaBucket.getStore();
+    const available = bucket
+      ? await bucket.head(attachmentStorageKey(getRequestUserContext(c).userId, name))
+      : existsSync(local.filePath);
+    if (!available) {
       return jsonError({ status: 404, message: "Uploaded file not found." });
     }
     return jsonResponse({
@@ -2702,7 +3162,9 @@ geminiRoutes.delete("/files", async (c) => {
 
   const local = resolveBavkFilePath(name);
   if (local) {
-    await rm(local.filePath, { force: true });
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) await bucket.delete(attachmentStorageKey(getRequestUserContext(c).userId, name));
+    else await rm(local.filePath, { force: true });
     return new Response(null, { status: 204 });
   }
 
@@ -2728,6 +3190,15 @@ geminiRoutes.get("/files/content", async (c) => {
 
   const local = resolveBavkFilePath(name);
   if (local) {
+    const bucket = workerMediaBucket.getStore();
+    if (bucket) {
+      const object = await bucket.get(attachmentStorageKey(getRequestUserContext(c).userId, name));
+      if (!object) return jsonError({ status: 404, message: "Uploaded file not found." });
+      return new Response(object.body, { headers: {
+        "Content-Type": object.httpMetadata?.contentType ?? local.mimeType,
+        "Content-Length": String(object.size), "Cache-Control": "no-store",
+      } });
+    }
     if (!existsSync(local.filePath)) {
       return jsonError({ status: 404, message: "Uploaded file not found." });
     }

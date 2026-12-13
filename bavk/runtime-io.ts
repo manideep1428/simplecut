@@ -5,6 +5,7 @@
  * the exact same Hono app and services to bundle and execute inside Cloudflare Workers
  * (`nodejs_compat` VFS `/tmp` + `ctx.waitUntil` + `env` -> `process.env` bridge).
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { open, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -191,6 +192,13 @@ export function scanFilesByExt(dir: string, exts: readonly string[]): string[] {
   } catch {
     return [];
   }
+}
+
+// Bindings belong to their invocation; concurrent requests must keep their own handles.
+export const workerMediaBucket = new AsyncLocalStorage<R2Bucket | undefined>();
+export function withWorkerBindings<T>(env: Record<string, unknown>, run: () => T): T {
+  syncWorkerEnvToProcess(env);
+  return workerMediaBucket.run(env.MEDIA_BUCKET as R2Bucket | undefined, run);
 }
 
 export function syncWorkerEnvToProcess(env: unknown): void {

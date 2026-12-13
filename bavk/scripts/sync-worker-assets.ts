@@ -2,53 +2,33 @@
  * Generates `bavk/bundled-assets.ts` from checked-in SKILL.md and E2B script/template files
  * so Cloudflare Workers builds have identical skills and render scripts without disk reads.
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..");
 const readAsset = (relPath: string) => readFileSync(join(root, relPath), "utf8");
 
-const projectSkills = [
-  {
-    name: "cinematic-veo-prompt",
-    location: "bundle://skills/cinematic-veo-prompt/SKILL.md",
-    raw: readAsset("skills/cinematic-veo-prompt/SKILL.md"),
-  },
-  {
-    name: "doodle-video-editing",
-    location: "bundle://skills/doodle-video-editing/SKILL.md",
-    raw: readAsset("skills/doodle-video-editing/SKILL.md"),
-  },
-  {
-    name: "video-captions-and-sfx",
-    location: "bundle://skills/video-captions-and-sfx/SKILL.md",
-    raw: readAsset("skills/video-captions-and-sfx/SKILL.md"),
-  },
-];
+function subdirectories(path: string) {
+  if (!existsSync(join(root, path))) return [];
+  return readdirSync(join(root, path), { withFileTypes: true })
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith(".") && entry.name !== "node_modules")
+    .map(entry => entry.name)
+    .sort();
+}
 
-const pluginSkills = {
-  "html-motion": [
-    {
-      name: "studio-motion-layers",
-      location: "bundle://plugins/html-motion/skills/studio-motion-layers/SKILL.md",
-      raw: readAsset("plugins/html-motion/skills/studio-motion-layers/SKILL.md"),
-    },
-  ],
-  "social-video": [
-    {
-      name: "vertical-short-video",
-      location: "bundle://plugins/social-video/skills/vertical-short-video/SKILL.md",
-      raw: readAsset("plugins/social-video/skills/vertical-short-video/SKILL.md"),
-    },
-  ],
-  "video-effects": [
-    {
-      name: "video-effects",
-      location: "bundle://plugins/video-effects/skills/video-effects/SKILL.md",
-      raw: readAsset("plugins/video-effects/skills/video-effects/SKILL.md"),
-    },
-  ],
-};
+function readSkills(dir: string) {
+  return subdirectories(dir).flatMap(name => {
+    const path = dir + "/" + name + "/SKILL.md";
+    if (!existsSync(join(root, path))) return [];
+    return [{ name, location: "bundle://" + path, raw: readAsset(path) }];
+  });
+}
+
+const projectSkills = readSkills("skills");
+const pluginSkills = Object.fromEntries(subdirectories("plugins").flatMap(plugin => {
+  const skills = readSkills("plugins/" + plugin + "/skills");
+  return skills.length ? [[plugin, skills]] : [];
+}));
 
 const textAssets = {
   "html-motion/templates/paris.html": readAsset("plugins/html-motion/templates/paris.html"),

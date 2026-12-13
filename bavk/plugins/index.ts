@@ -9,9 +9,13 @@ import type { AgentPlugin } from "../agent-plugins";
 import socialVideoPlugin from "./social-video";
 import videoEffectsPlugin from "./video-effects";
 import htmlMotionPlugin from "./html-motion";
+import clipMotionPlugin from "./clip-motion";
+import audioMixPlugin from "./audio-mix";
 
 export const INSTALLED_PLUGINS: AgentPlugin[] = [
   socialVideoPlugin,
   videoEffectsPlugin,
   htmlMotionPlugin,
+  clipMotionPlugin,
+  audioMixPlugin,
 ];

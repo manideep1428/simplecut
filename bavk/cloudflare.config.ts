@@ -1,5 +1,5 @@
-import { bindings, defineConfig } from "cf/config";
-import * as entrypoint from "./worker.ts" with { type: "cf-worker" };
+import { bindings, defineConfig, exports } from "cf/config";
+import * as entrypoint from "./cloudflare-worker.ts" with { type: "cf-worker" };
 
 export default defineConfig({
   accountId: "fb74ac743b44f2b6b448abd8ca76a3f9",
@@ -8,6 +8,7 @@ export default defineConfig({
     entrypoint,
     compatibilityDate: "2026-12-07",
     workersDev: true,
+    exports: { EditWorkflow: exports.workflow({ name: "bavk-edit" }) },
     observability: {
       enabled: true,
       headSamplingRate: 1,
@@ -21,6 +22,7 @@ export default defineConfig({
       },
     },
     env: {
+      MEDIA_BUCKET: bindings.r2({ name: "bavk-media" }),
       NODE_ENV: bindings.text("production"),
       BAVK_ENV: bindings.text("production"),
       MEDIA_EDIT_MODE: bindings.text("e2b"),
