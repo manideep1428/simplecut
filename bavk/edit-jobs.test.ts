@@ -34,6 +34,15 @@ import {
   normalizeE2BTimeoutMs,
   runMediaTaskInE2B,
 } from "./plugins/e2b-sandbox";
+import * as runtimeIo from "./runtime-io";
+import { BunnyStorageProvider } from "./storage/provider";
+import {
+  beginUpload,
+  createBunnyObjectStore,
+  getWorkerObjectStore,
+  publishUpload,
+  putUploadPart,
+} from "./storage/worker-uploads";
 
 function makeAuthHeaders(userId: string): Record<string, string> {
   const internalSecret = process.env.BAVK_INTERNAL_SECRET?.trim();
@@ -807,4 +816,169 @@ Body text`;
       }
     });
   }
+});
+
+describe("Bunny worker object store & chunked upload fallback", () => {
+  it("handles Range-based headObject, onlyIf, sha256 part deduplication, publishUpload merge, and batched cleanup", async () => {
+    const oldEnv = {
+      BUNNY_STORAGE_ZONE: process.env.BUNNY_STORAGE_ZONE,
+      BUNNY_STORAGE_ACCESS_KEY: process.env.BUNNY_STORAGE_ACCESS_KEY,
+      BUNNY_CDN_URL: process.env.BUNNY_CDN_URL,
+      BUNNY_STORAGE_REGION: process.env.BUNNY_STORAGE_REGION,
+    };
+    process.env.BUNNY_STORAGE_ZONE = "test-zone";
+    process.env.BUNNY_STORAGE_ACCESS_KEY = "test-key";
+    process.env.BUNNY_CDN_URL = "https://cdn.example.test";
+    process.env.BUNNY_STORAGE_REGION = "de";
+
+    const objects = new Map<string, { data: Uint8Array; contentType: string }>();
+    const requests: Array<{ method: string; key: string; range: string | null }> = [];
+    const fetchMock = spyOn(globalThis, "fetch").mockImplementation((async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const key = decodeURIComponent(new URL(url).pathname.replace(/^\/test-zone\/?/, ""));
+      const method = (init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
+      const headers = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+      const range = headers.get("range");
+      requests.push({ method, key, range });
+
+      if (method === "HEAD") {
+        // Real Bunny Edge Storage rejects HEAD with 401; verify our code never relies on HEAD.
+        return new Response(null, { status: 401 });
+      }
+      if (method === "PUT") {
+        const rawBody = init?.body ?? (input instanceof Request ? input.body : null);
+        const bytes = rawBody
+          ? new Uint8Array(await new Response(rawBody as BodyInit).arrayBuffer())
+          : new Uint8Array(0);
+        objects.set(key, {
+          data: bytes,
+          contentType: headers.get("content-type") || "application/octet-stream",
+        });
+        return new Response("", { status: 201 });
+      }
+      if (method === "DELETE") {
+        objects.delete(key);
+        return new Response("", { status: 200 });
+      }
+      if (method === "GET") {
+        const stored = objects.get(key);
+        if (!stored) return new Response("Not Found", { status: 404 });
+        if (range) {
+          const match = /^bytes=(\d+)-(\d*)$/i.exec(range.trim());
+          if (!match) return new Response(null, { status: 416 });
+          if (stored.data.byteLength === 0) {
+            return new Response(new Uint8Array(0), {
+              status: 200,
+              headers: { "Content-Length": "0", "Content-Type": stored.contentType },
+            });
+          }
+          const start = Number(match[1]);
+          const end = match[2] ? Math.min(Number(match[2]), stored.data.byteLength - 1) : stored.data.byteLength - 1;
+          if (start >= stored.data.byteLength || end < start) {
+            return new Response(null, {
+              status: 416,
+              headers: { "Content-Range": `bytes */${stored.data.byteLength}` },
+            });
+          }
+          const slice = stored.data.slice(start, end + 1);
+          return new Response(slice, {
+            status: 206,
+            headers: {
+              "Content-Length": String(slice.byteLength),
+              "Content-Range": `bytes ${start}-${end}/${stored.data.byteLength}`,
+              "Content-Type": stored.contentType,
+            },
+          });
+        }
+        return new Response(stored.data, {
+          status: 200,
+          headers: {
+            "Content-Length": String(stored.data.byteLength),
+            "Content-Type": stored.contentType,
+          },
+        });
+      }
+      throw new Error(`Unexpected HTTP method ${method} for ${key}`);
+    }) as typeof fetch);
+    const workersMock = spyOn(runtimeIo, "isWorkersRuntime").mockReturnValue(true);
+
+    try {
+      const store = getWorkerObjectStore();
+      expect(store).not.toBeNull();
+
+      const bunny = new BunnyStorageProvider({
+        storageZone: "test-zone",
+        accessKey: "test-key",
+        cdnUrl: "https://cdn.example.test",
+      });
+      await bunny.putBuffer({
+        key: "probes/empty.txt",
+        data: new Uint8Array(0),
+        contentType: "text/plain",
+      });
+      expect(await bunny.headObject("probes/empty.txt")).toEqual({
+        size: 0,
+        contentType: "text/plain",
+      });
+      expect(await bunny.headObject("probes/missing.txt")).toBeNull();
+
+      const directStore = createBunnyObjectStore(bunny);
+      expect(await directStore.put("probes/once.txt", "first", { onlyIf: { etagDoesNotMatch: "*" } })).toBeTruthy();
+      expect(await directStore.put("probes/once.txt", "second", { onlyIf: { etagDoesNotMatch: "*" } })).toBeNull();
+      const rangeRead = await directStore.get("probes/once.txt", { range: "bytes=1-3" });
+      expect(rangeRead?.range).toEqual({ offset: 1, length: 3 });
+      expect(rangeRead?.size).toBe(5);
+      expect(new TextDecoder().decode(await rangeRead!.arrayBuffer())).toBe("irs");
+
+      const prefix = "_uploads/media/test-upload/";
+      const part0 = new TextEncoder().encode("hello-");
+      const part1 = new TextEncoder().encode("bunny");
+      await beginUpload(store!, prefix, {
+        projectId: "proj-1",
+        mediaId: "media-1",
+        filename: "clip.mp4",
+        mimeType: "video/mp4",
+        fileSize: part0.byteLength + part1.byteLength,
+        chunkSize: part0.byteLength,
+        objectKey: "users/u1/projects/proj-1/media/clip.mp4",
+      });
+      await expect(
+        beginUpload(store!, prefix, {
+          projectId: "proj-1",
+          mediaId: "media-1",
+          filename: "clip.mp4",
+          mimeType: "video/mp4",
+          fileSize: part0.byteLength + part1.byteLength,
+          chunkSize: part0.byteLength,
+          objectKey: "users/u1/projects/proj-1/media/clip.mp4",
+        }),
+      ).rejects.toThrow("Upload ID already in use.");
+
+      await putUploadPart(store!, prefix, 0, part0);
+      await putUploadPart(store!, prefix, 0, part0);
+      await expect(
+        putUploadPart(store!, prefix, 0, new TextEncoder().encode("HELLO!")),
+      ).rejects.toThrow("Conflicting upload part.");
+      await putUploadPart(store!, prefix, 1, part1);
+
+      const published = await publishUpload(store!, prefix, 2);
+      expect(published.objectKey).toBe("users/u1/projects/proj-1/media/clip.mp4");
+      expect(new TextDecoder().decode(objects.get("users/u1/projects/proj-1/media/clip.mp4")!.data)).toBe("hello-bunny");
+      expect(objects.has(prefix + "0")).toBe(false);
+      expect(objects.has(prefix + "1")).toBe(false);
+
+      await store!.delete(["a", "b", "c", "d", "e"]);
+      expect(requests.some((req) => req.method === "HEAD")).toBe(false);
+    } finally {
+      workersMock.mockRestore();
+      fetchMock.mockRestore();
+      for (const [k, v] of Object.entries(oldEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 });

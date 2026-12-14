@@ -407,6 +407,59 @@ export class BunnyStorageProvider implements StorageProvider {
     };
   }
 
+  async getObjectResponse(key: string, range?: string): Promise<Response | null> {
+    const cleanKey = key.replace(/^\/+/, "");
+    const res = await fetch(`${this.storageBaseUrl}/${cleanKey}`, {
+      headers: {
+        AccessKey: this.config.accessKey,
+        ...(range ? { Range: range } : {}),
+      },
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) {
+      throw new Error(
+        `Bunny Storage GET failed (${res.status}) for ${cleanKey}`
+      );
+    }
+    return res;
+  }
+
+  async headObject(key: string): Promise<{ size: number; contentType?: string } | null> {
+    const cleanKey = key.replace(/^\/+/, "");
+    // Bunny Edge Storage rejects HTTP HEAD with 401; a 1-byte Range GET returns 206 + Content-Range (or 200 for empty files, 404 when absent).
+    const res = await fetch(`${this.storageBaseUrl}/${cleanKey}`, {
+      headers: {
+        AccessKey: this.config.accessKey,
+        Range: "bytes=0-0",
+      },
+    });
+    await res.body?.cancel().catch(() => {});
+    if (res.status === 404) return null;
+    if (res.status === 416) {
+      const rangeHeader = res.headers.get("content-range") || "";
+      const totalMatch = /\/(\d+)$/.exec(rangeHeader.trim());
+      const size = totalMatch ? Number(totalMatch[1]) : 0;
+      return {
+        size: Number.isFinite(size) ? size : 0,
+        contentType: res.headers.get("content-type") || undefined,
+      };
+    }
+    if (!res.ok) {
+      throw new Error(`Bunny Storage stat failed (${res.status}) for ${cleanKey}`);
+    }
+    let size = Number(res.headers.get("content-length") || 0);
+    if (res.status === 206) {
+      const totalMatch = /\/(\d+)$/.exec((res.headers.get("content-range") || "").trim());
+      if (totalMatch) {
+        size = Number(totalMatch[1]);
+      }
+    }
+    return {
+      size: Number.isFinite(size) ? size : 0,
+      contentType: res.headers.get("content-type") || undefined,
+    };
+  }
+
   async getObjectToFile({
     key,
     destPath,
@@ -414,14 +467,9 @@ export class BunnyStorageProvider implements StorageProvider {
     key: string;
     destPath: string;
   }): Promise<string> {
-    const cleanKey = key.replace(/^\/+/, "");
-    const res = await fetch(`${this.storageBaseUrl}/${cleanKey}`, {
-      headers: { AccessKey: this.config.accessKey },
-    });
-    if (!res.ok) {
-      throw new Error(
-        `Bunny Storage GET failed (${res.status}) for ${cleanKey}`
-      );
+    const res = await this.getObjectResponse(key);
+    if (!res) {
+      throw new Error(`Bunny Storage object not found: ${key.replace(/^\/+/, "")}`);
     }
     mkdirSync(dirname(destPath), { recursive: true });
     await writeFileData(destPath, await res.arrayBuffer());
@@ -429,12 +477,7 @@ export class BunnyStorageProvider implements StorageProvider {
   }
 
   async objectExists(key: string): Promise<boolean> {
-    const cleanKey = key.replace(/^\/+/, "");
-    const res = await fetch(`${this.storageBaseUrl}/${cleanKey}`, {
-      method: "HEAD",
-      headers: { AccessKey: this.config.accessKey },
-    }).catch(() => null);
-    return Boolean(res && res.ok);
+    return Boolean(await this.headObject(key).catch(() => null));
   }
 
   getCdnUrl(key: string): string {

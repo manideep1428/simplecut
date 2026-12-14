@@ -27,8 +27,8 @@ import {
   syncMediaJobToConvex,
 } from "./convex-client";
 import { quoteSandboxArg, runMediaTaskInE2B } from "./plugins/e2b-sandbox";
-import { beginUpload, putUploadPart, publishUpload, uploadPrefix } from "./storage/worker-uploads";
-import { workerMediaBucket, isWorkersRuntime, readFileBytes, writeFileData } from "./runtime-io";
+import { beginUpload, getWorkerObjectStore, putUploadPart, publishUpload, uploadPrefix } from "./storage/worker-uploads";
+import { isWorkersRuntime, readFileBytes, writeFileData } from "./runtime-io";
 
 export interface MediaJobRecord {
   jobId: string;
@@ -181,7 +181,7 @@ export async function initDirectUpload({
   });
 
   if (strategy.kind === "chunked-server") {
-    const bucket = workerMediaBucket.getStore();
+    const bucket = getWorkerObjectStore();
     if (bucket) {
       await beginUpload(bucket, uploadPrefix("media", userId, strategy.uploadId), {
         projectId, mediaId, filename, mimeType, fileSize, chunkSize: strategy.chunkSizeBytes, objectKey: strategy.objectKey,
@@ -218,7 +218,7 @@ export async function storeUploadChunk({
   chunkIndex: number;
   data: Uint8Array;
 }): Promise<{ uploadId: string; chunkIndex: number; size: number }> {
-  const bucket = workerMediaBucket.getStore();
+  const bucket = getWorkerObjectStore();
   if (bucket) {
     await putUploadPart(bucket, uploadPrefix("media", ownerId, uploadId), chunkIndex, data);
     return { uploadId, chunkIndex, size: data.byteLength };
@@ -251,7 +251,7 @@ export async function completeChunkedUpload({
   filename: string;
   savedToConvex: boolean;
 }> {
-  const bucket = workerMediaBucket.getStore();
+  const bucket = getWorkerObjectStore();
   if (bucket) {
     const upload = await publishUpload(bucket, uploadPrefix("media", ownerId, uploadId), totalChunks);
     if (!upload.projectId || !upload.mediaId) throw new Error("Invalid media upload session.");

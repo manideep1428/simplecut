@@ -1,5 +1,4 @@
-import { beginUpload, putUploadPart, publishUpload, uploadPrefix } from "./storage/worker-uploads";
-import { workerMediaBucket } from "./runtime-io";
+import { beginUpload, getWorkerObjectStore, putUploadPart, publishUpload, uploadPrefix } from "./storage/worker-uploads";
 import { Hono } from "hono";
 import type { GoogleGenAI, Part } from "@google/genai";
 import { randomUUID } from "node:crypto";
@@ -1455,7 +1454,7 @@ onboardingRoutes.post("/onboarding/upload-init", async (c) => {
   const storage = getStorageProvider();
   const cdnUrl = storage.getCdnUrl(objectKey);
 
-  const bucket = workerMediaBucket.getStore();
+  const bucket = getWorkerObjectStore();
   if (bucket) {
     await beginUpload(bucket, uploadPrefix("style", userCtx.userId, uploadId), {
       filename, mimeType, fileSize, objectKey, chunkSize: ONBOARDING_CHUNK_SIZE_BYTES,
@@ -1501,7 +1500,7 @@ onboardingRoutes.put("/onboarding/upload-chunk", async (c) => {
   const indexRaw = c.req.query("index")?.trim() || "";
   const index = /^\d+$/.test(indexRaw) ? Number(indexRaw) : NaN;
 
-  const bucket = workerMediaBucket.getStore();
+  const bucket = getWorkerObjectStore();
   if (bucket) {
     try {
       const bytes = new Uint8Array(await c.req.arrayBuffer());
@@ -1557,7 +1556,7 @@ onboardingRoutes.post("/onboarding/upload-complete", async (c) => {
     return c.json({ ok: false, error: "Invalid uploadId." }, 400);
   }
 
-  const bucket = workerMediaBucket.getStore();
+  const bucket = getWorkerObjectStore();
   if (bucket) {
     const prefix = uploadPrefix("style", userCtx.userId, parsed.data.uploadId);
     const receiptKey = prefix + "receipt";
@@ -1566,20 +1565,25 @@ onboardingRoutes.post("/onboarding/upload-complete", async (c) => {
       if (previous) return new Response(previous.body, { headers: { "Content-Type": "application/json" } });
       const upload = await publishUpload(bucket, prefix);
       const storage = getStorageProvider();
-      const dir = mkdtempSync(join(tmpdir(), "style-probe-"));
-      try {
-        const path = join(dir, "sample" + extname(upload.filename));
-        await storage.getObjectToFile({ key: upload.objectKey, destPath: path });
-        const probe = await runFfprobe(path);
-        const receipt = { ok: true, storageProvider: storage.name, storageKey: upload.objectKey,
-          cdnUrl: storage.getCdnUrl(upload.objectKey), fileName: upload.filename, mimeType: upload.mimeType,
-          sizeBytes: upload.fileSize, durationSeconds: probe.durationSeconds ?? parsed.data.durationSeconds,
-          width: probe.width, height: probe.height };
-        await bucket.put(receiptKey, JSON.stringify(receipt), { onlyIf: { etagDoesNotMatch: "*" } });
-        const saved = await bucket.get(receiptKey);
-        if (!saved) throw new Error("Missing upload receipt.");
-        return new Response(saved.body, { headers: { "Content-Type": "application/json" } });
-      } finally { rmSync(dir, { recursive: true, force: true }); }
+      let probe: { durationSeconds?: number; width?: number; height?: number } = {};
+      if (!isWorkersRuntime()) {
+        const dir = mkdtempSync(join(tmpdir(), "style-probe-"));
+        try {
+          const path = join(dir, "sample" + extname(upload.filename));
+          await storage.getObjectToFile({ key: upload.objectKey, destPath: path });
+          probe = await runFfprobe(path);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+      const receipt = { ok: true, storageProvider: storage.name, storageKey: upload.objectKey,
+        cdnUrl: storage.getCdnUrl(upload.objectKey), fileName: upload.filename, mimeType: upload.mimeType,
+        sizeBytes: upload.fileSize, durationSeconds: probe.durationSeconds ?? parsed.data.durationSeconds,
+        width: probe.width, height: probe.height };
+      await bucket.put(receiptKey, JSON.stringify(receipt), { onlyIf: { etagDoesNotMatch: "*" } });
+      const saved = await bucket.get(receiptKey);
+      if (!saved) throw new Error("Missing upload receipt.");
+      return new Response(saved.body, { headers: { "Content-Type": "application/json" } });
     } catch (error) {
       return c.json({ ok: false, error: toHumanStyleError(error, "Could not finish saving this clip.") }, 400);
     }

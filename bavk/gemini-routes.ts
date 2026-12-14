@@ -92,8 +92,9 @@ import {
 import { getBavkInternalSecret } from "./env-config";
 import { assertProjectAccess, getRequestUserContext } from "./auth-context";
 import { getStorageProvider } from "./storage/provider";
+import { getWorkerObjectStore } from "./storage/worker-uploads";
 import { toHumanStyleError } from "./style-onboarding";
-import { getUploadRoot, isWorkersRuntime, scheduleBackgroundTask, workerMediaBucket, writeFileData } from "./runtime-io";
+import { getUploadRoot, isWorkersRuntime, scheduleBackgroundTask, writeFileData } from "./runtime-io";
 
 const UPLOAD_ROOT = getUploadRoot();
 const VIDEO_UPLOAD_DIR = join(UPLOAD_ROOT, "video");
@@ -711,7 +712,7 @@ async function persistGeneratedEditMedia({
       filePath: localPath,
       contentType: mimeType,
     });
-    if (putRes.cdnUrl && (storage.name !== "local" || workerMediaBucket.getStore())) {
+    if (putRes.cdnUrl && (storage.name !== "local" || getWorkerObjectStore())) {
       toolResult.cdnUrl = putRes.cdnUrl;
       toolResult.storageKey = putRes.key;
     }
@@ -973,7 +974,7 @@ async function toMediaPart({
 }): Promise<{ part: Part; localPath?: string; localFilename?: string; kind?: string }> {
   const local = resolveBavkFilePath(attachment.name);
   if (local) {
-    const bucket = workerMediaBucket.getStore();
+    const bucket = getWorkerObjectStore();
     if (bucket && attachment.name.startsWith("bavk-files/")) {
       const object = await bucket.get(attachmentStorageKey(ownerId, attachment.name));
       if (!object) throw new AttachmentError("The attached file is no longer available.");
@@ -3089,7 +3090,7 @@ geminiRoutes.post("/files", async (c) => {
       }
     }
 
-    const bucket = workerMediaBucket.getStore();
+    const bucket = getWorkerObjectStore();
     if (bucket) {
       const key = attachmentStorageKey(getRequestUserContext(c).userId, localInfo.name);
       await bucket.put(key, readFileSync(tempPath), { httpMetadata: { contentType: mimeType } });
@@ -3125,7 +3126,7 @@ geminiRoutes.get("/files", async (c) => {
 
   const local = resolveBavkFilePath(name);
   if (local) {
-    const bucket = workerMediaBucket.getStore();
+    const bucket = getWorkerObjectStore();
     const available = bucket
       ? await bucket.head(attachmentStorageKey(getRequestUserContext(c).userId, name))
       : existsSync(local.filePath);
@@ -3162,7 +3163,7 @@ geminiRoutes.delete("/files", async (c) => {
 
   const local = resolveBavkFilePath(name);
   if (local) {
-    const bucket = workerMediaBucket.getStore();
+    const bucket = getWorkerObjectStore();
     if (bucket) await bucket.delete(attachmentStorageKey(getRequestUserContext(c).userId, name));
     else await rm(local.filePath, { force: true });
     return new Response(null, { status: 204 });
@@ -3190,7 +3191,7 @@ geminiRoutes.get("/files/content", async (c) => {
 
   const local = resolveBavkFilePath(name);
   if (local) {
-    const bucket = workerMediaBucket.getStore();
+    const bucket = getWorkerObjectStore();
     if (bucket) {
       const object = await bucket.get(attachmentStorageKey(getRequestUserContext(c).userId, name));
       if (!object) return jsonError({ status: 404, message: "Uploaded file not found." });

@@ -22,7 +22,6 @@ export default defineConfig({
       },
     },
     env: {
-      MEDIA_BUCKET: bindings.r2({ name: "bavk-media" }),
       NODE_ENV: bindings.text("production"),
       BAVK_ENV: bindings.text("production"),
       MEDIA_EDIT_MODE: bindings.text("e2b"),
@@ -37,7 +36,7 @@ export default defineConfig({
       FRONTEND_URL: bindings.text("https://simplecut-ten.vercel.app"),
       FRONTEND_URL_PROD: bindings.text("https://simplecut-ten.vercel.app"),
       CORS_ORIGINS: bindings.text("https://simplecut-ten.vercel.app"),
-      BUNNY_STORAGE_REGION: bindings.text("de"),
+      BUNNY_STORAGE_REGION: bindings.text("sg"),
       BUNNY_ORIGINAL_RETENTION_DAYS: bindings.text("30"),
     },
   },

@@ -29,11 +29,11 @@ import {
   getTranscriptionProvider,
 } from "./transcribe-service";
 import {
-  workerMediaBucket,
   createFileResponse,
   scheduleBackgroundTask,
   writeFileData,
 } from "./runtime-io";
+import { getWorkerObjectStore } from "./storage/worker-uploads";
 
 export const mediaAndCaptionRoutes = new Hono();
 
@@ -353,7 +353,7 @@ mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
   } else if (scope !== "users" || id !== sanitizeStorageSegment(userId)) {
     return c.json({ error: "Object not found." }, 404);
   }
-  const bucket = workerMediaBucket.getStore();
+  const bucket = getWorkerObjectStore();
   if (bucket) {
     const object = await bucket.get(key, { range: c.req.raw.headers });
     if (!object) return c.json({ error: "Object not found." }, 404);
