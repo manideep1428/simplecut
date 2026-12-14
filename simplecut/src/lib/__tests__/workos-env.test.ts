@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
 	getWorkOSClientId,
 	getWorkOSRedirectUri,
+	getWorkOSSignOutRedirectUri,
 	isWorkOSClientConfigured,
 	isWorkOSServerConfigured,
 } from "../workos-env";
@@ -37,5 +38,38 @@ describe("workos-env helpers", () => {
 			"https://studio.example.com/callback",
 		);
 		expect(getWorkOSRedirectUri()).toBe("http://localhost:3000/callback");
+	});
+
+	test("resolves WorkOS sign-out redirect URI across local, production, and request fallback", () => {
+		const mutableEnv = process.env as Record<string, string | undefined>;
+		mutableEnv.NODE_ENV = "development";
+		delete process.env.SIMPLECUT_ENV;
+		delete process.env.NEXT_PUBLIC_WORKOS_SIGNOUT_REDIRECT_URI;
+		delete process.env.WORKOS_SIGNOUT_REDIRECT_URI;
+		delete process.env.NEXT_PUBLIC_WORKOS_SIGNOUT_REDIRECT_URI_LOCAL;
+		delete process.env.NEXT_PUBLIC_WORKOS_SIGNOUT_REDIRECT_URI_PROD;
+
+		expect(getWorkOSSignOutRedirectUri()).toBe("http://localhost:3000/sign-in");
+		expect(getWorkOSSignOutRedirectUri("https://preview.example.com/projects")).toBe(
+			"https://preview.example.com/sign-in",
+		);
+
+		process.env.NEXT_PUBLIC_WORKOS_SIGNOUT_REDIRECT_URI_LOCAL =
+			"http://localhost:3000/signed-out";
+		expect(getWorkOSSignOutRedirectUri()).toBe("http://localhost:3000/signed-out");
+
+		// Production protects against localhost inheritance and prefers _PROD override
+		mutableEnv.NODE_ENV = "production";
+		process.env.NEXT_PUBLIC_WORKOS_SIGNOUT_REDIRECT_URI =
+			"http://localhost:3000/sign-in";
+		expect(
+			getWorkOSSignOutRedirectUri("https://simplecut-ten.vercel.app/projects"),
+		).toBe("https://simplecut-ten.vercel.app/sign-in");
+
+		process.env.NEXT_PUBLIC_WORKOS_SIGNOUT_REDIRECT_URI_PROD =
+			"https://simplecut-ten.vercel.app/sign-in";
+		expect(getWorkOSSignOutRedirectUri()).toBe(
+			"https://simplecut-ten.vercel.app/sign-in",
+		);
 	});
 });

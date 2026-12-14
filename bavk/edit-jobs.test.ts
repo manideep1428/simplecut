@@ -471,17 +471,21 @@ describe("Cloudflare Workers bavk runtime compatibility", () => {
         },
       };
 
+      const productionOrigin = "https://simplecut-ten.vercel.app";
       const healthRes = await workerEntry.fetch(
-        new Request("https://bavk.example.workers.dev/api/health"),
+        new Request("https://bavk.example.workers.dev/api/health", {
+          headers: { Origin: productionOrigin },
+        }),
         {
           NODE_ENV: "production",
           BAVK_ENV: "production",
-          FRONTEND_URL_PROD: "https://simplecut-eqxs.vercel.app",
+          FRONTEND_URL_PROD: productionOrigin,
           BAVK_INTERNAL_SECRET_PROD: "cf-worker-secret",
         },
         ctx
       );
       expect(healthRes.status).toBe(200);
+      expect(healthRes.headers.get("Access-Control-Allow-Origin")).toBe(productionOrigin);
       const healthBody = (await healthRes.json()) as {
         status: string;
         environment: string;

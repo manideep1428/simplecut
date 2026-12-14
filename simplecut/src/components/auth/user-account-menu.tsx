@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { api } from "@convex/_generated/api";
 import { toHumanOnboardingError } from "@/lib/style-onboarding";
+import { getWorkOSSignOutRedirectUri } from "@/lib/workos-env";
 import { stopEditJobByUser } from "@/gemini/generation";
 import {
 	DropdownMenu,
@@ -323,7 +324,14 @@ export function UserAccountMenu() {
 					</DropdownMenuItem>
 					<DropdownMenuSeparator />
 					<DropdownMenuItem
-						onClick={() => void signOut({ returnTo: "/sign-in" })}
+						onClick={() => {
+							const returnTo = getWorkOSSignOutRedirectUri(
+								typeof window !== "undefined" ? window.location.origin : undefined,
+							);
+							void signOut({ returnTo }).catch(() => {
+								window.location.assign("/api/auth/signout");
+							});
+						}}
 						className="flex items-center gap-2 text-red-600 focus:text-red-600 cursor-pointer"
 					>
 						<LogOut className="size-3.5" />
