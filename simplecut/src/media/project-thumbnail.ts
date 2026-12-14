@@ -1,3 +1,4 @@
+import { resolveMediaSource } from "@/lib/bavk-client";
 import type { SceneTracks } from "@/timeline";
 import { isCanvasBlankOrDark, renderCheckedThumbnailDataUrl } from "./thumbnail";
 
@@ -222,8 +223,11 @@ export async function captureVideoFrameFromUrl({
 	video.muted = true;
 	video.playsInline = true;
 
+	let release: (() => void) | undefined;
 	let timeoutId: ReturnType<typeof setTimeout> | null = null;
 	try {
+		const source = await resolveMediaSource(videoUrl);
+		release = source.release;
 		await new Promise<void>((resolve, reject) => {
 			timeoutId = setTimeout(
 				() => reject(new Error("Timed out loading video frame")),
@@ -235,7 +239,7 @@ export async function captureVideoFrameFromUrl({
 				() => reject(new Error("Failed to load video URL")),
 				{ once: true },
 			);
-			video.src = videoUrl;
+			video.src = source.src;
 		});
 
 		const width = video.videoWidth || 640;
@@ -273,6 +277,7 @@ export async function captureVideoFrameFromUrl({
 		if (timeoutId) clearTimeout(timeoutId);
 		video.pause();
 		video.removeAttribute("src");
+		release?.();
 		video.load();
 	}
 }

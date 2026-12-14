@@ -1,5 +1,6 @@
 "use client";
 
+import { bavkFetch } from "@/lib/bavk-client";
 import { useState, useEffect, useRef } from "react";
 import { useEditor } from "@/editor/use-editor";
 import { formatTimecode } from "opencut-wasm";
@@ -273,7 +274,7 @@ function PreviewQualitySelect() {
 		setGenerating720p(true);
 		try {
 			for (const asset of needs720p) {
-				const res = await fetch("/api/media/proxy-720p", {
+				const res = await bavkFetch("/api/media/proxy-720p", {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({

@@ -10,8 +10,8 @@ export interface RequestUserContext {
 }
 
 /**
- * Extracts WorkOS user identity headers forwarded by `simplecut`'s authenticated
- * Next.js proxy (or Bearer access token).
+ * Prefer the verified Convex identity. Only trusted internal requests may use
+ * identity headers; a browser supplies just its WorkOS bearer token.
  */
 export function getRequestUserContext(c: Context): RequestUserContext {
   const verified = c.get("verifiedUser") as RequestUserContext | undefined;
@@ -48,11 +48,9 @@ export const bindRequestIdentity: MiddlewareHandler = async (c, next) => {
   if (!context.authToken) return next();
   const client = getBavkConvexClientForUser(context.authToken);
   if (!client) return c.json({ error: "Authentication service unavailable." }, 503);
-  if (!context.userId) {
-    const user = await client.query(currentUserRef, {}).catch(() => null);
-    if (!user) return c.json({ error: "Invalid session." }, 401);
-    c.set("verifiedUser", { ...context, userId: user.authId, email: user.email });
-  }
+  const user = await client.query(currentUserRef, {}).catch(() => null);
+  if (!user?.authId) return c.json({ error: "Invalid session." }, 401);
+  c.set("verifiedUser", { authToken: context.authToken, userId: user.authId, email: user.email });
   return requestConvexClient.run(client, next);
 };
 

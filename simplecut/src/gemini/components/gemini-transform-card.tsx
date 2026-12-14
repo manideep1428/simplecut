@@ -1,5 +1,8 @@
 "use client";
 
+import { useMediaSource } from "@/lib/use-media-source";
+import { resolveMediaSource } from "@/lib/bavk-client";
+import { bavkApiUrl, toClientBackendUrl } from "@/lib/env-config";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -40,6 +43,25 @@ export function GeminiTransformCard({
 }: {
 	transform: GeminiTransformResult;
 }) {
+	const audioSrc = useMediaSource(transform.audioUrl);
+	const videoSrc = useMediaSource(transform.videoUrl);
+
+	async function download(event: React.MouseEvent<HTMLAnchorElement>) {
+		const url = transform.downloadUrl;
+		if (!url || !bavkApiUrl(url)) return;
+		event.preventDefault();
+		const link = document.createElement("a");
+		link.download = event.currentTarget.download || url.split("?")[0]?.split("/").pop() || "media";
+		try {
+			const source = await resolveMediaSource(url);
+			link.href = source.src;
+			link.click();
+			setTimeout(source.release, 1000);
+		} catch {
+			toast.error("Could not download the media file.");
+		}
+	}
+
 	const [showLogs, setShowLogs] = useState(false);
 	const isCaption = transform.mode === "caption" || transform.decision === "caption";
 	const isMusic = transform.mode === "create_music" || transform.decision === "create_music";
@@ -372,7 +394,7 @@ export function GeminiTransformCard({
 								<audio
 									controls
 									preload="none"
-									src={sfx.streamUrl || sfx.url}
+									src={toClientBackendUrl(sfx.streamUrl) || sfx.url}
 									className="h-7 w-full"
 								/>
 							</div>
@@ -409,7 +431,7 @@ export function GeminiTransformCard({
 
 					{transform.audioUrl && (
 						<div className="mt-1">
-							<audio controls src={transform.audioUrl} className="h-8 w-full" />
+							<audio controls src={audioSrc} className="h-8 w-full" />
 						</div>
 					)}
 
@@ -434,6 +456,7 @@ export function GeminiTransformCard({
 								render={
 									<a
 										href={transform.downloadUrl}
+										onClick={download}
 										target="_blank"
 										rel="noreferrer"
 										download="ai_music.mp3"
@@ -470,7 +493,7 @@ export function GeminiTransformCard({
 							controls
 							playsInline
 							preload="metadata"
-							src={transform.videoUrl}
+							src={videoSrc}
 							onError={() =>
 								setPlaybackError(
 									"Video stream could not be decoded in this browser. Use Download Media or retry.",
@@ -493,7 +516,7 @@ export function GeminiTransformCard({
 					<label className="text-[0.65rem] font-medium text-muted-foreground">
 						Extracted Audio Track
 					</label>
-					<audio controls src={transform.audioUrl} className="mt-1 h-8 w-full" />
+					<audio controls src={audioSrc} className="mt-1 h-8 w-full" />
 				</div>
 			)}
 
@@ -528,6 +551,7 @@ export function GeminiTransformCard({
 						render={
 							<a
 								href={transform.downloadUrl}
+								onClick={download}
 								target="_blank"
 								rel="noreferrer"
 								download

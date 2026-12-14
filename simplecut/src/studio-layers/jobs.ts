@@ -1,3 +1,4 @@
+import { bavkFetch } from "@/lib/bavk-client";
 import type { EditorCore } from "@/core";
 import type { MotionAtlas, StudioMotion } from "./types";
 
@@ -10,10 +11,10 @@ interface JobResponse {
 
 async function refreshLayer(motion: StudioMotion, signal: AbortSignal): Promise<StudioMotion> {
 	const path = "/api/studio/layers/" + encodeURIComponent(motion.projectId) + "/" + encodeURIComponent(motion.layerId);
-	const response = await fetch(path, { signal, cache: "no-store" });
+	const response = await bavkFetch(path, { signal, cache: "no-store" });
 	const job = response.ok ? await response.json() as JobResponse : null;
 	if (response.status === 404 || (job && job.attempt !== motion.attempt)) {
-		const submitted = await fetch(path, {
+		const submitted = await bavkFetch(path, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({ recipe: motion.recipe, attempt: motion.attempt }),

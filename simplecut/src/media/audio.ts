@@ -1,3 +1,4 @@
+import { fetchMedia } from "@/lib/bavk-client";
 import type {
 	AudioElement,
 	VideoElement,
@@ -232,7 +233,7 @@ async function resolveAudioBufferForElement({
 
 		if (element.buffer) return element.buffer;
 
-		const response = await fetch(element.sourceUrl);
+		const response = await fetchMedia(element.sourceUrl);
 		if (!response.ok) {
 			throw new Error(`Library audio fetch failed: ${response.status}`);
 		}
@@ -371,7 +372,7 @@ async function fetchLibraryAudioSource({
 	volume: number;
 }): Promise<AudioMixSource | null> {
 	try {
-		const response = await fetch(element.sourceUrl);
+		const response = await fetchMedia(element.sourceUrl);
 		if (!response.ok) {
 			throw new Error(`Library audio fetch failed: ${response.status}`);
 		}
@@ -409,7 +410,7 @@ async function fetchLibraryAudioClip({
 	volume: number;
 }): Promise<AudioClipSource | null> {
 	try {
-		const response = await fetch(element.sourceUrl);
+		const response = await fetchMedia(element.sourceUrl);
 		if (!response.ok) {
 			throw new Error(`Library audio fetch failed: ${response.status}`);
 		}

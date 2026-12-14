@@ -1,3 +1,4 @@
+import { bavkFetch, fetchMedia } from "@/lib/bavk-client";
 import { create } from "zustand";
 import {
 	SOUND_EFFECT_PRESETS,
@@ -103,7 +104,7 @@ export const useSoundEffectsStore = create<SoundEffectsState>()((set, get) => ({
 				params.set("licenseType", state.licenseType);
 			}
 
-			const response = await fetch(
+			const response = await bavkFetch(
 				`/api/audio/openverse/search?${params.toString()}`,
 				{ cache: "no-store" },
 			);
@@ -145,7 +146,7 @@ export const useSoundEffectsStore = create<SoundEffectsState>()((set, get) => ({
 	loadWaveform: async (effect) => {
 		if (get().waveforms[effect.id] || !effect.waveformUrl) return;
 		try {
-			const res = await fetch(effect.waveformUrl);
+			const res = await fetchMedia(effect.waveformUrl);
 			if (!res.ok) return;
 			const data = (await res.json()) as { points?: number[] };
 			if (!Array.isArray(data.points) || data.points.length === 0) return;

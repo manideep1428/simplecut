@@ -1,3 +1,4 @@
+import { bavkFetch } from "@/lib/bavk-client";
 import { toast } from "sonner";
 import type { EditorCore } from "@/core";
 import { BatchCommand } from "@/commands";
@@ -604,7 +605,7 @@ export async function runEffectAiEditTurn({
 		}
 	}
 
-	const res = await fetch("/api/effects/ai-actions", {
+	const res = await bavkFetch("/api/effects/ai-actions", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({

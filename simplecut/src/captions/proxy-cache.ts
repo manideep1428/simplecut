@@ -1,3 +1,4 @@
+import { bavkFetch, fetchMedia } from "@/lib/bavk-client";
 import { create } from "zustand";
 import type { MediaAsset } from "@/media/types";
 
@@ -33,7 +34,7 @@ export async function fetchProxyAsFile({
 	const existing = fetchedProxyFiles.get(url);
 	if (existing) return existing;
 
-	const res = await fetch(url);
+	const res = await fetchMedia(url);
 	if (!res.ok) {
 		throw new Error(`Failed to fetch proxy (${res.status})`);
 	}
@@ -166,7 +167,7 @@ async function uploadChunkedWithRetry({
 		let lastError: unknown;
 		for (let attempt = 0; attempt < 3; attempt++) {
 			try {
-				const res = await fetch(
+				const res = await bavkFetch(
 					`/api/media/upload-chunk?uploadId=${encodeURIComponent(uploadId)}&chunkIndex=${idx}`,
 					{
 						method: "PUT",
@@ -185,7 +186,7 @@ async function uploadChunkedWithRetry({
 		onProgress((idx + 1) / totalChunks);
 	}
 
-	const completeRes = await fetch("/api/media/upload-complete", {
+	const completeRes = await bavkFetch("/api/media/upload-complete", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({ uploadId, totalChunks }),
@@ -226,7 +227,7 @@ export async function uploadMediaToCloudAndStartJobs({
 		transcriptionStatus: "pending",
 	});
 
-	const initRes = await fetch("/api/media/upload-init", {
+	const initRes = await bavkFetch("/api/media/upload-init", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({
@@ -343,7 +344,7 @@ export async function uploadMediaToCloudAndStartJobs({
 
 	let savedToConvex = false;
 	try {
-		const registerRes = await fetch("/api/media/upload-register", {
+		const registerRes = await bavkFetch("/api/media/upload-register", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({
@@ -378,7 +379,7 @@ export async function uploadMediaToCloudAndStartJobs({
 		  }
 		| undefined;
 	try {
-		const procRes = await fetch("/api/media/process", {
+		const procRes = await bavkFetch("/api/media/process", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({

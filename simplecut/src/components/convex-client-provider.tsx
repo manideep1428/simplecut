@@ -21,6 +21,7 @@ import {
 	useAccessToken,
 	useAuth,
 } from "@workos-inc/authkit-nextjs/components";
+import { setBavkTokenSource } from "@/lib/bavk-client";
 import { api } from "@convex/_generated/api";
 import {
 	CONVEX_PROXY_PATH,
@@ -114,23 +115,27 @@ function ConvexHttpAndUserSync() {
 		if (typeof window === "undefined") return;
 		const httpClient = getConvexHttpClient();
 		if (!userId) {
+			setBavkTokenSource(null);
 			setConvexHttpTokenFetcher(null);
 			httpClient.clearAuth();
 			syncedUserIdRef.current = null;
 			return;
 		}
 
-		setConvexHttpTokenFetcher(async () => {
+		const readToken = async () => {
 			try {
 				return (await getAccessTokenRef.current()) ?? null;
 			} catch {
 				return null;
 			}
-		});
+		};
+		setBavkTokenSource(readToken);
+		setConvexHttpTokenFetcher(readToken);
 
 		if (accessToken) {
 			httpClient.setAuth(accessToken);
 		}
+		return () => setBavkTokenSource(null);
 	}, [userId, accessToken]);
 
 	useEffect(() => {

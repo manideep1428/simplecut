@@ -6,6 +6,17 @@ A high-performance backend built with [Hono](https://hono.dev) and [Bun](https:/
 
 ---
 
+## Browser access
+
+SimpleCut calls Hono directly. Send a WorkOS access token in the
+`Authorization: Bearer <token>` header for protected endpoints. Hono
+verifies the token through Convex and uses the verified user for ownership
+checks. Only allow trusted frontend origins in `CORS_ORIGINS`. Never send a
+shared internal secret or WorkOS identity headers from browser code.
+
+The editor can use `/api/gemini/transform`, `/api/gemini/caption` and
+`/api/gemini/workflow` directly. The original Hono paths remain available.
+
 ## 🚀 Quick Start
 
 ### 1. Install Dependencies
@@ -21,7 +32,7 @@ bun run dev
 # Or standard run
 bun run start
 ```
-The server will start at: `http://localhost:3000`
+The server will start at: `http://localhost:3001`
 
 ### 3. Run Automated Tests
 ```bash
@@ -44,7 +55,7 @@ Accepts `multipart/form-data` with video, audio, and basic metadata.
 
 #### Example `curl` Request:
 ```bash
-curl -X POST http://localhost:3000/api/upload \
+curl -X POST -H "Authorization: Bearer $WORKOS_ACCESS_TOKEN" http://localhost:3001/api/upload \
   -F "title=Sample Episode" \
   -F "description=First test recording" \
   -F "video=@/path/to/video.mp4" \
@@ -97,13 +108,9 @@ Emits the video or audio stream with full HTTP Range request support (`206 Parti
 - **Cache-Control & Range Headers**: Sends `Accept-Ranges: bytes` and `Content-Range`.
 
 #### HTML Usage:
-```html
-<!-- Stream emitted video -->
-<video controls src="http://localhost:3000/api/stream/video/video_med_8f23475e-1ca.mp4"></video>
-
-<!-- Stream emitted audio -->
-<audio controls src="http://localhost:3000/api/stream/audio/audio_med_8f23475e-1ca.mp3"></audio>
-```
+Protected audio and video requests need a bearer header. Use
+`resolveMediaSource` in SimpleCut for native media controls and release
+the temporary object URL when playback ends.
 
 ---
 
@@ -115,7 +122,7 @@ Set `E2B_API_KEY` on the Hono backend for cloud rendering. The backend serves ed
 
 #### Example request for a trim
 ```bash
-curl -X POST http://localhost:3000/api/transform \
+curl -X POST -H "Authorization: Bearer $WORKOS_ACCESS_TOKEN" http://localhost:3001/api/transform \
   -F "title=Podcast Clip" \
   -F "prompt=Trim from 2s to 8s" \
   -F "video=@/path/to/video.mp4"
@@ -136,7 +143,7 @@ Response:
 
 #### Example Request (Face Swap - Starts Colab / Python):
 ```bash
-curl -X POST http://localhost:3000/api/transform \
+curl -X POST -H "Authorization: Bearer $WORKOS_ACCESS_TOKEN" http://localhost:3001/api/transform \
   -F "title=Face Swap Test" \
   -F "prompt=Faceswap video character with target face" \
   -F "video=@/path/to/video.mp4"
@@ -286,14 +293,14 @@ The 42 face-tracking effects from [claude-video-effects](https://github.com/Vibh
 
 **Through the agent:**
 ```bash
-curl -X POST http://localhost:3000/api/workflow/agent \
+curl -X POST -H "Authorization: Bearer $WORKOS_ACCESS_TOKEN" http://localhost:3001/api/workflow/agent \
   -H "Content-Type: application/json" \
   -d '{"prompt": "/effects spotlight when I say \"delete Instagram\" with the word FOCUS behind me", "videoFilename": "video_med_xxx.mp4"}'
 ```
 
 **Directly, without Gemini:**
 ```bash
-curl -X POST http://localhost:3000/api/effects \
+curl -X POST -H "Authorization: Bearer $WORKOS_ACCESS_TOKEN" http://localhost:3001/api/effects \
   -H "Content-Type: application/json" \
   -d '{"videoFilename": "video_med_xxx.mp4", "effects": [
         {"fx": "backdrop-word", "start": 0.2, "end": 2.7, "text": "INSTAGRAM"},

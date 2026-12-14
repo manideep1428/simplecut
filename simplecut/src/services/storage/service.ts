@@ -1,3 +1,4 @@
+import { bavkFetch } from "@/lib/bavk-client";
 import { api } from "@convex/_generated/api";
 import { syncConvexHttpAuth } from "@/lib/convex";
 import type { TProject, TProjectMetadata } from "@/project/types";
@@ -343,7 +344,7 @@ class StorageService {
 		const client = await syncConvexHttpAuth();
 		await client.mutation(api.projects.remove, { projectId: id });
 		if (typeof fetch === "function") {
-			void fetch(`/api/media/project/${encodeURIComponent(id)}?deleteAll=1`, {
+			void bavkFetch(`/api/media/project/${encodeURIComponent(id)}?deleteAll=1`, {
 				method: "DELETE",
 			}).catch(() => {});
 		}

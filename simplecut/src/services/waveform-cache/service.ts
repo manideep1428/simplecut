@@ -1,5 +1,6 @@
 "use client";
 
+import { fetchMedia } from "@/lib/bavk-client";
 import { createAudioContext } from "@/media/audio";
 import {
 	buildSourceWaveformSummary,
@@ -63,7 +64,7 @@ export class WaveformCache {
 		if (sourceFile) {
 			arrayBuffer = await sourceFile.arrayBuffer();
 		} else if (audioUrl) {
-			const response = await fetch(audioUrl);
+			const response = await fetchMedia(audioUrl);
 			if (!response.ok) {
 				throw new Error(`Failed to fetch waveform source: ${response.status}`);
 			}

@@ -177,9 +177,7 @@ app.use(
       "Content-Type",
       "Authorization",
       "Range",
-      "X-WorkOS-User-Id",
-      "X-WorkOS-User-Email",
-      "X-Bavk-Internal-Secret",
+      "Accept",
       "X-Chunk-Index",
       "X-File-Name",
       "X-Upload-Id",
@@ -188,6 +186,8 @@ app.use(
       "Accept-Ranges",
       "Content-Length",
       "Content-Range",
+      "Content-Disposition",
+      "Retry-After",
       "Content-Type",
     ],
     credentials: true,
@@ -195,9 +195,20 @@ app.use(
   })
 );
 app.use("*", bindRequestIdentity);
-app.use("/api/convex/*", async (c, next) => {
-  if (c.req.path !== "/api/convex/health" && !getRequestUserContext(c).userId) {
-    return c.json({ error: "Authentication required." }, 401);
+// Browsers contact Hono directly. The WorkOS session stays on the Next
+// origin; bindRequestIdentity resolves its bearer token through Convex.
+const publicReads = new Set([
+  "/api/health", "/api/convex/health", "/api/effects/registry",
+  "/api/audio/openverse/search", "/api/audio/openverse/stream",
+  "/api/workflow/plugins", "/api/workflow/skills",
+]);
+app.use("/api/*", async (c, next) => {
+  const read = c.req.method === "GET" || c.req.method === "HEAD";
+  const isPublic = publicReads.has(c.req.path) ||
+    /^\/api\/audio\/openverse\/waveform\/[^/]+$/.test(c.req.path);
+  if (!(read && isPublic) && !getRequestUserContext(c).userId) {
+    c.header("Cache-Control", "no-store");
+    return c.json({ success: false, error: "Authentication required. Please sign in." }, 401);
   }
   return next();
 });
@@ -884,7 +895,7 @@ function startColabFaceswapPipeline(jobId: string, videoPath: string, prompt: st
  * - If user asks for video transformation -> processed by Hono backend, no Python/Colab started.
  * - Only if user specifies faceswap -> starts Colab/Python pipeline.
  */
-app.post("/api/transform", async (c) => {
+app.on("POST", ["/api/transform", "/api/gemini/transform"], async (c) => {
   try {
     let title = "Video Transformation";
     let description = "";
@@ -1442,7 +1453,7 @@ app.get("/api/transform/jobs", (c) => {
  * - Auto-decides and invokes tools (face_swap, veo_video_generate, hono_media_transform)
  * - Returns execution trail, tool results, and masked video outputs
  */
-app.post("/api/workflow/agent", async (c) => {
+app.on("POST", ["/api/workflow/agent", "/api/gemini/workflow"], async (c) => {
   try {
     let prompt = "";
     let videoFilename: string | undefined;
@@ -1536,7 +1547,7 @@ app.post("/api/workflow/agent", async (c) => {
 /**
  * List all available Agent tools in the registry
  */
-app.get("/api/workflow/tools", (c) => {
+app.on("GET", ["/api/workflow/tools", "/api/gemini/workflow"], (c) => {
   const tools = listTools().map((t) => ({
     name: t.name,
     description: t.description,
@@ -1647,7 +1658,7 @@ app.post("/api/effects", async (c) => {
  * ROUTE 5: DEDICATED CAPTION & SUBTITLE GENERATION
  * Extracts audio from input video/audio and generates time-aligned caption cues via Gemini
  */
-app.post("/api/caption", async (c) => {
+app.on("POST", ["/api/caption", "/api/gemini/caption"], async (c) => {
   try {
     let prompt = "Transcribe audio and generate time-aligned captions";
     let videoFilename: string | undefined;
@@ -1700,7 +1711,7 @@ app.post("/api/caption", async (c) => {
       prompt,
       status: captionResult.success ? "completed" : "failed",
       result: captionResult,
-      error: captionResult.error,
+      error: captionResult.success ? undefined : captionResult.message,
       createdAt: now,
       updatedAt: now,
     });
@@ -1759,7 +1770,7 @@ app.post("/api/music", async (c) => {
       prompt,
       status: musicResult.success ? "completed" : "failed",
       result: musicResult,
-      error: musicResult.error,
+      error: musicResult.success ? undefined : musicResult.message,
       createdAt: now,
       updatedAt: now,
     });

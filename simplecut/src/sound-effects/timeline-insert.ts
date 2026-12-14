@@ -1,3 +1,4 @@
+import { toClientBackendUrl } from "@/lib/env-config";
 import type { EditorCore } from "@/core";
 import { InsertElementCommand } from "@/commands";
 import type { LibraryAudioAttribution } from "@/timeline";
@@ -39,7 +40,7 @@ export function insertOpenverseSoundEffect({
 	startTimeTicks?: MediaTime;
 	gainDb?: number;
 }): boolean {
-	const sourceUrl = effect.streamUrl || effect.url;
+	const sourceUrl = toClientBackendUrl(effect.streamUrl) || effect.url;
 	if (!sourceUrl) return false;
 
 	const startTime =

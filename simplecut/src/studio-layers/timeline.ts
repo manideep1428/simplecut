@@ -1,3 +1,5 @@
+import { toClientBackendUrl } from "@/lib/env-config";
+import { bavkFetch } from "@/lib/bavk-client";
 import { AddMediaAssetCommand, AddTrackCommand, BatchCommand, InsertElementCommand } from "@/commands";
 import type { EditorCore } from "@/core";
 import { processMediaAssets } from "@/media/processing";
@@ -54,7 +56,7 @@ export function insertStudioLayers({
 				continue;
 			}
 			element = buildLibraryAudioElement({
-				sourceUrl: effect.streamUrl || effect.url,
+				sourceUrl: toClientBackendUrl(effect.streamUrl) || effect.url,
 				name: layer.name || effect.title,
 				duration: toElementDurationTicks({ seconds: effect.durationSeconds }),
 				startTime,
@@ -137,7 +139,7 @@ export async function insertRenderedVideoLayer(editor: EditorCore, streamUrl: st
 	const path = new URL(streamUrl, window.location.origin).pathname;
 	const filename = /^\/api\/stream\/video\/([A-Za-z0-9_.-]+\.mp4)$/i.exec(path)?.[1];
 	if (!filename) throw new Error("This result did not include a Studio-compatible video.");
-	const response = await fetch(path);
+	const response = await bavkFetch(path);
 	if (!response.ok) throw new Error("Could not retrieve the rendered video.");
 	const [asset] = await processMediaAssets({
 		files: [new File([await response.blob()], filename, { type: "video/mp4" })],

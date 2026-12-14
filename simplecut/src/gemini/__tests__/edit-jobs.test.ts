@@ -69,7 +69,7 @@ describe("client background edit jobs & user-only Stop semantics", () => {
 	it("stopEditJobByUser sends POST /stop and marks the model turn stopped", async () => {
 		const requestedUrls: string[] = [];
 		globalThis.fetch = (async (input: string | URL | Request) => {
-			requestedUrls.push(String(input));
+			requestedUrls.push(new URL(String(input)).pathname);
 			return new Response(
 				JSON.stringify({
 					ok: true,
@@ -383,8 +383,7 @@ describe("per-project agent chat history persistence", () => {
 		const encoder = new TextEncoder();
 		let sawAcceptHeader = "";
 		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
-			sawAcceptHeader =
-				(init?.headers as Record<string, string>)?.Accept ?? "";
+			sawAcceptHeader = new Headers(init?.headers).get("Accept") ?? "";
 			const stream = new ReadableStream<Uint8Array>({
 				start(controller) {
 					controller.enqueue(

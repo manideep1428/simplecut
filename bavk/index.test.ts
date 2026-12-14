@@ -12,6 +12,7 @@ import {
 } from "./captions-routes.ts";
 import { parseEffectAiActionsHeuristically } from "./effects-routes.ts";
 import {
+  type CaptionResult, type MusicResult, type RemoveAudioResult, type WorkflowResponse,
   applyTimelineEffectTool,
   buildFfmpegTransformPlan,
   captionTool,
@@ -47,11 +48,69 @@ import {
   type OmniProgressEvent,
 } from "./gemini-veo-client.ts";
 
+type UploadedMedia = { mimeType: string; size: number; streamUrl: string; downloadUrl: string };
+
+// These route tests exercise handler behavior after authentication. Keep
+// unauthenticated requests and ownership tests on the real app directly.
+async function fetchAsEditor(request: Request) {
+  const old = process.env.BAVK_INTERNAL_SECRET;
+  process.env.BAVK_INTERNAL_SECRET = "test-editor-session";
+  try {
+    request.headers.set("x-bavk-internal-secret", "test-editor-session");
+    request.headers.set("x-workos-user-id", "test-editor");
+    return await server.fetch(request);
+  } finally {
+    if (old === undefined) delete process.env.BAVK_INTERNAL_SECRET;
+    else process.env.BAVK_INTERNAL_SECRET = old;
+  }
+}
+
+// Muting requires a selected video. Keep media execution local to the test
+// by substituting the E2B process, just as for the transform route.
+async function requestMutedVideo(path: string) {
+  const previous = { ...process.env };
+  process.env.E2B_API_KEY = "test-mute";
+  process.env.MEDIA_EDIT_MODE = "e2b";
+  delete process.env.E2B_DISABLED;
+  const commands: string[] = [];
+  const create = spyOn(Sandbox, "create").mockImplementation(async () => ({
+    sandboxId: "test-mute",
+    files: {
+      write: async () => {},
+      read: async () => new Response(Uint8Array.of(9, 8, 7)).body,
+    },
+    commands: {
+      run: async (command: string) => {
+        commands.push(command);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
+    },
+    kill: async () => {},
+  } as unknown as Sandbox));
+  try {
+    const data = new FormData();
+    data.set("video", new File(["clip"], "clip.mp4", { type: "video/mp4" }));
+    data.set("prompt", "Remove audio and mute this video completely");
+    data.set("mode", "remove_audio");
+    const response = await fetchAsEditor(new Request("http://localhost:3000" + path, {
+      method: "POST", body: data,
+    }));
+    expect(commands.join(" ")).toContain("-map 0:v:0");
+    return response;
+  } finally {
+    create.mockRestore();
+    for (const key of ["E2B_API_KEY", "MEDIA_EDIT_MODE", "E2B_DISABLED"]) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+}
+
 describe("Hono Media Backend Tests", () => {
   it("GET /api/health should return ok status", async () => {
     const res = await server.fetch(new Request("http://localhost:3000/api/health"));
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as { status: string; runtime: string };
     expect(body.status).toBe("ok");
     expect(body.runtime).toContain("Bun");
   });
@@ -60,7 +119,7 @@ describe("Hono Media Backend Tests", () => {
     const formData = new FormData();
     formData.append("title", "Empty Title");
 
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/upload", {
         method: "POST",
         body: formData,
@@ -68,7 +127,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(400);
-    const body = await res.json();
+    const body = await res.json() as { success: boolean };
     expect(body.success).toBe(false);
   });
 
@@ -88,7 +147,7 @@ describe("Hono Media Backend Tests", () => {
     const audioFile = new File([fakeAudioBytes], "sample.mp3", { type: "audio/mpeg" });
     formData.append("audio", audioFile);
 
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/upload", {
         method: "POST",
         body: formData,
@@ -96,7 +155,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(201);
-    const body = await res.json();
+    const body = await res.json() as { success: boolean; data: { title: string; video: UploadedMedia; audio: UploadedMedia } };
     expect(body.success).toBe(true);
     expect(body.data.title).toBe("Test Podcast Clip");
     expect(body.data.video).toBeDefined();
@@ -107,7 +166,7 @@ describe("Hono Media Backend Tests", () => {
     expect(body.data.audio.size).toBe(fakeAudioBytes.length);
 
     // Test Streaming Route: Full Video (200 OK)
-    const streamVideoRes = await server.fetch(
+    const streamVideoRes = await fetchAsEditor(
       new Request(`http://localhost:3000${body.data.video.streamUrl}`)
     );
     expect(streamVideoRes.status).toBe(200);
@@ -117,7 +176,7 @@ describe("Hono Media Backend Tests", () => {
     expect(videoData.length).toBe(fakeVideoBytes.length);
 
     // Test Streaming Route: HTTP Range Partial Content (206 Partial Content)
-    const rangeRes = await server.fetch(
+    const rangeRes = await fetchAsEditor(
       new Request(`http://localhost:3000${body.data.video.streamUrl}`, {
         headers: { Range: "bytes=0-3" },
       })
@@ -130,23 +189,23 @@ describe("Hono Media Backend Tests", () => {
     expect(chunkData[0]).toBe(fakeVideoBytes[0]);
 
     // Test Streaming Route: Full Audio (200 OK)
-    const streamAudioRes = await server.fetch(
+    const streamAudioRes = await fetchAsEditor(
       new Request(`http://localhost:3000${body.data.audio.streamUrl}`)
     );
     expect(streamAudioRes.status).toBe(200);
     expect(streamAudioRes.headers.get("Content-Type")).toBe("audio/mpeg");
 
     // Test Download Route
-    const downloadRes = await server.fetch(
+    const downloadRes = await fetchAsEditor(
       new Request(`http://localhost:3000${body.data.video.downloadUrl}`)
     );
     expect(downloadRes.status).toBe(200);
     expect(downloadRes.headers.get("Content-Disposition")).toContain("attachment; filename=");
 
     // Test List Route
-    const listRes = await server.fetch(new Request("http://localhost:3000/api/list"));
+    const listRes = await fetchAsEditor(new Request("http://localhost:3000/api/list"));
     expect(listRes.status).toBe(200);
-    const listBody = await listRes.json();
+    const listBody = await listRes.json() as { success: boolean; count: number };
     expect(listBody.success).toBe(true);
     expect(listBody.count).toBeGreaterThan(0);
   });
@@ -192,7 +251,7 @@ describe("Hono Media Backend Tests", () => {
         method: "POST",
         body: formData,
       });
-      const res = await server.fetch(request);
+      const res = await fetchAsEditor(request);
       expect(res.status).toBe(200);
       const body = await res.json() as { success: boolean; mode: string; data: { streamUrl: string } };
       expect(body.success).toBe(true);
@@ -201,7 +260,7 @@ describe("Hono Media Backend Tests", () => {
       expect(staged).toEqual(["/workspace/in/input"]);
       expect(commands.at(-1)).toContain("-ss 0 -to 1");
       expect(killed).toBe(true);
-      const stream = await server.fetch(new Request("http://localhost:3000" + body.data.streamUrl));
+      const stream = await fetchAsEditor(new Request("http://localhost:3000" + body.data.streamUrl));
       expect(new Uint8Array(await stream.arrayBuffer())).toEqual(editedBytes);
     } finally {
       create.mockRestore();
@@ -222,7 +281,7 @@ describe("Hono Media Backend Tests", () => {
     const fakeVideoBytes = new Uint8Array([0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]);
     formData.append("video", new File([fakeVideoBytes], "face_clip.mp4", { type: "video/mp4" }));
 
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/transform", {
         method: "POST",
         body: formData,
@@ -230,7 +289,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as { success: boolean; mode: string; isFaceswap: boolean; pyStarted: boolean; colabStarted: boolean; jobId: string };
     expect(body.success).toBe(true);
     expect(body.mode).toBe("colab_faceswap");
     expect(body.isFaceswap).toBe(true);
@@ -239,11 +298,11 @@ describe("Hono Media Backend Tests", () => {
     expect(body.jobId).toBeDefined();
 
     // Verify job status endpoint
-    const jobRes = await server.fetch(
+    const jobRes = await fetchAsEditor(
       new Request(`http://localhost:3000/api/transform/jobs/${body.jobId}`)
     );
     expect(jobRes.status).toBe(200);
-    const jobBody = await jobRes.json();
+    const jobBody = await jobRes.json() as { success: boolean; job: { id: string; type: string; pyStarted: boolean } };
     expect(jobBody.success).toBe(true);
     expect(jobBody.job.id).toBe(body.jobId);
     expect(jobBody.job.type).toBe("faceswap");
@@ -255,7 +314,7 @@ describe("Hono Media Backend Tests", () => {
     formData.append("title", "Veo AI Generation");
     formData.append("prompt", "Generate a cinematic video of mountains at golden hour with drone shot using Veo");
 
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/transform", {
         method: "POST",
         body: formData,
@@ -263,7 +322,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as { success: boolean; mode: string; decision: string; veoStarted: boolean; pyStarted: boolean; colabStarted: boolean; model: string; data: { streamUrl: string; downloadUrl: string } };
     expect(body.success).toBe(true);
     expect(body.mode).toBe("veo_generate");
     expect(body.decision).toBe("veo");
@@ -276,12 +335,12 @@ describe("Hono Media Backend Tests", () => {
   }, 15000);
 
   it("GET /api/workflow/tools should return registered Agent tools", async () => {
-    const res = await server.fetch(new Request("http://localhost:3000/api/workflow/tools"));
+    const res = await fetchAsEditor(new Request("http://localhost:3000/api/workflow/tools"));
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as { success: boolean; count: number; tools: { name: string }[] };
     expect(body.success).toBe(true);
     expect(body.count).toBeGreaterThanOrEqual(3);
-    const toolNames = body.tools.map((t: any) => t.name);
+    const toolNames = body.tools.map((t) => t.name);
     expect(toolNames).toContain("face_swap");
     expect(toolNames).toContain("veo_video_generate");
     expect(toolNames).toContain("hono_media_transform");
@@ -293,7 +352,7 @@ describe("Hono Media Backend Tests", () => {
       mode: "faceswap",
     };
 
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/workflow/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -302,7 +361,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as WorkflowResponse;
     expect(body.success).toBe(true);
     expect(body.toolCalled).toBe("face_swap");
     expect(body.maskedVideoUrl).toContain("/api/stream/video/faceswap_");
@@ -319,7 +378,7 @@ describe("Hono Media Backend Tests", () => {
       mode: "veo",
     };
 
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/workflow/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -328,7 +387,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as WorkflowResponse;
     expect(body.success).toBe(true);
     expect(body.toolCalled).toBe("veo_video_generate");
     expect(body.maskedVideoUrl).toContain("/api/stream/video/veo_");
@@ -341,7 +400,7 @@ describe("Hono Media Backend Tests", () => {
       mode: "caption",
     };
 
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/workflow/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -350,20 +409,20 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as WorkflowResponse;
     expect(body.success).toBe(true);
     expect(body.toolCalled).toBe("caption");
     expect(body.captions).toBeDefined();
     expect(Array.isArray(body.captions)).toBe(true);
-    expect(body.captions.length).toBeGreaterThan(0);
-    expect(body.captions[0].startTime).toBeDefined();
-    expect(body.captions[0].duration).toBeDefined();
-    expect(body.captions[0].text).toBeDefined();
+    expect(body.captions?.length).toBeGreaterThan(0);
+    expect(body.captions?.[0]?.startTime).toBeDefined();
+    expect(body.captions?.[0]?.duration).toBeDefined();
+    expect(body.captions?.[0]?.text).toBeDefined();
     expect(body.audioUrl).toContain("/api/stream/audio/caption_audio_");
   }, 15000);
 
   it("POST /api/caption should transcribe and return caption layer data", async () => {
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/caption", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -372,7 +431,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as CaptionResult;
     expect(body.success).toBe(true);
     expect(body.tool).toBe("caption");
     expect(body.captions.length).toBeGreaterThan(0);
@@ -385,7 +444,7 @@ describe("Hono Media Backend Tests", () => {
       mode: "music",
     };
 
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/workflow/agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -394,7 +453,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as WorkflowResponse;
     expect(body.success).toBe(true);
     expect(body.toolCalled).toBe("create_music");
     expect(body.audioUrl).toContain("/api/stream/audio/music_");
@@ -403,7 +462,7 @@ describe("Hono Media Backend Tests", () => {
   }, 15000);
 
   it("POST /api/music should generate background music via Lyria", async () => {
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/music", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -418,7 +477,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as MusicResult;
     expect(body.success).toBe(true);
     expect(body.tool).toBe("create_music");
     expect(body.model).toContain("Lyria");
@@ -428,21 +487,9 @@ describe("Hono Media Backend Tests", () => {
   }, 15000);
 
   it("POST /api/workflow/agent should execute remove_audio tool to mute video", async () => {
-    const payload = {
-      prompt: "Remove audio and mute this video completely",
-      mode: "remove_audio",
-    };
-
-    const res = await server.fetch(
-      new Request("http://localhost:3000/api/workflow/agent", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      })
-    );
-
+    const res = await requestMutedVideo("/api/gemini/workflow");
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as WorkflowResponse;
     expect(body.success).toBe(true);
     expect(body.toolCalled).toBe("remove_audio");
     expect(body.toolResult.success).toBe(true);
@@ -451,16 +498,9 @@ describe("Hono Media Backend Tests", () => {
   }, 15000);
 
   it("POST /api/remove-audio should strip audio from video", async () => {
-    const res = await server.fetch(
-      new Request("http://localhost:3000/api/remove-audio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: "Mute video clip" }),
-      })
-    );
-
+    const res = await requestMutedVideo("/api/remove-audio");
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as RemoveAudioResult;
     expect(body.success).toBe(true);
     expect(body.tool).toBe("remove_audio");
     expect(body.audioRemoved).toBe(true);
@@ -468,7 +508,7 @@ describe("Hono Media Backend Tests", () => {
   }, 15000);
 
   it("POST /api/transform with music prompt should route to create_music", async () => {
-    const res = await server.fetch(
+    const res = await fetchAsEditor(
       new Request("http://localhost:3000/api/transform", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -477,7 +517,7 @@ describe("Hono Media Backend Tests", () => {
     );
 
     expect(res.status).toBe(200);
-    const body = await res.json();
+    const body = await res.json() as { success: boolean; decision: string; audioUrl: string; model: string };
     expect(body.success).toBe(true);
     expect(body.decision).toBe("create_music");
     expect(body.audioUrl).toBeDefined();
@@ -520,7 +560,7 @@ describe("Hono Media Backend Tests", () => {
     it(
       "returns 503 when Gemini API credentials are missing",
       withEnv({}, async () => {
-        const res = await server.fetch(
+        const res = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -536,7 +576,7 @@ describe("Hono Media Backend Tests", () => {
     it(
       "validates chat, edit, and files requests in bavk",
       withEnv({ GEMINI_API_KEY: "test-key" }, async () => {
-        const chatNonJson = await server.fetch(
+        const chatNonJson = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/chat", {
             method: "POST",
             headers: { "Content-Type": "text/plain" },
@@ -545,7 +585,7 @@ describe("Hono Media Backend Tests", () => {
         );
         expect(chatNonJson.status).toBe(415);
 
-        const chatEmpty = await server.fetch(
+        const chatEmpty = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/chat", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -554,7 +594,7 @@ describe("Hono Media Backend Tests", () => {
         );
         expect(chatEmpty.status).toBe(400);
 
-        const editBadJson = await server.fetch(
+        const editBadJson = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/edit", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -563,7 +603,7 @@ describe("Hono Media Backend Tests", () => {
         );
         expect(editBadJson.status).toBe(400);
 
-        const filesBadMime = await server.fetch(
+        const filesBadMime = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/files", {
             method: "POST",
             headers: { "Content-Type": "application/octet-stream" },
@@ -572,19 +612,19 @@ describe("Hono Media Backend Tests", () => {
         );
         expect(filesBadMime.status).toBe(415);
 
-        const filesBadName = await server.fetch(
+        const filesBadName = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/files?name=bad-name")
         );
         expect(filesBadName.status).toBe(400);
 
-        const filesDeleteBadName = await server.fetch(
+        const filesDeleteBadName = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/files?name=bad-name", {
             method: "DELETE",
           })
         );
         expect(filesDeleteBadName.status).toBe(400);
 
-        const contentBadName = await server.fetch(
+        const contentBadName = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/files/content?name=bad-name")
         );
         expect(contentBadName.status).toBe(400);
@@ -596,6 +636,9 @@ describe("Hono Media Backend Tests", () => {
     it("supports chunked upload session, Range CDN streaming, and project derived-file cleanup", async () => {
       const oldSecret = process.env.BAVK_INTERNAL_SECRET;
       process.env.BAVK_INTERNAL_SECRET = "upload-test-proxy";
+      // Exercise the Hono range handler, never a real Bunny CDN from a local .env.
+      const storageZone = process.env.BUNNY_STORAGE_ZONE;
+      delete process.env.BUNNY_STORAGE_ZONE;
       const headers = { "x-workos-user-id": "upload-user", "x-bavk-internal-secret": "upload-test-proxy" };
       const owner = spyOn(convex, "convexGetProjectOwner").mockResolvedValue("upload-user");
       try {
@@ -658,6 +701,7 @@ describe("Hono Media Backend Tests", () => {
         await getStorageProvider().deleteObject(initBody.strategy.objectKey).catch(() => {});
       } finally {
         owner.mockRestore();
+        if (storageZone !== undefined) process.env.BUNNY_STORAGE_ZONE = storageZone;
         if (oldSecret === undefined) delete process.env.BAVK_INTERNAL_SECRET;
         else process.env.BAVK_INTERNAL_SECRET = oldSecret;
       }
@@ -669,7 +713,7 @@ describe("Hono Media Backend Tests", () => {
         "audio",
         new File([new Uint8Array([1, 2, 3, 4])], "raw_4k.mp4", { type: "video/mp4" })
       );
-      const res = await server.fetch(
+      const res = await fetchAsEditor(
         new Request("http://localhost:3000/api/captions/transcribe", {
           method: "POST",
           body: formData,
@@ -679,7 +723,7 @@ describe("Hono Media Backend Tests", () => {
     });
 
     it("generates ASS subtitles with BGR colors and reports unsupported rounded boxes", async () => {
-      const res = await server.fetch(
+      const res = await fetchAsEditor(
         new Request("http://localhost:3000/api/captions/ass", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -726,7 +770,7 @@ describe("Hono Media Backend Tests", () => {
     });
 
     it("parses natural-language AI caption edit requests into structured actions", async () => {
-      const res = await server.fetch(
+      const res = await fetchAsEditor(
         new Request("http://localhost:3000/api/captions/ai-actions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -768,7 +812,7 @@ describe("Hono Media Backend Tests", () => {
     });
 
     it("POST /api/gemini/chat streams SSE tool_result for Gemini tool calls by default", async () => {
-      const res = await server.fetch(
+      const res = await fetchAsEditor(
         new Request("http://localhost:3000/api/gemini/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -882,7 +926,7 @@ describe("Hono Media Backend Tests", () => {
     });
 
     it("POST /api/gemini/edit plan uses Vertex AI instead of blocked generativelanguage.googleapis.com", async () => {
-      const res = await server.fetch(
+      const res = await fetchAsEditor(
         new Request("http://localhost:3000/api/gemini/edit", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -914,7 +958,7 @@ describe("Hono Media Backend Tests", () => {
       const testVidPath = join(uploadDir, testVidName);
       writeFileSync(testVidPath, Buffer.from("mock-video-bytes"));
       try {
-        const genRes = await server.fetch(
+        const genRes = await fetchAsEditor(
           new Request("http://localhost:3000/api/gemini/edit", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -939,7 +983,7 @@ describe("Hono Media Backend Tests", () => {
     }, 60000);
 
     it("POST /api/captions/ai-actions handles generic color prompts like 'can captions clors'", async () => {
-      const res = await server.fetch(
+      const res = await fetchAsEditor(
         new Request("http://localhost:3000/api/captions/ai-actions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -984,7 +1028,7 @@ describe("Hono Media Backend Tests", () => {
     });
 
     it("POST /api/effects/plan skips disabled effects, fills defaults, and partitions ffmpeg vs shader passes", async () => {
-      const res = await server.fetch(
+      const res = await fetchAsEditor(
         new Request("http://localhost:3000/api/effects/plan", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1009,7 +1053,7 @@ describe("Hono Media Backend Tests", () => {
       expect(body.ffmpegFilters[0]).toContain("gblur=sigma=5.00:enable='between(t,1,4)'");
       expect(body.ffmpegFilters[1]).toContain("vignette=");
       expect(body.shaderPasses.length).toBe(1);
-      expect(body.shaderPasses[0].effectId).toBe("glitch");
+      expect(body.shaderPasses[0]?.effectId).toBe("glitch");
     });
 
     it("POST /api/effects/ai-actions translates zoom punch, glitch boost, and remove blur requests cleanly", async () => {
@@ -1018,7 +1062,7 @@ describe("Hono Media Backend Tests", () => {
         ["make the glitch stronger", "updateEffectParam", "glitch"],
         ["remove all blur", "removeEffect", "blur"],
       ] as const) {
-        const res = await server.fetch(
+        const res = await fetchAsEditor(
           new Request("http://localhost:3000/api/effects/ai-actions", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1032,10 +1076,10 @@ describe("Hono Media Backend Tests", () => {
         };
         expect(body.success).toBe(true);
         expect(body.actions.length).toBeGreaterThan(0);
-        expect(body.actions[0].type).toBe(expectedType);
-        expect(body.actions[0].effectType).toBe(expectedEffect);
+        expect(body.actions[0]?.type).toBe(expectedType);
+        expect(body.actions[0]?.effectType).toBe(expectedEffect);
         if (expectedEffect === "zoom-punch") {
-          expect(body.actions[0].startSeconds).toBe(12);
+          expect(body.actions[0]?.startSeconds).toBe(12);
         }
       }
     }, 30000);
@@ -1066,7 +1110,7 @@ describe("Hono Media Backend Tests", () => {
 
       let outFileToClean: string | null = null;
       try {
-        const res = await server.fetch(
+        const res = await fetchAsEditor(
           new Request("http://localhost:3000/api/effects/render", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1141,13 +1185,13 @@ describe("Hono Media Backend Tests", () => {
       };
       expect(rangeRes.success).toBe(true);
       expect(rangeRes.decision).toBe("effect");
-      expect(rangeRes.effectActions[0].type).toBe("addEffect");
-      expect(rangeRes.effectActions[0].effectType).toBe("glitch");
-      expect(rangeRes.effectActions[0].target).toBe("timeline_range");
-      expect(rangeRes.effectActions[0].startSeconds).toBe(2);
-      expect(rangeRes.effectActions[0].endSeconds).toBe(6);
-      expect(rangeRes.effectActions[0].durationSeconds).toBe(4);
-      expect(rangeRes.effectActions[0].params?.intensity).toBe(0.75);
+      expect(rangeRes.effectActions[0]?.type).toBe("addEffect");
+      expect(rangeRes.effectActions[0]?.effectType).toBe("glitch");
+      expect(rangeRes.effectActions[0]?.target).toBe("timeline_range");
+      expect(rangeRes.effectActions[0]?.startSeconds).toBe(2);
+      expect(rangeRes.effectActions[0]?.endSeconds).toBe(6);
+      expect(rangeRes.effectActions[0]?.durationSeconds).toBe(4);
+      expect(rangeRes.effectActions[0]?.params?.intensity).toBe(0.75);
 
       const allClipsRes = (await applyTimelineEffectTool.execute(
         {
@@ -1162,12 +1206,12 @@ describe("Hono Media Backend Tests", () => {
         effectActions: Array<{ target?: string; effectType: string }>;
       };
       expect(allClipsRes.success).toBe(true);
-      expect(allClipsRes.effectActions[0].target).toBe("all_clips");
-      expect(allClipsRes.effectActions[0].effectType).toBe("vignette");
+      expect(allClipsRes.effectActions[0]?.target).toBe("all_clips");
+      expect(allClipsRes.effectActions[0]?.effectType).toBe("vignette");
 
       const plan = await planAgentToolCall({
         prompt: "add zoom punch on the beat",
-        workflowMode: "auto",
+        modeOverride: "auto",
       });
       expect(plan.toolName).toBe("apply_timeline_effect");
     });
@@ -1188,7 +1232,7 @@ describe("Hono Media Backend Tests", () => {
         expect(heuristicAll.actions[0].target).toBe("all_clips");
       }
 
-      const rangeReq = await server.fetch(
+      const rangeReq = await fetchAsEditor(
         new Request("http://localhost:3000/api/effects/ai-actions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1208,13 +1252,13 @@ describe("Hono Media Backend Tests", () => {
         }>;
       };
       expect(rangeBody.success).toBe(true);
-      expect(rangeBody.actions[0].effectType).toBe("glitch");
-      expect(rangeBody.actions[0].target).toBe("timeline_range");
-      expect(rangeBody.actions[0].startSeconds).toBe(2);
-      expect(rangeBody.actions[0].endSeconds).toBe(6);
-      expect(rangeBody.actions[0].durationSeconds).toBe(4);
+      expect(rangeBody.actions[0]?.effectType).toBe("glitch");
+      expect(rangeBody.actions[0]?.target).toBe("timeline_range");
+      expect(rangeBody.actions[0]?.startSeconds).toBe(2);
+      expect(rangeBody.actions[0]?.endSeconds).toBe(6);
+      expect(rangeBody.actions[0]?.durationSeconds).toBe(4);
 
-      const allReq = await server.fetch(
+      const allReq = await fetchAsEditor(
         new Request("http://localhost:3000/api/effects/ai-actions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -1227,8 +1271,8 @@ describe("Hono Media Backend Tests", () => {
         actions: Array<{ target?: string; effectType: string }>;
       };
       expect(allBody.success).toBe(true);
-      expect(allBody.actions[0].effectType).toBe("vignette");
-      expect(allBody.actions[0].target).toBe("all_clips");
+      expect(allBody.actions[0]?.effectType).toBe("vignette");
+      expect(allBody.actions[0]?.target).toBe("all_clips");
     }, 30000);
 
     it("supports multi-color captions heuristic parsing and registers style_captions, undo_last_edit, edit_timeline_timing tools", async () => {
@@ -1598,7 +1642,7 @@ describe("Hono Media Backend Tests", () => {
         });
         expect(readFileSync(join(tempDir, fallbackLocal.videoFilename)).byteLength).toBeGreaterThan(500);
 
-        const agentRes = await server.fetch(
+        const agentRes = await fetchAsEditor(
           new Request("http://localhost:3000/api/workflow/agent", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -1612,7 +1656,7 @@ describe("Hono Media Backend Tests", () => {
         };
         expect(agentJson.toolCalled).toBe("veo_video_generate");
         expect(agentJson.toolResult.model).toBe("gemini-omni-1.2-flash");
-        const liveStream = await server.fetch(
+        const liveStream = await fetchAsEditor(
           new Request(`http://localhost:3000${agentJson.toolResult.streamUrl}`)
         );
         expect(liveStream.status).toBe(200);

@@ -1,3 +1,4 @@
+import { bavkFetch } from "@/lib/bavk-client";
 import { sanitizeUserFacingError } from "@/lib/human-error";
 import { withClientRetry, isTransientClientStatus } from "@/lib/style-onboarding";
 import { readEventStream } from "./client";
@@ -139,7 +140,7 @@ export async function startBackgroundEditJob(body: {
 		fn: async () => {
 			let res: Response;
 			try {
-				res = await fetch("/api/gemini/edit-jobs/start", {
+				res = await bavkFetch("/api/gemini/edit-jobs/start", {
 					method: "POST",
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify(body),
@@ -190,7 +191,7 @@ export async function startAndStreamBackgroundEditJob({
 		fn: async () => {
 			let res: Response;
 			try {
-				res = await fetch("/api/gemini/edit-jobs/start", {
+				res = await bavkFetch("/api/gemini/edit-jobs/start", {
 					method: "POST",
 					headers: {
 						"Content-Type": "application/json",
@@ -272,7 +273,7 @@ export async function startAndStreamBackgroundEditJob({
 export async function fetchBackgroundEditJob(
 	jobId: string,
 ): Promise<BackgroundEditJobRecord | null> {
-	const res = await fetch(
+	const res = await bavkFetch(
 		`/api/gemini/edit-jobs/${encodeURIComponent(jobId)}`,
 		{ cache: "no-store" },
 	);
@@ -293,7 +294,7 @@ export async function fetchBackgroundEditJob(
 export async function stopBackgroundEditJob(
 	jobId: string,
 ): Promise<BackgroundEditJobRecord | null> {
-	const res = await fetch(
+	const res = await bavkFetch(
 		`/api/gemini/edit-jobs/${encodeURIComponent(jobId)}/stop`,
 		{
 			method: "POST",

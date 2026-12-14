@@ -1,5 +1,6 @@
 "use client";
 
+import { bavkFetch } from "@/lib/bavk-client";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/editor-ui/button";
@@ -184,7 +185,7 @@ export function CaptionsStudio({
 			);
 			formData.append("language", selectedLanguage || "auto");
 
-			const res = await fetch("/api/captions/transcribe", {
+			const res = await bavkFetch("/api/captions/transcribe", {
 				method: "POST",
 				body: formData,
 			});

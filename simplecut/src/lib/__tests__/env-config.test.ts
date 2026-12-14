@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
 	getBavkBackendUrl,
-	getBavkInternalSecret,
 	getEnvScopedConvexUrl,
 	getSimpleCutEnvironment,
 	toClientBackendUrl,
@@ -19,20 +18,17 @@ describe("simplecut <-> bavk local vs production env wiring", () => {
 		process.env = { ...originalEnv, NODE_ENV: "development" };
 		delete process.env.SIMPLECUT_ENV;
 		delete process.env.APP_ENV;
+		delete process.env.NEXT_PUBLIC_BAVK_URL;
 		process.env.HONO_BACKEND_URL_LOCAL = "http://localhost:3001/";
 		process.env.HONO_BACKEND_URL_PROD = "https://api.simplecut.app/";
-		process.env.BAVK_INTERNAL_SECRET_LOCAL = "local-sec";
-		process.env.BAVK_INTERNAL_SECRET_PROD = "prod-sec";
 
 		expect(getSimpleCutEnvironment()).toBe("local");
 		expect(getBavkBackendUrl()).toBe("http://localhost:3001");
-		expect(getBavkInternalSecret()).toBe("local-sec");
 
 		const mutableEnv = process.env as Record<string, string | undefined>;
 		mutableEnv.NODE_ENV = "production";
 		expect(getSimpleCutEnvironment()).toBe("production");
 		expect(getBavkBackendUrl()).toBe("https://api.simplecut.app");
-		expect(getBavkInternalSecret()).toBe("prod-sec");
 
 		// Explicit SIMPLECUT_ENV=local keeps local targets even during local production builds
 		process.env.SIMPLECUT_ENV = "local";
@@ -40,12 +36,13 @@ describe("simplecut <-> bavk local vs production env wiring", () => {
 		expect(getBavkBackendUrl()).toBe("http://localhost:3001");
 	});
 
-	test("keeps client media/upload URLs relative to app proxy without hardcoding localhost:3001", () => {
+	test("sends media URLs to Hono and leaves third-party assets alone", () => {
+		process.env.NEXT_PUBLIC_BAVK_URL = "https://api.simplecut.app";
 		expect(toClientBackendUrl("/api/stream/video/clip_1.mp4")).toBe(
-			"/api/stream/video/clip_1.mp4",
+			"https://api.simplecut.app/api/stream/video/clip_1.mp4",
 		);
 		expect(toClientBackendUrl("/api/download/video/clip_1.mp4")).toBe(
-			"/api/download/video/clip_1.mp4",
+			"https://api.simplecut.app/api/download/video/clip_1.mp4",
 		);
 		expect(toClientBackendUrl("https://cdn.example.com/out.mp4")).toBe(
 			"https://cdn.example.com/out.mp4",

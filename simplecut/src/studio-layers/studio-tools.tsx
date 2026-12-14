@@ -1,5 +1,6 @@
 "use client";
 
+import { bavkFetch } from "@/lib/bavk-client";
 import { useEffect, useState } from "react";
 import { Layers3 } from "lucide-react";
 import { toast } from "sonner";
@@ -42,7 +43,7 @@ export function StudioTools() {
 		void (async () => {
 			try {
 				setTemplateError("");
-				const response = await fetch("/api/studio/layers/templates", { signal: abort.signal });
+				const response = await bavkFetch("/api/studio/layers/templates", { signal: abort.signal });
 				if (!response.ok) throw new Error("Could not load animation templates.");
 				const data = await response.json() as { templates: TemplateOption[] };
 				if (!abort.signal.aborted) {

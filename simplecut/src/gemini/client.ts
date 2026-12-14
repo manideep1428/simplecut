@@ -1,3 +1,4 @@
+import { bavkFetch, bavkRequest } from "@/lib/bavk-client";
 import type { GeminiUploadMimeType } from "./media";
 import type {
 	GeminiChatRequest,
@@ -88,7 +89,7 @@ function sleep({ ms, signal }: { ms: number; signal: AbortSignal }) {
  * Uploads a file to the Gemini Files API through `/api/gemini/files`. Uses
  * XMLHttpRequest because fetch can't report upload progress.
  */
-export function uploadGeminiFile({
+export async function uploadGeminiFile({
 	file,
 	mimeType,
 	displayName,
@@ -101,6 +102,7 @@ export function uploadGeminiFile({
 	signal: AbortSignal;
 	onProgress: (progress: number) => void;
 }): Promise<GeminiFileInfo> {
+	const upload = await bavkRequest(FILES_ENDPOINT);
 	return new Promise((resolve, reject) => {
 		if (signal.aborted) {
 			reject(signal.reason);
@@ -108,7 +110,8 @@ export function uploadGeminiFile({
 		}
 
 		const request = new XMLHttpRequest();
-		request.open("POST", FILES_ENDPOINT);
+		request.open("POST", upload.url);
+		upload.headers.forEach((value, name) => request.setRequestHeader(name, value));
 		request.setRequestHeader("Content-Type", mimeType);
 		request.setRequestHeader("X-File-Name", encodeURIComponent(displayName));
 		request.responseType = "json";
@@ -149,7 +152,7 @@ export async function waitForGeminiFile({
 	const deadline = Date.now() + PROCESSING_TIMEOUT_MS;
 
 	for (;;) {
-		const response = await fetch(
+		const response = await bavkFetch(
 			`${FILES_ENDPOINT}?name=${encodeURIComponent(name)}`,
 			{ cache: "no-store", signal },
 		);
@@ -179,7 +182,7 @@ export async function waitForGeminiFile({
 /** Deletes an upload that was never sent. Failures only leave it to expire. */
 export async function deleteGeminiFile({ name }: { name: string }) {
 	try {
-		await fetch(`${FILES_ENDPOINT}?name=${encodeURIComponent(name)}`, {
+		await bavkFetch(`${FILES_ENDPOINT}?name=${encodeURIComponent(name)}`, {
 			method: "DELETE",
 			keepalive: true,
 		});
@@ -232,7 +235,7 @@ async function postEventStream({
 	signal: AbortSignal;
 	fallback: string;
 }): Promise<ReadableStream<Uint8Array>> {
-	const response = await fetch(url, {
+	const response = await bavkFetch(url, {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify(body),
@@ -303,7 +306,7 @@ export async function downloadGeminiFile({
 	signal: AbortSignal;
 	onProgress: (progress: number) => void;
 }): Promise<Blob> {
-	const response = await fetch(
+	const response = await bavkFetch(
 		`${FILE_CONTENT_ENDPOINT}?name=${encodeURIComponent(name)}`,
 		{ cache: "no-store", signal },
 	);

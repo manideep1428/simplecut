@@ -1,3 +1,4 @@
+import { bavkFetch } from "@/lib/bavk-client";
 import { api } from "@convex/_generated/api";
 import { syncConvexHttpAuth } from "@/lib/convex";
 import { storageService } from "@/services/storage/service";
@@ -93,7 +94,7 @@ export async function resolveFirstProjectVideoThumbnail({
 		// Fallback to API proxy if Convex HTTP client failed.
 		if (typeof fetch === "function") {
 			try {
-				const res = await fetch(
+				const res = await bavkFetch(
 					`/api/convex/media?projectId=${encodeURIComponent(projectId)}`,
 				);
 				if (res.ok) {

@@ -5,6 +5,7 @@ import type { FunctionArgs } from "convex/server"
 import { handlerFor } from "../../../test/convex-handler"
 import { api } from "@convex/_generated/api"
 import { expect, it, spyOn } from "bun:test"
+import { setBavkTokenSource } from "@/lib/bavk-client"
 import { EditorCore } from "@/core"
 import { storageService } from "@/services/storage/service"
 import type { TProject } from "@/project/types"
@@ -36,7 +37,6 @@ async function withEditWorker(mode: "json" | "sse" | "plugins", exercise: (f: Fi
   const originalFetch = globalThis.fetch
   const cwd = process.cwd()
   const temp = mkdtempSync(join(tmpdir(), "edit-reload-"))
-  const previousSecret = process.env.BAVK_INTERNAL_SECRET
   const mocks: Array<{ mockRestore(): void }> = []
   const backendModule = (name: string) =>
     import(new URL("../../../../bavk/" + name + ".ts", import.meta.url).href)
@@ -97,11 +97,11 @@ async function withEditWorker(mode: "json" | "sse" | "plugins", exercise: (f: Fi
     // Run the real Hono worker with an isolated media directory. Only Convex
     // transport, model responses and the project storage adapter are in memory.
     process.chdir(temp)
-    process.env.BAVK_INTERNAL_SECRET = "reload-test-proxy"
+    setBavkTokenSource(async () => "reload-test-token")
     const convex = await backendModule("convex-client")
     const studio = await backendModule("gemini-studio")
     const vertex = await backendModule("gemini-veo-client")
-    const { geminiRoutes } = await backendModule("gemini-routes")
+    const { app } = await backendModule("index")
     if (mode === "plugins") {
       const { initAgentExtensions } = await backendModule("agent-plugins")
       const { INSTALLED_PLUGINS } = await backendModule("plugins/index")
@@ -135,6 +135,10 @@ async function withEditWorker(mode: "json" | "sse" | "plugins", exercise: (f: Fi
       spyOn(studio, "hasGeminiCredentials").mockReturnValue(true),
       spyOn(vertex, "getServiceAccountPath").mockReturnValue(null),
       spyOn(vertex, "getGoogleGenAiClient").mockReturnValue(modelClient),
+      spyOn(convex, "getBavkConvexClientForUser").mockReturnValue({
+        query: async () => ({ authId: "owner", email: "owner@example.com" }),
+      }),
+      spyOn(convex, "convexGetActiveUserSkill").mockResolvedValue(null),
       spyOn(convex, "convexGetProjectOwner").mockResolvedValue("owner"),
       spyOn(convex, "convexListMediaRecords").mockResolvedValue([]),
       spyOn(convex, "convexListProjectMediaJobs").mockResolvedValue([]),
@@ -155,18 +159,13 @@ async function withEditWorker(mode: "json" | "sse" | "plugins", exercise: (f: Fi
       )
     )
     globalThis.fetch = (async (url, init) => {
-      if (url !== "/api/gemini/edit-jobs/start")
+      if (new URL(String(url)).pathname !== "/api/gemini/edit-jobs/start")
         throw new Error("Unexpected network call")
       attempts++
-      const response = await geminiRoutes.request("/edit-jobs/start", {
-        ...init,
-        headers: {
-          ...Object.fromEntries(new Headers(init?.headers)),
-          "content-type": "application/json",
-          "x-workos-user-id": "owner",
-          "x-bavk-internal-secret": "reload-test-proxy",
-        },
-      })
+      const headers = new Headers(init?.headers)
+      expect(headers.get("authorization")).toBe("Bearer reload-test-token")
+      expect(headers.has("x-bavk-internal-secret")).toBe(false)
+      const response = await app.request(String(url), init)
       if (attempts === 1 && response.status === 202)
         throw new TypeError("Lost response after commit")
       if (mode === "sse" && attempts === 1) {
@@ -211,8 +210,7 @@ async function withEditWorker(mode: "json" | "sse" | "plugins", exercise: (f: Fi
     for (const mock of mocks) mock.mockRestore()
     process.chdir(cwd)
     rmSync(temp, { recursive: true, force: true })
-    if (previousSecret === undefined) delete process.env.BAVK_INTERNAL_SECRET
-    else process.env.BAVK_INTERNAL_SECRET = previousSecret
+    setBavkTokenSource(null)
     saves.mockRestore()
     EditorCore.reset()
     useGeminiChatStore.setState(useGeminiChatStore.getInitialState(), true)

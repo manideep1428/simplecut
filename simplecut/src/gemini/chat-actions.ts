@@ -1,3 +1,4 @@
+import { bavkFetch } from "@/lib/bavk-client";
 import { toast } from "sonner";
 import { EditorCore } from "@/core";
 import { hasActiveVideoUpload } from "@/media/upload-store";
@@ -571,7 +572,7 @@ async function resolveActiveVideoFilename({
 		if (projectId) {
 			formData.append("metadata", JSON.stringify({ projectId }));
 		}
-		const res = await fetch("/api/upload", {
+		const res = await bavkFetch("/api/upload", {
 			method: "POST",
 			body: formData,
 			signal,
@@ -1672,7 +1673,7 @@ export async function runTransformTurn({
 			formData.append("video", videoFile);
 		}
 
-		const res = await fetch("/api/gemini/transform", {
+		const res = await bavkFetch("/api/gemini/transform", {
 			method: "POST",
 			body: formData,
 			signal: controller.signal,

@@ -155,8 +155,8 @@ export function sanitizeEffectActions(actions: EffectAiAction[]): EffectAiAction
 	const clean: EffectAiAction[] = [];
 	for (const action of actions) {
 		if (action.type === "addEffect") {
-			if (!SERVER_EFFECT_SPECS[action.effectType]) continue;
 			const spec = SERVER_EFFECT_SPECS[action.effectType];
+			if (!spec) continue;
 			const params: Record<string, number | string | boolean> = {};
 			for (const [k, v] of Object.entries(action.params ?? {})) {
 				const pSpec = spec.params[k];
@@ -251,20 +251,20 @@ export function parseEffectAiActionsHeuristically(prompt: string): {
 	const durMatch = lower.match(/\bfor\s+(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)\b/);
 
 	const startSeconds = rangeMatch
-		? Number.parseFloat(rangeMatch[1])
+		? Number.parseFloat(rangeMatch[1]!)
 		: timeMatch
-			? Number.parseFloat(timeMatch[1])
+			? Number.parseFloat(timeMatch[1]!)
 			: undefined;
-	const endSeconds = rangeMatch ? Number.parseFloat(rangeMatch[2]) : undefined;
+	const endSeconds = rangeMatch ? Number.parseFloat(rangeMatch[2]!) : undefined;
 	const durationSeconds =
 		rangeMatch && startSeconds !== undefined && endSeconds !== undefined && endSeconds > startSeconds
 			? endSeconds - startSeconds
 			: durMatch
-				? Number.parseFloat(durMatch[1])
+				? Number.parseFloat(durMatch[1]!)
 				: undefined;
 
 	const clipIndexMatch = lower.match(/\bclip\s*#?\s*(\d+)\b/);
-	const clipIndex = clipIndexMatch ? Number.parseInt(clipIndexMatch[1], 10) : undefined;
+	const clipIndex = clipIndexMatch ? Number.parseInt(clipIndexMatch[1]!, 10) : undefined;
 	const target: EffectTargetMode | undefined = /\ball\s*clips?\b|\bevery\s*clip\b|\bentire\s*(?:video|timeline)\b|\bwhole\s*(?:video|timeline)\b/.test(
 		lower,
 	)
@@ -324,7 +324,7 @@ export function parseEffectAiActionsHeuristically(prompt: string): {
 		if (numSet && key && spec?.params[key]) {
 			const min = spec.params[key].min ?? -Infinity;
 			const max = spec.params[key].max ?? Infinity;
-			params[key] = Math.min(max, Math.max(min, Number.parseFloat(numSet[1])));
+			params[key] = Math.min(max, Math.max(min, Number.parseFloat(numSet[1]!)));
 		}
 		if (/\badd\b|\bapply\b|\bput\b|\bwith\b/.test(lower) || startSeconds !== undefined || target !== undefined) {
 			actions.push({

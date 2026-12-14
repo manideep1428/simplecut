@@ -1,3 +1,4 @@
+import { bavkFetch } from "@/lib/bavk-client";
 import { toast } from "sonner";
 import type { EditorCore } from "@/core";
 import { captionActions, getSceneCaptionsState } from "./commands";
@@ -117,7 +118,7 @@ export async function runCaptionAiEditTurn({
 	prompt: string;
 }): Promise<{ summary: string; applied: string[] }> {
 	const currentStyle = getSceneCaptionsState(editor).style;
-	const res = await fetch("/api/captions/ai-actions", {
+	const res = await bavkFetch("/api/captions/ai-actions", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({ prompt, currentStyle }),

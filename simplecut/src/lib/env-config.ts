@@ -1,5 +1,5 @@
 /**
- * Environment-aware URL and internal auth helpers for `simplecut`
+ * Environment-aware URL helpers for `simplecut`
  * connecting cleanly to `bavk` across Local dev and Production main.
  */
 
@@ -44,19 +44,7 @@ export function getBavkBackendUrl(): string {
 					"BAVK_URL",
 				]);
 
-	return (raw || "http://localhost:3001").replace(/\/+$/, "");
-}
-
-export function getBavkInternalSecret(): string | undefined {
-	const env = getSimpleCutEnvironment();
-	if (env === "production") {
-		return pickEnvValue([
-			"BAVK_INTERNAL_SECRET_PROD",
-			"BAVK_INTERNAL_SECRET_MAIN",
-			"BAVK_INTERNAL_SECRET",
-		]);
-	}
-	return pickEnvValue(["BAVK_INTERNAL_SECRET_LOCAL", "BAVK_INTERNAL_SECRET"]);
+	return (process.env.NEXT_PUBLIC_BAVK_URL?.trim() || raw || "http://localhost:3001").replace(/\/+$/, "");
 }
 
 export function getSimpleCutAppUrl(requestUrl?: string): string {
@@ -106,22 +94,29 @@ export function getEnvScopedConvexUrl(): string {
 	return (raw || "http://127.0.0.1:3210").replace(/\/+$/, "");
 }
 
-/**
- * Resolves media/download URLs returned by `bavk` safely on the client in both
- * local and production builds without hardcoding `http://localhost:3001`.
- * Relative `/api/...` paths stay on `simplecut`'s origin and flow through the
- * authenticated Next.js proxy routes (`/api/stream/[...path]`, `/api/download/[...path]`, etc.).
- */
-export function toClientBackendUrl(rawUrl?: unknown): string | undefined {
-	if (typeof rawUrl !== "string") return undefined;
-	const trimmed = rawUrl.trim();
-	if (!trimmed) return undefined;
-	if (/^https?:\/\//i.test(trimmed)) return trimmed;
-	const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
-	if (normalized.startsWith("/api/")) return normalized;
-	const publicBackend = process.env.NEXT_PUBLIC_BAVK_URL?.trim();
-	if (publicBackend) {
-		return `${publicBackend.replace(/\/+$/, "")}${normalized}`;
+/** Resolve current API paths and legacy same-origin URLs. Reject arbitrary
+ * origins and paths before looking up a bearer token. */
+export function bavkApiUrl(raw: string): URL | null {
+	const origin = new URL(process.env.NEXT_PUBLIC_BAVK_URL || "http://localhost:3001");
+	const base = typeof window === "undefined" ? origin.origin : window.location.origin;
+	try {
+		const url = new URL(raw, base);
+		if (url.origin !== origin.origin && url.origin !== base) return null;
+		if (url.username || url.password || !url.pathname.startsWith("/api/") ||
+			/^\/api\/auth(?:\/|$)/.test(url.pathname)) return null;
+		return new URL(url.pathname + url.search, origin.origin);
+	} catch {
+		return null;
 	}
-	return normalized;
+}
+
+export function isPublicBavkPath(path: string) {
+	return path === "/api/health" || path === "/api/convex/health" ||
+		path === "/api/effects/registry" || path.startsWith("/api/audio/openverse/");
+}
+
+export function toClientBackendUrl(rawUrl?: unknown): string | undefined {
+	if (typeof rawUrl !== "string" || !rawUrl.trim()) return undefined;
+	const value = rawUrl.trim();
+	return bavkApiUrl(value)?.href ?? value;
 }

@@ -1,5 +1,6 @@
 "use client";
 
+import { toClientBackendUrl } from "@/lib/env-config";
 import { useEffect, useRef, useState } from "react";
 import {
 	AudioLines,
@@ -130,7 +131,7 @@ export function SoundEffectsBrowser({
 			sharedAudioEl.currentTime = 0;
 		}
 
-		const audio = new Audio(effect.streamUrl || effect.url);
+		const audio = new Audio(toClientBackendUrl(effect.streamUrl) || effect.url);
 		sharedAudioEl = audio;
 		setPlayingId(effect.id);
 		void loadWaveform(effect);
@@ -338,7 +339,7 @@ export function SoundEffectsBrowser({
 										id: effect.id,
 										name: effect.title,
 										type: "library-audio",
-										sourceUrl: effect.streamUrl || effect.url,
+										sourceUrl: toClientBackendUrl(effect.streamUrl) || effect.url,
 										durationSeconds: effect.durationSeconds,
 										attribution: toLibraryAttribution(effect),
 									},

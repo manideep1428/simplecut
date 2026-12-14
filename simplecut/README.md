@@ -2,51 +2,40 @@
 
 A simple video editor that runs in your browser.
 
-- **Projects** (names, timelines, settings) are saved in [Convex](https://convex.dev),
-  running as a local backend on this machine. No account and no login.
-- **Media files** you import stay in the browser that imported them (OPFS and
-  IndexedDB). They are not uploaded.
-
 ## Run it
 
-```bash
-bun install
-bun dev            # starts the Convex backend and Next.js on http://localhost:3000
-```
+Run `bun install` in both `simplecut` and `bavk`. Configure their local environment
+files using the examples in each directory. Start `bun run convex` and `bun dev`
+in separate terminals in `simplecut`. Run `bun dev` in `bavk`.
 
-The first `bun dev` on a new machine asks how to run Convex. Choose
-**Start without an account (run Convex locally)**. It saves its settings to
-`.env.local` and keeps its data in `.convex/`.
+Next.js handles WorkOS login, logout and the callback. Projects and chat history
+sync through Convex. The editor stores local media in the browser and sends
+uploads and processing requests directly to Hono using the current WorkOS
+access token. Both services must use the same Convex deployment.
 
-Open the app, click **New project**, name it, and the editor opens.
+## Deploying the browser API
 
-### Opening it from another computer
+1. Deploy `bavk` first. Allow the exact editor origin in `CORS_ORIGINS` and set
+   `FRONTEND_URL_PROD` to that origin. Check `/api/convex/health` on the Hono host.
+2. Set `HONO_BACKEND_URL_PROD` to the HTTPS API origin before building the
+   frontend. `NEXT_PUBLIC_BAVK_URL` overrides this value if present. Rebuild
+   the frontend after changing the API origin.
+3. Keep the WorkOS API key and cookie password server-side. The browser
+   does not need a shared internal secret. Test sign-in, playback, uploads,
+   a streaming edit and a project reload before switching traffic.
 
-The browser reaches Convex through the app's own address (`/convex/...`), so
-only port 3000 needs to be reachable.
+## Opening it from another computer
 
-1. Add the hostname you use to `ALLOWED_DEV_ORIGINS` in `.env.local`
-   (comma separated). Without it, Next.js blocks its dev scripts and the page
-   never finishes loading.
-2. Prefer an SSH tunnel and open `http://localhost:3000`:
-
-   ```bash
-   ssh -L 3000:localhost:3000 ubuntu@your-server
-   ```
-
-   Browsers only allow the APIs the editor uses for media (file storage, video
-   decoding and encoding, WebGPU) on `localhost` or HTTPS. On a plain
-   `http://your-server:3000` address the projects list works, but importing,
-   playing, and exporting video doesn't.
-
-There is no authentication: anyone who can open the app can see and change
-its projects.
+Use HTTPS or forward both ports for local testing. For example, run
+`ssh -L 3000:localhost:3000 -L 3001:localhost:3001 ubuntu@your-server`
+and visit `http://localhost:3000`. If using a custom hostname, also set
+`ALLOWED_DEV_ORIGINS` and allow that frontend origin in Hono.
 
 ## Scripts
 
 | Command             | What it does                                   |
 | ------------------- | ---------------------------------------------- |
-| `bun dev`           | Convex backend + Next.js dev server            |
+| `bun dev`           | Next.js dev server                             |
 | `bun run dev:next`  | Next.js only (expects Convex to be running)    |
 | `bun run convex`    | Convex only                                    |
 | `bun run build`     | Production build                               |

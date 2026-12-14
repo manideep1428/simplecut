@@ -1,3 +1,4 @@
+import { bavkFetch } from "@/lib/bavk-client";
 import { sanitizeUserFacingError } from "./human-error";
 
 export const MAX_ONBOARDING_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
@@ -353,7 +354,7 @@ async function fetchJsonWithRetry<T>({
 		fn: async () => {
 			let res: Response;
 			try {
-				res = await fetch(url, { ...init, signal });
+				res = await bavkFetch(url, { ...init, signal });
 			} catch (err) {
 				if (isAbortError(err, signal)) throw err;
 				throw new RetryableClientError(
@@ -507,7 +508,7 @@ export async function analyzeOnboardingStyle({
 		);
 	}
 
-	const response = await fetch("/api/onboarding/analyze-style", {
+	const response = await bavkFetch("/api/onboarding/analyze-style", {
 		method: "POST",
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({ videos, userNotes }),
@@ -699,7 +700,7 @@ export async function triggerRetryForStyleJob({
 export async function fetchBackgroundStyleJob(
 	jobId: string,
 ): Promise<BackgroundStyleJobRecord | null> {
-	const res = await fetch(
+	const res = await bavkFetch(
 		`/api/onboarding/jobs/${encodeURIComponent(jobId)}`,
 		{ cache: "no-store" },
 	);
@@ -717,7 +718,7 @@ export async function fetchBackgroundStyleJob(
 }
 
 export async function fetchLatestBackgroundStyleJob(): Promise<BackgroundStyleJobRecord | null> {
-	const res = await fetch("/api/onboarding/jobs/latest", {
+	const res = await bavkFetch("/api/onboarding/jobs/latest", {
 		cache: "no-store",
 	});
 	const payload = await res.json().catch(() => null);
