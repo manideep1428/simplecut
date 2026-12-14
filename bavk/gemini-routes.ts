@@ -4,8 +4,8 @@
  */
 import { Hono } from "hono";
 import { createHmac, randomUUID } from "node:crypto";
-import { open, readFile, rm, stat } from "node:fs/promises";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFile, open, readFile, rm, stat } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, extname, join, normalize } from "node:path";
 import {
@@ -3043,45 +3043,55 @@ geminiRoutes.post("/files", async (c) => {
   const displayName = readDisplayName({
     header: request.headers.get("x-file-name"),
   });
-  const tempPath = join(tmpdir(), `simplecut-gemini-${randomUUID()}`);
+  const tempPath = isWorkersRuntime() ? null : join(tmpdir(), `simplecut-gemini-${randomUUID()}`);
 
-  const saveLocalFallback = async () => {
+  const saveFallback = async (source: string | Blob) => {
     const subdir = getLocalSubdirForMime(mimeType);
-    const targetDir = join(UPLOAD_ROOT, subdir);
-    if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true });
     const rawExt = extname(displayName) || (subdir === "audio" ? ".mp3" : subdir === "image" ? ".png" : ".mp4");
     const safeBase = basename(displayName, extname(displayName)).replace(/[^A-Za-z0-9._-]/g, "_") || "media";
     const safeFilename = `${safeBase.slice(0, 48)}_${randomUUID().slice(0, 8)}${rawExt.replace(/[^A-Za-z0-9.]/g, "")}`;
-    const destPath = join(targetDir, safeFilename);
-    writeFileSync(destPath, readFileSync(tempPath));
-    return {
+    const info = {
       name: `bavk-files/${subdir}/${safeFilename}`,
       uri: `bavk://${subdir}/${safeFilename}`,
       mimeType,
       state: FileState.ACTIVE,
     } satisfies GeminiFileInfo;
+    const bucket = getWorkerObjectStore();
+    if (bucket && typeof source !== "string") {
+      const key = attachmentStorageKey(getRequestUserContext(c).userId, info.name);
+      await bucket.put(key, await source.arrayBuffer(), { httpMetadata: { contentType: mimeType } });
+    } else {
+      const targetDir = join(UPLOAD_ROOT, subdir);
+      if (!existsSync(targetDir)) mkdirSync(targetDir, { recursive: true });
+      const destPath = join(targetDir, safeFilename);
+      if (typeof source === "string") await copyFile(source, destPath);
+      else await writeFileData(destPath, source);
+    }
+    return info;
   };
 
   try {
-    const size = await writeBodyToFile({
-      body: request.body,
-      path: tempPath,
-      maxBytes: GEMINI_MAX_FILE_BYTES,
-    });
+    // Workers bundle the web SDK, which accepts Blobs but cannot open a path.
+    const source = tempPath ?? await request.blob();
+    const size = typeof source === "string"
+      ? await writeBodyToFile({ body: request.body, path: source, maxBytes: GEMINI_MAX_FILE_BYTES })
+      : source.size;
+    if (size > GEMINI_MAX_FILE_BYTES) throw new FileTooLargeError();
     if (size === 0) {
       return jsonError({ status: 400, message: "The file is empty." });
     }
 
-    const localInfo = await saveLocalFallback();
+    // Only Bun needs a local copy for subsequent editing of remote files.
+    const localInfo = typeof source === "string" ? await saveFallback(source) : null;
 
     if (ai) {
       try {
         const file = await ai.files.upload({
-          file: tempPath,
+          file: source,
           config: { mimeType, displayName, abortSignal: request.signal },
         });
         const remoteInfo = toFileInfo({ file });
-        if (!isWorkersRuntime()) remoteFileLocalMap.set(remoteInfo.name, localInfo.name);
+        if (localInfo) remoteFileLocalMap.set(remoteInfo.name, localInfo.name);
         return jsonResponse({ body: remoteInfo });
       } catch (uploadError) {
         if (!hasVertex || request.signal.aborted || !isRetryableModelFailure(uploadError)) {
@@ -3090,12 +3100,7 @@ geminiRoutes.post("/files", async (c) => {
       }
     }
 
-    const bucket = getWorkerObjectStore();
-    if (bucket) {
-      const key = attachmentStorageKey(getRequestUserContext(c).userId, localInfo.name);
-      await bucket.put(key, readFileSync(tempPath), { httpMetadata: { contentType: mimeType } });
-    }
-    return jsonResponse({ body: localInfo });
+    return jsonResponse({ body: localInfo ?? await saveFallback(source) });
   } catch (error) {
     if (error instanceof FileTooLargeError) {
       return jsonError({
@@ -3115,7 +3120,7 @@ geminiRoutes.post("/files", async (c) => {
     console.error(`Gemini upload failed (${failure.status}): ${failure.message}`);
     return jsonError(failure);
   } finally {
-    await rm(tempPath, { force: true });
+    if (tempPath) await rm(tempPath, { force: true });
   }
 });
 

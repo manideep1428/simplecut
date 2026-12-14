@@ -929,6 +929,9 @@ async function analyzeViaGeminiFilesApi({
     for (let i = 0; i < localFiles.length; i++) {
       const { video, localPath } = localFiles[i]!;
       const mimeType = normalizeVideoMimeForGemini(video.mimeType, video.fileName);
+      const file = isWorkersRuntime()
+        ? new Blob([readFileSync(localPath)], { type: mimeType })
+        : localPath;
       const uploaded = await withTransientRetry({
         label: `files.upload(${video.fileName})`,
         maxAttempts: 3,
@@ -943,7 +946,7 @@ async function analyzeViaGeminiFilesApi({
         },
         fn: () =>
           ai.files.upload({
-            file: localPath,
+            file,
             config: {
               mimeType,
               displayName: video.fileName,
