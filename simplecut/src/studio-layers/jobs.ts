@@ -11,7 +11,7 @@ interface JobResponse {
 
 async function refreshLayer(motion: StudioMotion, signal: AbortSignal): Promise<StudioMotion> {
 	const path = "/api/studio/layers/" + encodeURIComponent(motion.projectId) + "/" + encodeURIComponent(motion.layerId);
-	const response = await bavkFetch(path, { signal, cache: "no-store" });
+	const response = await bavkFetch(path + "?attempt=" + encodeURIComponent(motion.attempt), { signal, cache: "no-store" });
 	const job = response.ok ? await response.json() as JobResponse : null;
 	if (response.status === 404 || (job && job.attempt !== motion.attempt)) {
 		const submitted = await bavkFetch(path, {

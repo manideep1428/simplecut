@@ -16,7 +16,6 @@ import { BUNDLED_TEXT_ASSETS } from "./bundled-assets";
 import {
   getFileSize,
   isWorkersRuntime,
-  readFileBytes,
   scanFilesByExt,
   writeFileData,
 } from "./runtime-io";
@@ -48,6 +47,7 @@ import {
 export interface WorkflowContext {
   timeline?: import("./plugins/timeline").EditTimeline;
   targetVideoPath?: string;
+  targetAudioPath?: string;
   safeVideoFilename?: string;
   sourceImagePaths?: string[];
   videoTask?: VeoTask;
@@ -72,6 +72,7 @@ export interface ToolParameterSchema {
 export interface AgentTool<TArgs = any, TResult = any> {
   name: string;
   description: string;
+  requiresMedia?: "video" | "audio-or-video";
   parameters: {
     type: "OBJECT" | "object";
     properties: Record<string, ToolParameterSchema>;
@@ -136,6 +137,7 @@ export interface FaceSwapResult {
 
 export const faceSwapTool: AgentTool<FaceSwapArgs, FaceSwapResult> = {
   name: "face_swap",
+  requiresMedia: "video",
   description:
     "Executes human face swap and human-depth mask generation via Google Colab T4 GPU pipeline (process_genjustu.py). Extracts human depth mask and audio, and creates the masked video.",
   parameters: {
@@ -629,6 +631,7 @@ export function buildFfmpegTransformPlan({
 /** Runs bounded edits locally and sends larger renders to E2B. */
 export const honoTransformTool: AgentTool = {
   name: "hono_media_transform",
+  requiresMedia: "video",
   description:
     "Applies file edits to the active clip and returns the rendered media. Lightweight jobs run on the server; heavier jobs use E2B.",
   parameters: {
@@ -751,6 +754,7 @@ export interface CaptionArgs {
 export interface CaptionResult {
   success: boolean;
   tool: "caption";
+  error?: string;
   words: TranscriptWord[];
   captions: CaptionCue[];
   fullText: string;
@@ -767,8 +771,9 @@ export interface CaptionResult {
 
 export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
   name: "caption",
+  requiresMedia: "audio-or-video",
   description:
-    "Extracts the audio track from the selected video, sends it to Gemini multimodal AI for transcription, and generates time-aligned caption and subtitle chunks for the UI timeline. Applies video-captions-and-sfx styleArchetype (podcast, vlog, scrapbook, cinematic, kinetic, documentary) when specified.",
+    "Uses an attached audio file or extracts the audio track from the selected video, sends it to Gemini multimodal AI for transcription, and generates time-aligned caption and subtitle chunks for the UI timeline. Applies video-captions-and-sfx styleArchetype (podcast, vlog, scrapbook, cinematic, kinetic, documentary) when specified.",
   parameters: {
     type: "OBJECT",
     properties: {
@@ -799,21 +804,20 @@ export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
 
     logs.push(`[${new Date().toISOString()}] Caption Tool: Starting audio extraction and transcription.`);
 
-    let inputVideo = context.targetVideoPath;
-    if (!inputVideo || !existsSync(inputVideo)) {
-      const existingVideos = scanFilesByExt(context.videoDir, [".mp4"]);
-      if (existingVideos.length > 0) {
-        inputVideo = join(context.videoDir, existingVideos[0]!);
-      }
-    }
+    const fail = (error: string): CaptionResult => ({
+      success: false, tool: "caption", words: [], captions: [], fullText: "",
+      language: args.language || "auto", cueCount: 0, error, message: error, logs,
+    });
+    const inputVideo = context.targetAudioPath ?? context.targetVideoPath;
+    if (!inputVideo || !existsSync(inputVideo)) return fail("Select a clip or attach audio before requesting captions.");
 
     const bun = (globalThis as { Bun?: { spawn?: typeof Bun.spawn } }).Bun;
 
-    // Step 1: Extract audio track from video using FFmpeg (or E2B Sandbox on Workers)
+    // Normalize the selected source to mono PCM. FFmpeg probes the input format.
     let hasAudio = false;
     if (inputVideo && existsSync(inputVideo)) {
       try {
-        logs.push(`[${new Date().toISOString()}] Extracting audio from video: ${basename(inputVideo)}`);
+        logs.push("Preparing audio for transcription.");
         if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
           const proc = bun.spawn([
             "ffmpeg", "-y", "-i", inputVideo,
@@ -828,10 +832,10 @@ export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
           }
         } else {
           const e2bRes = await runMediaTaskInE2B({
-            inputs: [{ localPath: inputVideo, remotePath: "/workspace/in/caption_src.mp4" }],
+            inputs: [{ localPath: inputVideo, remotePath: "/workspace/in/caption_src" }],
             requiresFfmpeg: true,
             commands: [
-              "ffmpeg -nostdin -v error -y -i /workspace/in/caption_src.mp4 -vn -ac 1 -ar 16000 -c:a pcm_s16le /workspace/out/caption_audio.wav",
+              "ffmpeg -nostdin -v error -y -i /workspace/in/caption_src -vn -ac 1 -ar 16000 -c:a pcm_s16le /workspace/out/caption_audio.wav",
             ],
             outputRemotePath: "/workspace/out/caption_audio.wav",
             outputLocalPath: outAudioPath,
@@ -846,36 +850,10 @@ export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
       }
     }
 
-    // If no video or extraction failed, check audio directory
-    if (!hasAudio) {
-      const existingAudios = scanFilesByExt(context.audioDir, [".wav", ".mp3"]);
-      if (existingAudios.length > 0) {
-        const fallbackAudio = join(context.audioDir, existingAudios[0]!);
-        await writeFileData(outAudioPath, await readFileBytes(fallbackAudio));
-        hasAudio = true;
-        logs.push(`[${new Date().toISOString()}] Reusing existing audio source: ${existingAudios[0]}`);
-      }
+    if (!hasAudio || !existsSync(outAudioPath) || getFileSize(outAudioPath) <= 100) {
+      return fail("Could not decode audio from the selected clip.");
     }
-
-    // If still no audio file, write synthetic audio test tone
-    if (!hasAudio || !existsSync(outAudioPath) || getFileSize(outAudioPath) === 0) {
-      try {
-        if (!isWorkersRuntime() && typeof bun?.spawn === "function") {
-          const synthArgs = [
-            "-y",
-            "-f", "lavfi", "-i", "sine=frequency=1000:duration=5",
-            "-ar", "16000", "-ac", "1",
-            outAudioPath,
-          ];
-          const synthProc = bun.spawn(["ffmpeg", ...synthArgs], { stdout: "ignore", stderr: "ignore" });
-          await synthProc.exited;
-        } else {
-          await writeFileData(outAudioPath, Buffer.alloc(1024));
-        }
-      } catch {
-        await writeFileData(outAudioPath, Buffer.alloc(1024));
-      }
-    }
+    context.abortSignal?.throwIfAborted();
 
     // Step 2: Send compact mono audio to Gemini 3.5 Transcribe (Vertex AI) for word-level transcription
     let words: TranscriptWord[] = [];
@@ -893,10 +871,11 @@ export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
           language: args.language || "auto",
           enableDiarization: true,
         });
+        if (!result.success || !result.words.length) return fail("No speech could be transcribed from this clip.");
         words = result.words;
         fullText = result.fullText;
         language = result.language || language;
-        const chunkSize = Math.max(1, Math.min(8, args.wordsPerChunk || 3));
+        const chunkSize = Math.max(1, Math.min(8, Math.floor(args.wordsPerChunk || 3)));
         for (let i = 0; i < words.length; i += chunkSize) {
           const slice = words.slice(i, i + chunkSize);
           const first = slice[0]!;
@@ -911,30 +890,11 @@ export const captionTool: AgentTool<CaptionArgs, CaptionResult> = {
         }
         logs.push(`[${new Date().toISOString()}] ${result.model} transcribed ${words.length} words into ${captions.length} chunks.`);
       }
-    } catch (llmErr: any) {
-      logs.push(`[${new Date().toISOString()}] Gemini transcription notice: ${llmErr?.message || String(llmErr)}`);
+    } catch {
+      context.abortSignal?.throwIfAborted();
+      return fail("Speech transcription failed. Please retry the selected clip.");
     }
-
-    // Fallback: If audio is silent or test tone returned no cues, provide clean editable default cues + word timings
-    if (captions.length === 0) {
-      captions = [
-        { id: "1", text: "Welcome to SimpleCut video editor", startTime: 0.0, duration: 2.2, endTime: 2.2 },
-        { id: "2", text: "AI generated captions and subtitles", startTime: 2.2, duration: 2.4, endTime: 4.6 },
-        { id: "3", text: "Editable caption layer in your timeline", startTime: 4.6, duration: 2.4, endTime: 7.0 },
-      ];
-      words = captions.flatMap((c, ci) => {
-        const parts = c.text.split(/\s+/);
-        const step = c.duration / parts.length;
-        return parts.map((p, pi) => ({
-          id: `w_${ci}_${pi}`,
-          text: p,
-          start: Math.round((c.startTime + pi * step) * 100) / 100,
-          end: Math.round((c.startTime + (pi + 1) * step) * 100) / 100,
-        }));
-      });
-      fullText = captions.map((c) => c.text).join(" ");
-      logs.push(`[${new Date().toISOString()}] Generated ${captions.length} standard subtitle segments.`);
-    }
+    if (!captions.length) return fail("No speech could be transcribed from this clip.");
 
     const archetype = resolveCaptionSkillArchetype(args.prompt, args.styleArchetype);
     return {
@@ -1119,6 +1079,7 @@ export interface RemoveAudioResult {
 
 export const removeAudioTool: AgentTool<RemoveAudioArgs, RemoveAudioResult> = {
   name: "remove_audio",
+  requiresMedia: "video",
   description:
     "Completely removes, strips, or mutes the audio track from the video clip, creating a silent video with original video quality intact.",
   parameters: {
@@ -1567,6 +1528,7 @@ export const editTimelineTimingTool: AgentTool = {
     properties: {
       operation: {
         type: "string",
+        enum: ["split", "trim", "move", "speed"],
         description: "split (cut at splitSeconds), trim (adjust durationSeconds), move (move clip to startSeconds), or speed (set playbackRate 0.25..4).",
       },
       splitSeconds: { type: "number", description: "Timestamp in seconds to cut/split at." },
@@ -1578,6 +1540,16 @@ export const editTimelineTimingTool: AgentTool = {
     required: ["operation"],
   },
   execute: async (args: any) => {
+    const fields: Record<string, string> = {
+      split: "splitSeconds", trim: "durationSeconds", move: "startSeconds", speed: "playbackRate",
+    };
+    const field = fields[args.operation];
+    const value = field && args[field];
+    if (!field || !Number.isFinite(value) || value < 0 || (value === 0 && args.operation !== "move") ||
+        (args.operation === "speed" && (value < 0.25 || value > 4)) ||
+        (args.clipIndex != null && (!Number.isInteger(args.clipIndex) || args.clipIndex < 1))) {
+      return { success: false, retryable: true, error: "Provide a valid target and " + (field || "timing operation") + "." };
+    }
     return {
       success: true,
       tool: "edit_timeline_timing",
@@ -2023,8 +1995,7 @@ function resolveAllowedTools(activeSkills: AgentSkill[]): AgentTool[] {
   const all = listTools();
   if (activeSkills.length === 0 || activeSkills.some((s) => s.allowedTools.length === 0)) return all;
   const names = new Set(activeSkills.flatMap((s) => s.allowedTools));
-  const allowed = all.filter((t) => names.has(t.name));
-  return allowed.length > 0 ? allowed : all;
+  return all.filter((t) => names.has(t.name));
 }
 
 function buildSystemInstruction(catalogSkills: AgentSkill[], injectedSkills: AgentSkill[]): string {
@@ -2059,12 +2030,14 @@ export interface NeonToolBundle {
 export function getNeonToolBundle({
   activeSkills,
   baseInstruction,
+  phase,
 }: {
   activeSkills: AgentSkill[];
   baseInstruction: string;
+  phase?: "planning" | "execution";
 }): NeonToolBundle {
-  const allTools = listTools();
-  const inactiveSkills = listSkills().filter((s) => !activeSkills.includes(s));
+  const allTools = resolveAllowedTools(activeSkills);
+  const inactiveSkills = phase === "execution" ? [] : listSkills().filter((s) => !activeSkills.includes(s));
   const functionDeclarations = allTools.map(toFunctionDeclaration);
   if (inactiveSkills.length > 0) {
     functionDeclarations.push(
@@ -2075,8 +2048,8 @@ export function getNeonToolBundle({
   const parts: string[] = [
     baseInstruction,
     "",
-    "Use existing plugins/skills via progressive activation, live timeline tools (style_captions, apply_timeline_effect, list_available_effects, edit_timeline_timing, undo_last_edit), workspace tools (open_live_preview, open_studio_editor), and sandboxed/API media tools (video_effects, hono_media_transform, remove_audio, caption, create_music, sound_effects, face_swap, veo_video_generate).",
-    "ALWAYS call the matching tool immediately when the user asks to edit, restyle (anime/cartoon/VFX), cut, trim, speed up, style captions, add effects, undo, open preview/Studio, or generate audio/video. When editing or restyling an active/attached video with veo_video_generate, pass task='edit' and useSourceClip=true without hardcoding 5s—the pipeline adapts to full input video duration, splits clips >15s (e.g. 30s -> 15s+15s) in sandbox, calls Omni Flash per segment, and combines them cleanly. If a tool returns success=false, state the returned error accurately and never claim success. NEVER list instructions instead of acting.",
+    "Follow the selected skill instructions. Use timeline tools for editable changes. For generative video edits use veo_video_generate with task='edit' and useSourceClip=true. Do not assume a five second duration.",
+    "Only report verified results. A prepared timeline operation awaits the client. A queued animation still needs rendering. Never claim a failed tool succeeded or give raw internal media links.",
     "Never pass fake file paths or mention internal sandbox startup/IDs/container logs to the user—present only what edit ran and its output.",
   ];
   const catalog = buildSkillCatalog(inactiveSkills);
@@ -2148,7 +2121,7 @@ async function selectToolWithGemini(
     const response = await generateAgentToolTurn({
       ai,
       contents,
-      systemInstruction: buildSystemInstruction(inactiveSkills, preActivated),
+      systemInstruction: buildSystemInstruction(inactiveSkills, activeSkills),
       functionDeclarations,
     });
 
@@ -2166,6 +2139,7 @@ async function selectToolWithGemini(
           {
             functionResponse: {
               name: SKILL_ACTIVATION_TOOL_NAME,
+              ...(call.id ? { id: call.id } : {}),
               response: skill ? { content: renderSkillContent(skill) } : { error: `Unknown skill "${requested}".` },
             },
           },
@@ -2233,11 +2207,13 @@ export async function runGeminiAgentWorkflow(
   const toolArgs = plan.toolArgs;
 
   // Execute the selected tool
-  const tool: AgentTool = TOOL_REGISTRY.get(selectedToolName) || faceSwapTool;
+  const tool = TOOL_REGISTRY.get(selectedToolName);
+  if (!tool) throw new Error("Selected tool is unavailable.");
   const toolResult = await tool.execute(toolArgs, context);
 
   // Synthesize final agent response
   const agentResponse =
+    toolResult?.success === false ? toolResult.error || toolResult.message || "The edit failed." :
     selectedToolName === "face_swap"
       ? `Gemini Agent executed the **FaceSwap Tool (Colab Pipeline)**. Extracted human depth mask and audio, and generated the masked video successfully.`
       : selectedToolName === "veo_video_generate"
@@ -2262,7 +2238,6 @@ export async function runGeminiAgentWorkflow(
   const skillNote = plan.skillsUsed.length > 0 ? ` Skills used: ${plan.skillsUsed.join(", ")}.` : "";
 
   return {
-    // Built-in tools always succeed; plugin tools can report failure with success: false.
     success: (toolResult as any)?.success !== false,
     agentResponse: agentResponse + skillNote,
     modelUsed: AGENT_MODEL,

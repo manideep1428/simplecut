@@ -1,4 +1,7 @@
 import * as convex from "./convex-client";
+import * as studioClient from "./gemini-studio";
+import * as vertexClient from "./gemini-veo-client";
+import { getTranscriptionProvider } from "./transcribe-service";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -394,49 +397,21 @@ describe("Hono Media Backend Tests", () => {
     expect(body.toolResult.success).toBe(true);
   }, 15000);
 
-  it("POST /api/workflow/agent should execute caption tool and return time-aligned subtitle cues", async () => {
-    const payload = {
-      prompt: "Extract audio from the video and generate time-aligned subtitle captions",
-      mode: "caption",
-    };
-
-    const res = await fetchAsEditor(
-      new Request("http://localhost:3000/api/workflow/agent", {
+  for (const endpoint of ["/api/workflow/agent", "/api/caption"]) {
+    it(endpoint + " reports a missing source instead of generating sample captions", async () => {
+      const res = await fetchAsEditor(new Request("http://localhost:3000" + endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      })
-    );
-
-    expect(res.status).toBe(200);
-    const body = await res.json() as WorkflowResponse;
-    expect(body.success).toBe(true);
-    expect(body.toolCalled).toBe("caption");
-    expect(body.captions).toBeDefined();
-    expect(Array.isArray(body.captions)).toBe(true);
-    expect(body.captions?.length).toBeGreaterThan(0);
-    expect(body.captions?.[0]?.startTime).toBeDefined();
-    expect(body.captions?.[0]?.duration).toBeDefined();
-    expect(body.captions?.[0]?.text).toBeDefined();
-    expect(body.audioUrl).toContain("/api/stream/audio/caption_audio_");
-  }, 15000);
-
-  it("POST /api/caption should transcribe and return caption layer data", async () => {
-    const res = await fetchAsEditor(
-      new Request("http://localhost:3000/api/caption", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: "Generate captions for selected clip" }),
-      })
-    );
-
-    expect(res.status).toBe(200);
-    const body = await res.json() as CaptionResult;
-    expect(body.success).toBe(true);
-    expect(body.tool).toBe("caption");
-    expect(body.captions.length).toBeGreaterThan(0);
-    expect(body.audioUrl).toBeDefined();
-  }, 15000);
+        body: JSON.stringify({ prompt: "Generate captions for selected clip", mode: "caption" }),
+      }));
+      expect(res.status).toBe(200);
+      const body = await res.json() as WorkflowResponse | CaptionResult;
+      expect(body.success).toBe(false);
+      expect(body.captions).toEqual([]);
+      expect(body.audioUrl).toBeUndefined();
+      if ("agentResponse" in body) expect(body.agentResponse).toContain("attach audio");
+    });
+  }
 
   it("POST /api/workflow/agent should execute create_music tool via Lyria MusicFX", async () => {
     const payload = {
@@ -812,6 +787,21 @@ describe("Hono Media Backend Tests", () => {
     });
 
     it("POST /api/gemini/chat streams SSE tool_result for Gemini tool calls by default", async () => {
+      const parts = [
+        { functionCall: { name: "plan_edit", args: { steps: [{ tool: "create_music", skills: [] }] } } },
+        { functionCall: { name: "create_music", args: { prompt: "Ambient sci-fi", durationSeconds: 5 } } },
+        { text: "Created the soundtrack." },
+      ];
+      const model = { models: {
+        async *generateContentStream() {
+          const part = parts.shift();
+          if (!part) throw new Error("Unexpected additional Gemini request");
+          yield { candidates: [{ content: { role: "model", parts: [part] } }] };
+        },
+      } } as unknown as ReturnType<typeof vertexClient.getGoogleGenAiClient>;
+      using credentials = spyOn(studioClient, "hasGeminiCredentials").mockReturnValue(true);
+      using developer = spyOn(studioClient, "getGeminiClient").mockReturnValue(model);
+      using vertex = spyOn(vertexClient, "getGoogleGenAiClient").mockReturnValue(model);
       const res = await fetchAsEditor(
         new Request("http://localhost:3000/api/gemini/chat", {
           method: "POST",
@@ -828,6 +818,8 @@ describe("Hono Media Backend Tests", () => {
       expect(sse).toContain('"type":"interaction"');
       expect(sse).toContain('"type":"tool_result"');
       expect(sse).toContain('"toolName":"create_music"');
+      expect(sse).toContain('"toolName":"plan_edit"');
+      expect(parts).toHaveLength(0);
       expect(sse).toContain('"type":"done"');
     }, 70000);
 
@@ -1340,14 +1332,32 @@ describe("Hono Media Backend Tests", () => {
       const scrapbook = resolveCaptionSkillArchetype("aesthetic scrapbook captions");
       expect(scrapbook?.id).toBe("scrapbook");
 
-      const capOut = await captionTool.execute(
-        { prompt: "generate podcast captions", styleArchetype: "podcast" },
-        { videoDir: "", audioDir: "", recordId: "test_cap_skill" },
-      );
-      expect(capOut.success).toBe(true);
-      expect(capOut.styleArchetype).toBe("podcast");
-      expect(capOut.recommendedCaptionActions?.length).toBeGreaterThan(0);
-      expect(capOut.sfxRecommendation).toContain("dBFS");
+      const dir = mkdtempSync(join(tmpdir(), "simplecut-caption-"));
+      const input = join(dir, "source.mp3");
+      const transcribe = spyOn(getTranscriptionProvider(), "transcribe").mockImplementation(async request => {
+        expect(readFileSync(request.audioFilePath).subarray(0, 4).toString()).toBe("RIFF");
+        return { provider: "fixture", model: "fixture", success: true, language: "en", fullText: "Hello",
+          words: [{ id: "1", text: "Hello", start: 0.1, end: 0.5 }] };
+      });
+      try {
+        const generated = Bun.spawnSync(["ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "sine=duration=1", input]);
+        expect(generated.exitCode).toBe(0);
+        const context = { targetAudioPath: input, videoDir: dir, audioDir: dir, recordId: "test_cap_skill" };
+        const capOut = await captionTool.execute(
+          { prompt: "generate podcast captions", styleArchetype: "podcast" }, context);
+        expect(capOut.success).toBe(true);
+        expect(capOut.captions[0]).toMatchObject({ text: "Hello", startTime: 0.1, duration: 0.4 });
+        expect(capOut.styleArchetype).toBe("podcast");
+        expect(capOut.recommendedCaptionActions?.length).toBeGreaterThan(0);
+        expect(capOut.sfxRecommendation).toContain("dBFS");
+        transcribe.mockRejectedValueOnce(new Error("offline"));
+        const failed = await captionTool.execute({ prompt: "caption" }, context);
+        expect(failed.success).toBe(false);
+        expect(failed.captions).toEqual([]);
+      } finally {
+        transcribe.mockRestore();
+        rmSync(dir, { recursive: true, force: true });
+      }
     }, 15000);
 
     it("loads doodle-video-editing skill, matches doodle triggers, and exposes it to Gemini bundles", async () => {

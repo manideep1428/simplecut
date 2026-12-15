@@ -1,3 +1,4 @@
+import { resolveMediaSource } from "@/lib/bavk-client";
 import {
 	VisualNode,
 	type ResolvedVisualSourceNodeState,
@@ -32,11 +33,16 @@ export function loadImageSource({
 	const promise = (async (): Promise<CachedImageSource> => {
 		const image = new Image();
 
-		await new Promise<void>((resolve, reject) => {
-			image.onload = () => resolve();
-			image.onerror = () => reject(new Error("Image load failed"));
-			image.src = url;
-		});
+		const source = await resolveMediaSource(url);
+		try {
+			await new Promise<void>((resolve, reject) => {
+				image.onload = () => resolve();
+				image.onerror = () => reject(new Error("Image load failed"));
+				image.src = source.src;
+			});
+		} finally {
+			source.release();
+		}
 
 		const naturalWidth = image.naturalWidth;
 		const naturalHeight = image.naturalHeight;
@@ -65,6 +71,8 @@ export function loadImageSource({
 	})();
 
 	imageSourceCache.set(cacheKey, promise);
+	// Retry after a transient fetch failure or token refresh.
+	void promise.catch(() => imageSourceCache.delete(cacheKey));
 	return promise;
 }
 

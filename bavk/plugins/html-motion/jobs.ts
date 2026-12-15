@@ -5,6 +5,8 @@ import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { createFileResponse, fileExists, scheduleBackgroundTask } from "../../runtime-io";
 import { assertProjectAccess, getRequestUserContext } from "../../auth-context";
+import { getWorkerObjectStore } from "../../storage/worker-uploads";
+import { layerKey, queueLayer, readLayerStatus, type LayerDispatcher } from "./worker-jobs";
 import { htmlMotionRecipe, listHtmlMotionTemplates, renderHtmlMotion, type HtmlMotionRecipe } from "./renderer";
 
 const jobRequest = z.object({ attempt: z.string().uuid(), recipe: htmlMotionRecipe });
@@ -98,7 +100,9 @@ export function createStudioLayerRoutes({
     if (job?.ownerId && job.ownerId !== ownerId) {
       return { response: c.json({ error: "Layer not found." }, 404) } as const;
     }
-    return { directory, path, job, ownerId } as const;
+    const store = getWorkerObjectStore();
+    const remote = store && ownerId ? { store, key: layerKey(ownerId, projectId, layerId) } : undefined;
+    return { directory, path, job, ownerId, remote } as const;
   }
 
   routes.get("/templates", (c) => c.json({ templates: listHtmlMotionTemplates() }));
@@ -109,7 +113,12 @@ export function createStudioLayerRoutes({
     if (!body.success) return c.json({ error: body.error.issues[0]?.message }, 400);
     const resolved = await access(c, projectId, layerId);
     if (resolved.response) return resolved.response;
-    const { job, directory, path, ownerId } = resolved;
+    const { job, directory, path, ownerId, remote } = resolved;
+    if (remote) {
+      const dispatcher = (c.executionCtx.exports as { EditWorkflow: LayerDispatcher }).EditWorkflow;
+      const status = await queueLayer(remote.store, dispatcher, { kind: "studio-layer", key: remote.key, ...body.data });
+      return c.json(status, 202);
+    }
     if (job?.attempt === body.data.attempt) {
       if (job.status === "queued" || job.status === "rendering") enqueue(path, c);
       return c.json({ attempt: job.attempt, status: job.status }, 202);
@@ -128,6 +137,14 @@ export function createStudioLayerRoutes({
     const { projectId, layerId } = c.req.param();
     const resolved = await access(c, projectId, layerId);
     if (resolved.response) return resolved.response;
+    if (resolved.remote) {
+      const { store, key } = resolved.remote;
+      const attempt = c.req.query("attempt") ?? await (await store.get(key + "/latest"))?.json<string>();
+      if (!z.string().uuid().safeParse(attempt).success || !attempt) return c.notFound();
+      const status = await readLayerStatus(store, key, attempt);
+      c.header("Cache-Control", "no-store");
+      return status ? c.json(status) : c.notFound();
+    }
     const { job, path } = resolved;
     if (!job) return c.json({ error: "Layer not found." }, 404);
     if (job.status === "queued" || job.status === "rendering") enqueue(path, c);
@@ -140,6 +157,14 @@ export function createStudioLayerRoutes({
     if (!z.string().uuid().safeParse(attempt).success) return c.notFound();
     const resolved = await access(c, projectId, layerId);
     if (resolved.response) return resolved.response;
+    if (resolved.remote) {
+      const { store, key } = resolved.remote;
+      const object = await store.get(key + "/" + attempt + ".png");
+      if (!object) return c.notFound();
+      return new Response(object.body, { headers: {
+        "Content-Type": "image/png", "Cache-Control": "private, max-age=86400, immutable",
+      } });
+    }
     if (!resolved.job) return c.notFound();
     const pngPath = atlasPath(resolved.path, attempt);
     if (!(await fileExists(pngPath))) return c.notFound();

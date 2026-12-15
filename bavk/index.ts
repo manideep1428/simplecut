@@ -1150,6 +1150,7 @@ app.on("POST", ["/api/transform", "/api/gemini/transform"], async (c) => {
       };
 
       const captionResult = await captionTool.execute({ prompt }, workflowCtx);
+      if (!captionResult.success) return c.json(captionResult, 422);
 
       return c.json({
         success: true,

@@ -179,6 +179,7 @@ function toPlanEntry(step: PendingStep, words: SpokenWord[] | null, errors: stri
 
 export const videoEffectsTool: AgentTool<VideoEffectsArgs, VideoEffectsResult> = {
   name: "video_effects",
+  requiresMedia: "video",
   description:
     "Adds face-tracking visual effects to the selected talking-head video (42 effects such as orbit, spotlight, glass-widgets, led-sign, comment-box, slow-push) and renders a new MP4 that keeps the original audio. Activate the video-effects skill first for the effect list and options.",
   parameters: {

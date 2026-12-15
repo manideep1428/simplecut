@@ -295,7 +295,7 @@ function wrapSdkSandbox(sandbox: Sandbox): SandboxExecutionHandle {
 }
 
 function isFixedComputeRejection(message: string): boolean {
-  return /fixed[-\s]?size|maxCpuCount|maxMemoryMB|accepts? only its own|cannot be resized|resize|cpuCount|memoryMB/i.test(
+  return /fixed[-\s]?size|maxCpuCount|maxMemoryMB|accepts? only its own|resizable templates|resize|cpuCount|memoryMB/i.test(
     message
   );
 }
@@ -664,7 +664,8 @@ async function executeSingleSandboxAttempt({
       errorCode: "e2b_error",
       error: safeMsg,
       logs: [],
-      retryable: true,
+      // A new paid sandbox cannot correct a client certificate trust failure.
+      retryable: !/certificate verification|certificate verify failed|unable to verify the first certificate|self[- ]signed certificate|CERT_HAS_EXPIRED|UNABLE_TO_GET_ISSUER_CERT/i.test(safeMsg),
     };
   } finally {
     if (keepaliveTimer) clearInterval(keepaliveTimer);

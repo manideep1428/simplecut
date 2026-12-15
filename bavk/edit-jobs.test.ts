@@ -1,4 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import { Sandbox } from "e2b";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -285,6 +286,69 @@ describe("persistent server background edit jobs", () => {
 });
 
 describe("E2B 24h session limit, 1h idle reuse & resilient video retries", () => {
+  it("closes a sandbox on certificate failure without provisioning replacements", async () => {
+    const key = process.env.E2B_API_KEY;
+    const disabled = process.env.E2B_DISABLED;
+    process.env.E2B_API_KEY = "certificate-failure-test";
+    delete process.env.E2B_DISABLED;
+    let creates = 0;
+    let kills = 0;
+    try {
+      const result = await runMediaTaskInE2B({
+        inputs: [], commands: ["true"], outputRemotePath: "/workspace/out/atlas.png",
+        outputLocalPath: join(tmpdir(), "unused-atlas.png"),
+      }, async () => ({
+        sandboxId: "cert-test-" + ++creates,
+        files: { write: async () => {}, read: async () => new Uint8Array() },
+        commands: { run: async () => { throw new Error("unknown certificate verification error"); } },
+        kill: async () => { kills++; },
+      }));
+      expect(result.success).toBe(false);
+      expect(creates).toBe(1);
+      expect(kills).toBe(1);
+    } finally {
+      if (key === undefined) delete process.env.E2B_API_KEY;
+      else process.env.E2B_API_KEY = key;
+      if (disabled === undefined) delete process.env.E2B_DISABLED;
+      else process.env.E2B_DISABLED = disabled;
+    }
+  });
+
+  it("keeps the selected media template when the team cannot resize sandboxes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fixed-template-"));
+    const saved = { apiKey: process.env.E2B_API_KEY, disabled: process.env.E2B_DISABLED };
+    process.env.E2B_API_KEY = "fixed-template-test";
+    delete process.env.E2B_DISABLED;
+    const calls: unknown[] = [];
+    const create = spyOn(Sandbox, "create").mockImplementation(async (...args: unknown[]) => {
+      const [template, opts] = args as [string, { cpuCount?: number; memoryMB?: number }];
+      calls.push([template, opts.cpuCount, opts.memoryMB]);
+      if (calls.length === 1) throw new Error("400: Resizable templates are not enabled for your team");
+      return {
+        sandboxId: "fixed-test",
+        files: { read: async () => new Response(Uint8Array.of(1)).body },
+        commands: { run: async () => ({ exitCode: 0, stdout: "", stderr: "" }) },
+        kill: async () => {},
+      } as unknown as Sandbox;
+    });
+    try {
+      const result = await runMediaTaskInE2B({
+        template: "fixed-test-media", cpuCount: 4, memoryMB: 4096, inputs: [],
+        commands: ["touch /workspace/out/test.png"],
+        outputRemotePath: "/workspace/out/test.png", outputLocalPath: join(dir, "test.png"),
+      });
+      expect(result.success).toBe(true);
+      expect(calls).toEqual([["fixed-test-media", 4, 4096], ["fixed-test-media", undefined, undefined]]);
+    } finally {
+      create.mockRestore();
+      if (saved.apiKey === undefined) delete process.env.E2B_API_KEY;
+      else process.env.E2B_API_KEY = saved.apiKey;
+      if (saved.disabled === undefined) delete process.env.E2B_DISABLED;
+      else process.env.E2B_DISABLED = saved.disabled;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("supports 1h idle TTL, 24h Pro max session, compute normalization, and request timeouts", () => {
     const prevTemplate = process.env.E2B_TEMPLATE;
     const prevTimeout = process.env.E2B_TIMEOUT_MS;

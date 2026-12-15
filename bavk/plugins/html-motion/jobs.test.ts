@@ -6,6 +6,76 @@ import { join } from "node:path";
 import { createStudioLayerRoutes } from "./jobs";
 import * as convex from "../../convex-client";
 import { ATLAS } from "./renderer";
+import { withWorkerBindings } from "../../runtime-io";
+import { renderLayerAttempt, type LayerClaim } from "./worker-jobs";
+
+test("a Worker reload reads the authorized animation from object storage and a replay never renders twice", async () => {
+  const objects = new Map<string, Uint8Array>();
+  const store = {
+    async put(key: string, data: string | Uint8Array) {
+      objects.set(key, typeof data === "string" ? new TextEncoder().encode(data) : data);
+      return {};
+    },
+    async get(key: string) {
+      const bytes = objects.get(key);
+      if (!bytes) return null;
+      return { body: new Response(bytes).body, json: () => new Response(bytes).json() };
+    },
+  };
+  const root = mkdtempSync(join(tmpdir(), "studio-worker-"));
+  const owner = spyOn(convex, "convexGetProjectOwner").mockResolvedValue("studio-owner");
+  const old = process.env.BAVK_INTERNAL_SECRET;
+  process.env.BAVK_INTERNAL_SECRET = "studio-worker-test";
+  const headers = { "x-bavk-internal-secret": "studio-worker-test", "x-workos-user-id": "studio-owner", "content-type": "application/json" };
+  const attempt = randomUUID();
+  const scheduled = new Map<string, LayerClaim>();
+  const ctx = { exports: { EditWorkflow: {
+    async createBatch(entries: { id: string; params: LayerClaim }[]) {
+      for (const { id, params } of entries) scheduled.set(id, params);
+    },
+  } } };
+  const worker = <T>(run: () => T) => withWorkerBindings({ MEDIA_BUCKET: store }, run);
+  const send = () => worker(() => createStudioLayerRoutes({ root }).fetch(new Request("http://local/project/layer", {
+    method: "POST", headers, body: JSON.stringify({ attempt, recipe: { template: "paris", duration: 1 } }),
+  }), {}, ctx as never));
+  try {
+    expect((await send()).status).toBe(202);
+    expect((await send()).status).toBe(202);
+    expect(scheduled.size).toBe(1);
+    const claim = [...scheduled.values()][0]!;
+    let renders = 0;
+    const render = async (_: unknown, path: string) => {
+      renders++;
+      await Bun.write(path, Uint8Array.of(8, 7, 6));
+      return { ...ATLAS, frames: 12 };
+    };
+    await worker(() => renderLayerAttempt(claim, render));
+    await worker(() => renderLayerAttempt(claim, render));
+    expect(renders).toBe(1);
+    const read = (path: string) => worker(() => createStudioLayerRoutes({ root }).request(path, { headers }));
+    expect(await (await read("/project/layer?attempt=" + attempt)).json()).toMatchObject({ attempt, status: "ready" });
+    const asset = await read("/project/layer/assets/" + attempt);
+    expect(new Uint8Array(await asset.arrayBuffer())).toEqual(Uint8Array.of(8, 7, 6));
+    expect((await read("/other/layer/assets/" + attempt)).status).toBe(404);
+    for (const missing of [true, false]) {
+      const broken = { ...claim, attempt: randomUUID() };
+      await worker(() => renderLayerAttempt(broken, async (_, destination) => {
+        if (!missing) await Bun.write(destination, new Uint8Array());
+        return { ...ATLAS, frames: 12 };
+      }));
+      expect(await (await read("/project/layer?attempt=" + broken.attempt)).json()).toMatchObject({
+        attempt: broken.attempt, status: "failed",
+      });
+    }
+    owner.mockResolvedValue("different-owner");
+    expect((await read("/project/layer/assets/" + attempt)).status).toBe(403);
+  } finally {
+    owner.mockRestore();
+    if (old === undefined) delete process.env.BAVK_INTERNAL_SECRET;
+    else process.env.BAVK_INTERNAL_SECRET = old;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test("Studio layer render is idempotent, survives a reload, and supports a layer-only retry", async () => {
   const root = mkdtempSync(join(tmpdir(), "studio-layer-jobs-"));

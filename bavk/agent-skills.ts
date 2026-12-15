@@ -181,7 +181,7 @@ export function buildSkillCatalog(skills: AgentSkill[]): string {
     )
     .join("\n");
   return `The following skills provide specialized instructions for specific tasks.
-When the user's request matches a skill's description, call the ${SKILL_ACTIVATION_TOOL_NAME} tool with the skill's name to load its full instructions before calling any other tool.
+Select skills by meaning. When plan_edit is available, include matching skills in its steps. Otherwise use ${SKILL_ACTIVATION_TOOL_NAME} to load instructions before acting.
 
 <available_skills>
 ${entries}

@@ -1,4 +1,4 @@
-import { toClientBackendUrl } from "@/lib/env-config";
+import { bavkApiUrl, toClientBackendUrl } from "@/lib/env-config";
 import { bavkFetch } from "@/lib/bavk-client";
 import { AddMediaAssetCommand, AddTrackCommand, BatchCommand, InsertElementCommand } from "@/commands";
 import type { EditorCore } from "@/core";
@@ -136,9 +136,9 @@ export async function insertRenderedVideoLayer(editor: EditorCore, streamUrl: st
 	const startTime = editor.playback.getCurrentTime();
 	const source = editor.timeline.getElementsWithTracks({ elements: editor.selection.getSelectedElements() })
 		.find(({ element }) => element.type === "video")?.element;
-	const path = new URL(streamUrl, window.location.origin).pathname;
-	const filename = /^\/api\/stream\/video\/([A-Za-z0-9_.-]+\.mp4)$/i.exec(path)?.[1];
-	if (!filename) throw new Error("This result did not include a Studio-compatible video.");
+	const path = bavkApiUrl(streamUrl)?.pathname;
+	const filename = path && /^\/api\/(?:stream\/video|media\/cdn\/users\/[\w-]+\/projects\/[\w-]+\/edits\/neon_[a-f0-9-]+)\/([A-Za-z0-9_.-]+\.mp4)$/i.exec(path)?.[1];
+	if (!path || !filename) throw new Error("This result did not include a Studio-compatible video.");
 	const response = await bavkFetch(path);
 	if (!response.ok) throw new Error("Could not retrieve the rendered video.");
 	const [asset] = await processMediaAssets({

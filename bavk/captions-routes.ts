@@ -336,10 +336,12 @@ mediaAndCaptionRoutes.delete("/media/project/:projectId", async (c) => {
 // Range-enabled local CDN route (mirrors Bunny CDN range requests for fast seeking)
 mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
   const storage = getStorageProvider();
-  if (!(storage instanceof LocalStorageProvider)) {
-    return c.json({ error: "Local CDN endpoint only active in local mode." }, 404);
-  }
   const key = c.req.path.replace(/^\/api\/media\/cdn\//, "");
+  const bucket = getWorkerObjectStore();
+  const edit = /^users\/[a-zA-Z0-9_-]+\/projects\/[a-zA-Z0-9_-]+\/edits\/neon_[a-f0-9-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(key);
+  if (bucket && !(storage instanceof LocalStorageProvider) && !edit) {
+    return c.json({ error: "Object not found." }, 404);
+  }
   const userId = getRequestUserContext(c).userId;
   if (!userId) return c.json({ error: "Authentication required." }, 401);
   const segments = key.split("/");
@@ -353,7 +355,6 @@ mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
   } else if (scope !== "users" || id !== sanitizeStorageSegment(userId)) {
     return c.json({ error: "Object not found." }, 404);
   }
-  const bucket = getWorkerObjectStore();
   if (bucket) {
     const object = await bucket.get(key, { range: c.req.raw.headers });
     if (!object) return c.json({ error: "Object not found." }, 404);
@@ -368,6 +369,7 @@ mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
     headers.set("Content-Length", String(object.size));
     return new Response(object.body, { headers });
   }
+  if (!(storage instanceof LocalStorageProvider)) return c.json({ error: "Object not found." }, 404);
   const filePath = storage.getLocalFilePath(key);
   if (!existsSync(filePath)) {
     return c.json({ error: "Object not found." }, 404);

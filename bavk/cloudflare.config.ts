@@ -28,11 +28,11 @@ export default defineConfig({
       E2B_TEMPLATE: bindings.text("simplecut-media"),
       E2B_EFFECTS_TEMPLATE: bindings.text("simplecut-media"),
       E2B_HTML_TEMPLATE: bindings.text("simplecut-media"),
+      // A Worker isolate can disappear before its idle-pool cleanup runs.
+      E2B_KEEP_IDLE: bindings.text("0"),
       E2B_TIMEOUT_MS: bindings.text("3600000"),
       E2B_MAX_SESSION_MS: bindings.text("86400000"),
       E2B_REQUEST_TIMEOUT_MS: bindings.text("900000"),
-      E2B_CPU_COUNT: bindings.text("4"),
-      E2B_MEMORY_MB: bindings.text("4096"),
       FRONTEND_URL: bindings.text("https://simplecut-ten.vercel.app"),
       FRONTEND_URL_PROD: bindings.text("https://simplecut-ten.vercel.app"),
       CORS_ORIGINS: bindings.text("https://simplecut-ten.vercel.app"),

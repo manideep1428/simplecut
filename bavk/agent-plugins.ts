@@ -64,7 +64,7 @@ export function loadPlugin(plugin: AgentPlugin): LoadedPlugin | null {
 
   const tools: string[] = [];
   for (const tool of plugin.tools ?? []) {
-    if (!TOOL_NAME_PATTERN.test(tool.name) || tool.name === SKILL_ACTIVATION_TOOL_NAME) {
+    if (!TOOL_NAME_PATTERN.test(tool.name) || tool.name === SKILL_ACTIVATION_TOOL_NAME || tool.name === "plan_edit") {
       console.warn(`[AgentPlugins] ${plugin.name}: skipping tool with invalid or reserved name "${tool.name}".`);
       continue;
     }

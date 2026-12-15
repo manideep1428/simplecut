@@ -65,5 +65,6 @@ export function editRange(clipDuration: number, start: number, duration: number)
 }
 
 export function toolError(error: string) {
-  return { success: false, error };
+  // These tools only prepare keyframes. No editor mutation has occurred yet.
+  return { success: false, error, retryable: true };
 }

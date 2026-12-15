@@ -438,20 +438,12 @@ async function resolveActiveVideoFilename({
 	let videoFile: File | null = null;
 	let cacheKey: string | undefined;
 
-	// If user explicitly attached a local bavk-files clip, pass its filename immediately
-	const directBavkAttachment = userMessage.attachments.find(
-		(att) =>
-			(att.kind === "video" || att.kind === "audio") &&
-			att.fileName?.startsWith("bavk-files/"),
-	);
-	if (directBavkAttachment?.fileName) {
-		try {
-			projectId = EditorCore.getInstance().project.getActiveOrNull()?.metadata.id;
-		} catch {}
-		const directFilename = directBavkAttachment.fileName.split("/").pop();
-		if (directFilename) {
-			return { projectId, videoFilename: directFilename };
-		}
+	// A named attachment is already available to the model and its server-side tools.
+	// Re-uploading to /api/upload would supply a temporary filename from a different request.
+	if (userMessage.attachments.some(att =>
+		(att.kind === "video" || att.kind === "audio") && att.fileName,
+	)) {
+		return { projectId: EditorCore.getInstance().project.getActiveOrNull()?.metadata.id };
 	}
 
 	// Next check video/audio files directly attached in this chat message
@@ -1103,7 +1095,6 @@ function applyBackendToolResult({
 			`### 🎵 AI Music Generated\n\n` +
 			`- **Genre & Mood**: \`${result.genre || "ambient"}\` • \`${result.mood || "cinematic"}\`  \n` +
 			`- **Tempo**: \`${result.tempo || 120} BPM\` | **Duration**: \`${result.durationSeconds || 15}s\`  \n` +
-			`- **Audio Stream**: ${audioTrackUrl ? `[Play Audio](${audioTrackUrl})` : "Ready"}  \n\n` +
 			`${result.message ?? ""}`;
 
 		update((message) => ({
@@ -1138,7 +1129,6 @@ function applyBackendToolResult({
 		const mutedDownloadUrl = toBackendUrl(result.downloadUrl) ?? mutedVideoUrl;
 		const fallbackText =
 			`### 🔇 Audio Stripped / Silent Video Ready\n\n` +
-			`- **Stream URL**: ${mutedVideoUrl ? `[${mutedVideoUrl}](${mutedVideoUrl})` : "N/A"}\n\n` +
 			`${result.message ?? ""}`;
 
 		update((message) => ({
@@ -1194,7 +1184,6 @@ function applyBackendToolResult({
 		const fallbackText = failed
 			? `### ${headingTitle}\n\n- ${resolvedError || result.message || "Gemini Omni Flash could not process this clip."}`
 			: `### 🎬 ${headingTitle}\n\n` +
-				`- **Stream URL**: ${streamUrl ? `[${streamUrl}](${streamUrl})` : "N/A"}  \n\n` +
 				`${result.message ?? ""}`;
 
 		update((message) => ({
@@ -1238,7 +1227,6 @@ function applyBackendToolResult({
 		const fallbackText =
 			`### 🎭 Face Swap Pipeline (Human-Depth Masking)\n\n` +
 			`- **Job ID**: \`${result.jobId ?? "n/a"}\`\n` +
-			`- **Masked Video**: ${maskedStreamUrl ? `[View Masked Video](${maskedStreamUrl})` : "Synthesized"}\n\n` +
 			`${result.message ?? ""}`;
 
 		update((message) => ({
@@ -1280,7 +1268,7 @@ function applyBackendToolResult({
 	const editSummary = result.message || (failed ? "The edit failed." : "Edited media is ready.");
 	const fallbackText =
 		`### ${failed ? "Edit Failed" : "Edit Complete"}\n\n` +
-		`${editSummary}${editVideoUrl ? `\n\n- **Output**: [Play Rendered Clip](${editVideoUrl})` : ""}`;
+		editSummary;
 
 	update((message) => ({
 		...message,
@@ -1766,7 +1754,7 @@ export async function sendDraft() {
 					isSoundEffectPrompt(draftPrompt) ||
 					isRemoveAudioPrompt(draftPrompt) ||
 					isFaceswapPrompt(draftPrompt)));
-		if (!isToolOrCaptionStyleOnVideo) {
+		if (!isToolOrCaptionStyleOnVideo && !state.draftAttachments.length) {
 			await sendEdit();
 			return;
 		}

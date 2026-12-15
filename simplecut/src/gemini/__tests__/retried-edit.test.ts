@@ -111,13 +111,20 @@ async function withEditWorker(mode: "json" | "sse" | "plugins", exercise: (f: Fi
     const modelClient = {
       models: {
         async *generateContentStream() {
-          const round = modelRounds++
+          const round = modelRounds++ - 1
+          if (round < 0) {
+            const steps = mode === "plugins"
+              ? [{ tool: "animate_clip_zoom", skills: ["punch-in"] }, { tool: "mix_clip_audio", skills: ["audio-ducking"] }]
+              : Array.from({ length: mode === "sse" ? 2 : 1 }, () => ({ tool: "edit_timeline_timing", skills: [] }))
+            yield { candidates: [{ content: { parts: [{ functionCall: { name: "plan_edit", args: { steps } } }] } }] }
+            return
+          }
           if (mode === "plugins") {
-            const parts = round === 0 ? [
+            const part = [
               { functionCall: { name: "animate_clip_zoom", args: { motion: "punch_in", startSeconds: 1, durationSeconds: 1 } } },
               { functionCall: { name: "mix_clip_audio", args: { operation: "duck", source: "audio", startSeconds: 1, durationSeconds: 2 } } },
-            ] : [{ text: "Zoom and music dip prepared." }]
-            yield { candidates: [{ content: { parts } }] }
+            ][round] ?? { text: "Zoom and music dip prepared." }
+            yield { candidates: [{ content: { parts: [part] } }] }
             return
           }
           if (mode === "sse" && round === 1) await reconnected

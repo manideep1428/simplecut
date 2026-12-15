@@ -3,9 +3,10 @@
  * and Gemini Files API upload/poll/delete/content streaming.
  */
 import { Hono } from "hono";
+import { PLAN_EDIT, parseEditPlan, planDeclaration, planningBrief, toolArguments, type EditStep } from "./agent-plan";
 import { createHmac, randomUUID } from "node:crypto";
 import { copyFile, open, readFile, rm, stat } from "node:fs/promises";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, extname, join, normalize } from "node:path";
 import {
@@ -91,7 +92,7 @@ import {
 } from "./convex-client";
 import { getBavkInternalSecret } from "./env-config";
 import { assertProjectAccess, getRequestUserContext } from "./auth-context";
-import { getStorageProvider } from "./storage/provider";
+import { getStorageProvider, sanitizeStorageSegment } from "./storage/provider";
 import { getWorkerObjectStore } from "./storage/worker-uploads";
 import { toHumanStyleError } from "./style-onboarding";
 import { getUploadRoot, isWorkersRuntime, scheduleBackgroundTask, writeFileData } from "./runtime-io";
@@ -244,7 +245,8 @@ function getMimeFromFilename(filename: string): string {
     ".avi": "video/avi",
     ".mkv": "video/x-matroska",
     ".mpeg": "video/mpeg",
-    ".mp3": "audio/mp3",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
     ".wav": "audio/wav",
     ".aac": "audio/aac",
     ".flac": "audio/flac",
@@ -375,13 +377,13 @@ export const geminiRoutes = new Hono();
 
 const CHAT_SYSTEM_INSTRUCTION = `You are Simple Cut,  An AI video editor coordinating existing editing plugins, skills, and isolated cloud sandboxes.
 CORE RULES:
-- Keep responses and context lean: activate only the matching skill when needed and immediately invoke the matching tool—never output checklists of suggested manual steps instead of performing the edit.
+- Combine applicable skills for each request. Use the planning tool for edits and follow the selected instructions before acting. Give a concise final answer based on verified outcomes.
 - Use "hono_media_transform" for rendered cuts, trims, speed adjustments, audio extraction, and basic filters. Use "remove_audio" for a rendered mute. The backend runs bounded work locally and routes heavier renders to E2B. Use "video_effects" for the face-tracking effects.
 - Use "veo_video_generate" with task="edit" and useSourceClip=true for ANY AI visual video editing or style transformation on an attached or active video (e.g. "make into anime style", cartoon, Pixar, Ghibli, cyberpunk, background swap, lighting/weather edit), or task="extend" to continue a clip. Never use FFmpeg filters for generative restyling and never force durationSeconds to 5s when editing a source clip—the workflow dynamically reads input video duration, splits clips > 15s (e.g. 30s -> 15s + 15s) inside an isolated sandbox, runs Omni Flash per segment, and combines all edited segments into one final playable video. If the tool returns success=false, clearly explain the exact error returned instead of claiming the video was transformed.
 - For existing timeline clips, use "animate_clip_zoom" for zooms and punch-ins, and "mix_clip_audio" for audio fades or timed ducking. These produce editable keyframes. Keep camera instructions for newly generated footage in the generation prompt.
 - Use live timeline tools ("edit_timeline_timing", "apply_timeline_effect", "style_captions", "undo_last_edit") for non-destructive timeline edits, and "open_live_preview" / "open_studio_editor" to control the view.
 - For standard captions, use "caption" for editable speech cues or "style_captions" for native fonts, placement, and presets. Plain requests for captions use this standard path. If a request for stylized captions could mean either a built-in style or a custom animation, ask "Standard editable captions or custom animated captions?" once. When custom animation is requested, keep the words editable and use separate animation layers for supported accents. Use "create_music" or "face_swap" for AI music or masking.
-- For a composition with editable layers, call "compose_studio_layers" once. Use it for Paris animations, transparent overlays, hand-drawn underlines, and mixed text and sound compositions. When provided, inspect the reference video to identify placement and timing. Describe a returned animation as queued; Studio reports when it is ready.
+- For a composition with editable layers, call "compose_studio_layers". Use it for Paris animations, transparent overlays, hand-drawn underlines, and mixed text and sound compositions. When provided, inspect the reference video to identify placement and timing. Describe a returned animation as queued; Studio reports when it is ready.
 - Use "sound_effects" and the matching skill for named sounds, foley, or caption accents. For requests to place sound, use action="insert" and call once per requested cue with its timeline timestamp and gain. Use action="search" for previews and recommendations. When the user asks for both captions/effects and sound, call the matching tools for both.
 - NEVER narrate internal sandbox startup, sandbox IDs, container state, or staging plumbing. Report only what edit happened (with MM:SS timestamps) and the clean result.`;
 
@@ -554,7 +556,9 @@ async function resolveChatExecutionInputs({
   authToken?: string;
 }): Promise<{
   resolvedMedia: Array<{ part: Part; localPath?: string; localFilename?: string; kind?: string }>;
-  activeMedia?: { part: Part; localPath?: string; localFilename?: string; kind?: string };
+  targetVideoPath?: string;
+  targetAudioPath?: string;
+  sourceImagePaths: string[];
   baseGenerationConfig: Record<string, unknown>;
   baseInstruction: string;
   initialContents: Content[];
@@ -575,11 +579,11 @@ async function resolveChatExecutionInputs({
         part: { text: "" },
         localPath: localMatch.filePath,
         localFilename: localMatch.filename,
-        kind: "video",
+        kind: getLocalSubdirForMime(getMimeFromFilename(localMatch.filename ?? "")),
       };
     }
   }
-  if (!activeMedia && projectId) {
+  if (!activeMedia && !attachments.length && projectId) {
     try {
       const [records, jobs] = await Promise.all([
         convexListMediaRecords(projectId).catch(() => []),
@@ -592,7 +596,7 @@ async function resolveChatExecutionInputs({
             part: { text: "" },
             localPath: resolved.filePath,
             localFilename: resolved.filename,
-            kind: "video",
+            kind: getLocalSubdirForMime(String(rec.mimeType || getMimeFromFilename(resolved.filename ?? ""))),
           };
           break;
         }
@@ -667,7 +671,9 @@ async function resolveChatExecutionInputs({
 
   return {
     resolvedMedia,
-    activeMedia,
+    targetVideoPath: resolvedMedia.find(item => item.kind === "video")?.localPath ?? (activeMedia?.kind === "video" ? activeMedia.localPath : undefined),
+    targetAudioPath: resolvedMedia.find(item => item.kind === "audio")?.localPath ?? (activeMedia?.kind === "audio" ? activeMedia.localPath : undefined),
+    sourceImagePaths: resolvedMedia.flatMap(item => item.kind === "image" && item.localPath ? [item.localPath] : []),
     baseGenerationConfig,
     baseInstruction,
     initialContents: [...priorHistory, { role: "user", parts: userParts }],
@@ -689,58 +695,45 @@ async function persistGeneratedEditMedia({
   projectId?: string;
   recordId: string;
 }): Promise<void> {
-  if (!projectId) return;
-  const videoFilename =
-    typeof toolResult.videoFilename === "string" ? basename(toolResult.videoFilename) : "";
-  const audioFilename =
-    typeof toolResult.audioFilename === "string" ? basename(toolResult.audioFilename) : "";
-
-  const targetFilename = videoFilename || audioFilename;
-  if (!targetFilename) return;
-
-  const isVideo = Boolean(videoFilename);
-  const localPath = join(isVideo ? VIDEO_UPLOAD_DIR : AUDIO_UPLOAD_DIR, targetFilename);
-  if (!existsSync(localPath)) return;
-
-  try {
-    const storage = getStorageProvider();
-    const mimeType = getMimeFromFilename(targetFilename);
-    const keyPrefix = ownerId ? `users/${ownerId}/projects/${projectId}` : `projects/${projectId}`;
-    const objectKey = `${keyPrefix}/edits/${recordId}/${targetFilename}`;
-    const putRes = await storage.putObject({
-      key: objectKey,
-      filePath: localPath,
-      contentType: mimeType,
-    });
-    if (putRes.cdnUrl && (storage.name !== "local" || getWorkerObjectStore())) {
-      toolResult.cdnUrl = putRes.cdnUrl;
-      toolResult.storageKey = putRes.key;
+  if (!projectId || !ownerId) return;
+  const storage = getStorageProvider();
+  const bucket = getWorkerObjectStore();
+  const prefix = "users/" + sanitizeStorageSegment(ownerId) + "/projects/" + sanitizeStorageSegment(projectId);
+  for (const kind of ["video", "audio"] as const) {
+    const filename = toolResult[kind + "Filename"];
+    if (typeof filename !== "string" || !filename) continue;
+    const dir = kind === "video" ? VIDEO_UPLOAD_DIR : AUDIO_UPLOAD_DIR;
+    const path = join(dir, filename);
+    const mimeType = getMimeFromFilename(filename);
+    const key = prefix + "/edits/" + recordId + "/" + filename;
+    if (isWorkersRuntime() && !bucket) throw new Error("Media storage is unavailable. The rendered file could not be saved.");
+    const put = await storage.putObject({ key, filePath: path, contentType: mimeType });
+    const playback = bucket || storage.name === "local" ? "/api/media/cdn/" + key : put.cdnUrl;
+    if (!playback) throw new Error("The saved media has no playback address.");
+    const primary = kind === "video" || !toolResult.videoFilename;
+    if (primary) {
+      toolResult.storageKey = put.key;
+      toolResult.cdnUrl = playback;
+      toolResult.streamUrl = playback;
+      toolResult.downloadUrl = playback;
     }
-    const size = statSyncOrZero(localPath);
+    toolResult[kind + "Url"] = playback;
+    if (kind === "video" && toolResult.maskedVideoFilename) {
+      toolResult.maskedVideoUrl = playback;
+      toolResult.maskedVideoDownloadUrl = playback;
+    }
     await syncCdnMediaToConvex({
-      ...(ownerId ? { ownerId } : {}),
-      ...(ownerEmail ? { ownerEmail } : {}),
-      projectId,
-      mediaId: recordId,
-      filename: targetFilename,
-      mimeType,
-      size,
-      mediaType: isVideo ? "video" : "audio",
-      storageProvider: storage.name,
-      storageKey: putRes.key,
-      cdnUrl: putRes.cdnUrl,
-      originalUrl:
-        typeof toolResult.streamUrl === "string" ? toolResult.streamUrl : putRes.cdnUrl,
+      ownerId, ownerEmail, projectId,
+      mediaId: primary ? recordId : recordId + "_audio",
+      filename, mimeType, size: statSyncOrZero(path), mediaType: kind,
+      storageProvider: storage.name, storageKey: put.key, cdnUrl: playback, originalUrl: playback,
     });
-  } catch (err) {
-    if (isWorkersRuntime()) throw err;
-    console.warn("[GeminiRoutes] Cloud persistence for generated edit media warning:", err);
   }
 }
 
 function statSyncOrZero(filePath: string): number {
   try {
-    return readFileSync(filePath).byteLength;
+    return statSync(filePath).size;
   } catch {
     return 0;
   }
@@ -788,165 +781,35 @@ geminiRoutes.post("/chat", async (c) => {
   } = parsed.data;
 
   const userCtx = getRequestUserContext(c);
-
-  const hasDeveloperAttachments = attachments.some(
-    (attachment) => !attachment.name.startsWith("bavk-files/")
-  );
-  const clientCandidates: GoogleGenAI[] = hasDeveloperAttachments
-    ? [apiClient, vertexClient].filter((v): v is GoogleGenAI => Boolean(v))
-    : [vertexClient, apiClient].filter((v): v is GoogleGenAI => Boolean(v));
+  if (projectId) {
+    const access = await assertProjectAccess({ projectId, userId: userCtx.userId });
+    if (!access.ok) return jsonError({ status: access.status, message: access.error });
+  }
+  const clientCandidates = getChatClientsForAttachments(attachments);
   const ai = clientCandidates[0];
   if (!ai) return missingKeyResponse();
-
-  let resolvedMedia: Array<{ part: Part; localPath?: string; localFilename?: string; kind?: string }>;
+  let prepared;
   try {
-    resolvedMedia = await Promise.all(
-      attachments.map((attachment) => toMediaPart({ ai, attachment, ownerId: userCtx.userId }))
-    );
+    prepared = await resolveChatExecutionInputs({
+      ai, attachments, videoFilename, projectId, text, projectSkill, requestedUserSkill,
+      usePersonalStyle, requestedModel, thinkingLevel, previousInteractionId, historyTurns,
+      userId: userCtx.userId, authToken: userCtx.authToken,
+    });
   } catch (error) {
-    if (error instanceof AttachmentError) {
-      return jsonError({ status: 409, message: error.message });
-    }
-    return jsonError(
-      describeGeminiError({ error, fallback: "Could not read an attachment." })
-    );
+    if (error instanceof AttachmentError) return jsonError({ status: 409, message: error.message });
+    return jsonError(describeGeminiError({ error, fallback: "Could not read an attachment." }));
   }
-
-  let activeMedia = resolvedMedia.find(
-    (item) => item.localPath && (item.kind === "video" || item.kind === "audio")
-  );
-  if (!activeMedia && videoFilename) {
-    const localMatch = resolveUploadedMediaPath(videoFilename);
-    if (localMatch.filePath) {
-      activeMedia = {
-        part: { text: "" },
-        localPath: localMatch.filePath,
-        localFilename: localMatch.filename,
-        kind: "video",
-      };
-    }
-  }
-  if (!activeMedia && projectId) {
-    try {
-      const [records, jobs] = await Promise.all([
-        convexListMediaRecords(projectId).catch(() => []),
-        convexListProjectMediaJobs(projectId).catch(() => []),
-      ]);
-      for (const rec of [...records, ...jobs]) {
-        const resolved = await resolveConvexRecordToLocalVideo(rec);
-        if (resolved.filePath) {
-          activeMedia = {
-            part: { text: "" },
-            localPath: resolved.filePath,
-            localFilename: resolved.filename,
-            kind: "video",
-          };
-          break;
-        }
-      }
-    } catch {
-      // Optional Convex media resolution
-    }
-  }
-
-  const mediaParts = resolvedMedia.map((item) => item.part);
-
   const abort = new AbortController();
   const clientSignal = AbortSignal.any([request.signal, abort.signal]);
   const timeout = AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS);
-
-  const userParts: Part[] = [...mediaParts];
-  if (projectSkill) {
-    userParts.push({ text: "Apply the selected project skill as editing guidance within the available tools.\n" +
-      JSON.stringify(projectSkill) });
-  }
-  if (text) {
-    userParts.push({ text });
-  }
-
-  const targetModel = requestedModel ?? DEFAULT_GEMINI_MODEL;
-  const modelCandidates = [
-    targetModel,
-    ...GEMINI_AGENT_FALLBACK_MODELS.filter((m) => m !== targetModel),
-  ];
-
-  const baseGenerationConfig = {
-    maxOutputTokens: 32768,
-    thinkingConfig: {
-      includeThoughts: true,
-      thinkingLevel:
-        thinkingLevel === "low"
-          ? ThinkingLevel.LOW
-          : thinkingLevel === "high"
-            ? ThinkingLevel.HIGH
-            : ThinkingLevel.MEDIUM,
-    },
-    safetySettings: [
-      {
-        category: HarmCategory.HARM_CATEGORY_HATE_SPEECH,
-        threshold: HarmBlockThreshold.OFF,
-      },
-      {
-        category: HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-        threshold: HarmBlockThreshold.OFF,
-      },
-      {
-        category: HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
-        threshold: HarmBlockThreshold.OFF,
-      },
-      {
-        category: HarmCategory.HARM_CATEGORY_HARASSMENT,
-        threshold: HarmBlockThreshold.OFF,
-      },
-    ],
-  };
-
-  const interactionId = previousInteractionId || `interaction-${randomUUID()}`;
-  const priorHistory = resolveChatSessionPriorHistory({
-    previousInteractionId,
-    historyTurns,
-  });
-
-  let resolvedUserSkill: {
-    skillId?: string;
-    name: string;
-    description?: string;
-    instructions: string;
-    styleProfile?: Record<string, unknown>;
-  } | null = null;
-
-  if (usePersonalStyle !== false) {
-    const convexSkill = userCtx.authToken
-      ? await convexGetActiveUserSkill(userCtx.authToken)
-      : null;
-    if (convexSkill && (!userCtx.userId || convexSkill.ownerId === userCtx.userId)) {
-      resolvedUserSkill = {
-        skillId: convexSkill.skillId,
-        name: convexSkill.name,
-        description: convexSkill.description,
-        instructions: convexSkill.instructions,
-        styleProfile: convexSkill.styleProfile as unknown as Record<string, unknown>,
-      };
-    } else if (requestedUserSkill && userCtx.userId) {
-      resolvedUserSkill = requestedUserSkill;
-    }
-  }
-
-  const baseInstruction = resolvedUserSkill
-    ? `${CHAT_SYSTEM_INSTRUCTION}\n\n<personal_user_style_skill user_only="true" name="${resolvedUserSkill.name.replace(/"/g, "'")}">\nApply this private personalized editing skill EXCLUSIVELY for this signed-in user across all edits, pacing, captions, effects, audio/SFX, and skill selections:\n${resolvedUserSkill.description ? `Summary: ${resolvedUserSkill.description}\n` : ""}${resolvedUserSkill.styleProfile ? `Structured Style Profile:\n${JSON.stringify(resolvedUserSkill.styleProfile, null, 2)}\n` : ""}Instructions:\n${resolvedUserSkill.instructions}\n</personal_user_style_skill>`
-    : CHAT_SYSTEM_INSTRUCTION;
-
+  const { interactionId } = prepared;
   return new Response(
     toChatEventStream({
+      ...prepared,
       clientCandidates,
-      modelCandidates,
-      baseGenerationConfig,
-      baseInstruction,
-      initialContents: [...priorHistory, { role: "user", parts: userParts }],
       promptText: text,
       timeline: parsed.data.timeline,
-      targetVideoPath: activeMedia?.localPath,
-      safeVideoFilename: activeMedia?.localFilename,
+      ownerId: userCtx.userId,
       projectId,
       interactionId,
       abort,
@@ -1024,12 +887,24 @@ async function toMediaPart({
     file.mimeType.startsWith("audio/") ||
     file.mimeType.startsWith("image/")
   ) {
-    const mappedLocal = resolveBavkFilePath(attachment.name);
+    let mappedLocal = resolveBavkFilePath(attachment.name);
     const subdirKind = file.mimeType.startsWith("video/")
       ? "video"
       : file.mimeType.startsWith("audio/")
         ? "audio"
         : "image";
+    // The Gemini URI is a model input. Plugins need the original bytes in this job.
+    const bucket = getWorkerObjectStore();
+    if (!mappedLocal && bucket && ownerId) {
+      const object = await bucket.get(attachmentStorageKey(ownerId, attachment.name));
+      if (!object) throw new AttachmentError("This upload is unavailable. Attach the file again to edit it.");
+      const extension = extname(file.displayName ?? "").toLowerCase();
+      const safeExtension = /^\.[a-z0-9]{1,8}$/.test(extension) ? extension : "";
+      const filename = "attachment_" + randomUUID() + safeExtension;
+      const filePath = join(UPLOAD_ROOT, subdirKind, filename);
+      await writeFileData(filePath, object.body);
+      mappedLocal = { filePath, filename, subdir: subdirKind, mimeType: file.mimeType };
+    }
     return {
       part: {
         fileData: {
@@ -1072,8 +947,10 @@ function isRetryableModelFailure(error: unknown): boolean {
 }
 
 interface StreamRoundResult {
+  client: GoogleGenAI;
+  model: string;
   collectedParts: Part[];
-  collectedCalls: Array<{ name: string; args?: Record<string, unknown> }>;
+  collectedCalls: Array<{ name: string; id?: string; args?: Record<string, unknown> }>;
   emittedMainText: boolean;
   status?: string;
   usage?: GeminiUsage;
@@ -1102,10 +979,7 @@ async function streamGeminiChatRound({
     for (const candidateModel of modelsToTry) {
       signal.throwIfAborted();
       const collectedParts: Part[] = [];
-      const collectedCalls: Array<{
-        name: string;
-        args?: Record<string, unknown>;
-      }> = [];
+      const collectedCalls: StreamRoundResult["collectedCalls"] = [];
       let emittedMainText = false;
       let roundEmittedOutput = false;
       let status: string | undefined;
@@ -1137,6 +1011,7 @@ async function streamGeminiChatRound({
               if (part.functionCall?.name) {
                 collectedCalls.push({
                   name: part.functionCall.name,
+                  id: part.functionCall.id,
                   args: part.functionCall.args as
                     | Record<string, unknown>
                     | undefined,
@@ -1167,7 +1042,7 @@ async function streamGeminiChatRound({
         }
 
         signal.throwIfAborted();
-        return { collectedParts, collectedCalls, emittedMainText, status, usage };
+        return { client: candidateClient, model: candidateModel, collectedParts, collectedCalls, emittedMainText, status, usage };
       } catch (attemptError) {
         lastAttemptError = attemptError;
         if (roundEmittedOutput || !isRetryableModelFailure(attemptError)) {
@@ -1208,6 +1083,7 @@ export async function executeGeminiChatLoop({
   promptText,
   timeline,
   targetVideoPath,
+  targetAudioPath,
   safeVideoFilename,
   sourceImagePaths,
   projectId,
@@ -1225,6 +1101,7 @@ export async function executeGeminiChatLoop({
   promptText: string;
   timeline?: EditTimeline;
   targetVideoPath?: string;
+  targetAudioPath?: string;
   safeVideoFilename?: string;
   sourceImagePaths?: string[];
   projectId?: string;
@@ -1237,7 +1114,21 @@ export async function executeGeminiChatLoop({
   let status = "completed";
   let usage: GeminiUsage | undefined;
   let emittedMainText = false;
-  const activeSkills = matchSkillsByTrigger(promptText);
+  const suggestedSkills = matchSkillsByTrigger(promptText);
+  const activeSkills: typeof suggestedSkills = [];
+  const brief = planningBrief() + "\nOptional keyword hints: " + suggestedSkills.map(s => s.name).join(", ");
+  let plan: EditStep[] | undefined;
+  let stepIndex = 0;
+  let corrections = 0;
+  let unresolved = "";
+  let lastVideo = targetVideoPath;
+  let lastAudio = targetAudioPath;
+  const sourceSummary = {
+    video: Boolean(targetVideoPath),
+    audio: Boolean(targetAudioPath),
+    images: sourceImagePaths?.length ?? 0,
+  };
+  baseInstruction += "\nEditable media available to the tools: " + JSON.stringify(sourceSummary);
   if (timeline?.clips.length) baseInstruction += "\n" + describeTimeline(timeline);
   const contents: Content[] = [...initialContents];
   const executedTools: Array<{ toolName: string; result: Record<string, unknown> }> = [];
@@ -1246,17 +1137,26 @@ export async function executeGeminiChatLoop({
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   });
 
-  for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    if (signal.aborted) break;
-
-    const { functionDeclarations, systemInstruction } = getNeonToolBundle({
-      activeSkills,
+  for (let round = 0; round < MAX_TOOL_ROUNDS + (plan?.length ?? 0); round++) {
+    if (signal.aborted || (plan && stepIndex === plan.length)) break;
+    const step = plan?.[stepIndex];
+    const bundle = getNeonToolBundle({
+      activeSkills: step?.skills ?? activeSkills,
       baseInstruction,
+      phase: step ? "execution" : "planning",
     });
-
+    const declarations = step
+      ? bundle.functionDeclarations.filter(fn => fn.name === step.tool)
+      : [planDeclaration(), ...bundle.functionDeclarations.filter(fn =>
+          fn.name === SKILL_ACTIVATION_TOOL_NAME || fn.name === "list_available_effects")];
+    if (!declarations.length) throw new Error("The planned tool is unavailable.");
+    const systemInstruction = bundle.systemInstruction + "\n" + (step
+      ? "Execute only step " + (stepIndex + 1) + " of " + plan!.length + " using " + step.tool +
+        ". Call it once. Use previous results and correct invalid arguments when asked. If blocked, explain what is missing."
+      : brief);
     const roundConfig = {
       ...baseGenerationConfig,
-      tools: [{ functionDeclarations }, { googleSearch: {} }],
+      tools: step ? [{ functionDeclarations: declarations }] : [{ functionDeclarations: declarations }, { googleSearch: {} }],
       systemInstruction,
     };
 
@@ -1268,6 +1168,11 @@ export async function executeGeminiChatLoop({
       signal,
       send,
     });
+    // Preserve a signed function-calling turn on the model and API that issued it.
+    if (roundResult.collectedParts.some(part => part.thoughtSignature)) {
+      clientCandidates = [roundResult.client];
+      modelCandidates = [roundResult.model];
+    }
     if (roundResult.status) status = roundResult.status;
     if (roundResult.usage) usage = roundResult.usage;
     if (roundResult.emittedMainText) emittedMainText = true;
@@ -1293,41 +1198,73 @@ export async function executeGeminiChatLoop({
 
     const responseParts: Part[] = [];
     for (const call of collectedCalls) {
-      if (signal.aborted) break;
-
-      if (call.name === SKILL_ACTIVATION_TOOL_NAME) {
-        const requested = String(call.args?.name ?? "");
-        const skill = getSkill(requested);
-        if (skill && !activeSkills.includes(skill)) {
-          activeSkills.push(skill);
+      signal.throwIfAborted();
+      const respond = (response: Record<string, unknown>) => {
+        responseParts.push({ functionResponse: {
+          name: call.name,
+          ...(call.id ? { id: call.id } : {}),
+          response,
+        } });
+      };
+      const reject = (error: string) => {
+        unresolved = error;
+        respond({ success: false, error, retry: corrections < 1 });
+      };
+      if (!declarations.some(fn => fn.name === call.name)) {
+        reject(step ? "Expected " + step.tool + " for this step." : "Use plan_edit before executing an edit.");
+        continue;
+      }
+      if ((step || collectedCalls.some(c => c.name === PLAN_EDIT)) && collectedCalls.length !== 1) {
+        reject("Send one call for this step and wait for its result.");
+        continue;
+      }
+      if (call.name === PLAN_EDIT) {
+        try {
+          plan = parseEditPlan(call.args);
+        } catch (error) {
+          reject(error instanceof Error ? error.message : "Invalid edit plan.");
+          continue;
         }
-        send({
-          type: "progress",
-          toolName: SKILL_ACTIVATION_TOOL_NAME,
-          step: `Loading skill: ${requested}`,
-        });
-        responseParts.push({
-          functionResponse: {
-            name: SKILL_ACTIVATION_TOOL_NAME,
-            response: skill
-              ? { content: renderSkillContent(skill) }
-              : { error: `Unknown skill "${requested}".` },
-          },
-        });
+        unresolved = "";
+        corrections = 0;
+        const steps = plan.map(item => ({ tool: item.tool, skills: item.skills.map(skill => skill.name) }));
+        send({ type: "progress", toolName: PLAN_EDIT, step: "Planned " + steps.length + " editing steps",
+          detail: steps.map(item => item.tool).join(" → ") });
+        respond({ success: true, steps, next: steps[0]!.tool });
+        continue;
+      }
+      if (call.name === SKILL_ACTIVATION_TOOL_NAME) {
+        const skill = getSkill(String(call.args?.name ?? ""));
+        if (!skill) {
+          reject("Select a registered skill from the catalog.");
+          continue;
+        }
+        if (!activeSkills.includes(skill)) activeSkills.push(skill);
+        send({ type: "progress", toolName: call.name, step: "Loading skill " + skill.name });
+        respond({ content: renderSkillContent(skill) });
         continue;
       }
 
       const tool = getTool(call.name);
       if (!tool) {
-        responseParts.push({
-          functionResponse: {
-            name: call.name,
-            response: { success: false, error: `Unknown tool: ${call.name}` },
-          },
-        });
+        reject("Unknown tool.");
         continue;
       }
-
+      let args: Record<string, unknown>;
+      try {
+        args = toolArguments(tool, call.args, promptText);
+      } catch (error) {
+        reject(error instanceof Error ? error.message : "Invalid tool arguments.");
+        continue;
+      }
+      const needsVideo = tool.requiresMedia === "video" ||
+        (call.name === "veo_video_generate" && (args.task === "edit" || args.task === "extend" || args.useSourceClip === true));
+      if (needsVideo && (!lastVideo || !existsSync(lastVideo))) {
+        throw new Error("Select or attach the video to edit first.");
+      }
+      if (tool.requiresMedia === "audio-or-video" && !lastVideo && !lastAudio) {
+        throw new Error("Select or attach audio or video before requesting this edit.");
+      }
       send({ type: "processing" });
       send({
         type: "progress",
@@ -1335,15 +1272,12 @@ export async function executeGeminiChatLoop({
         step: describeToolProgressStep(call.name),
       });
 
-      const requestedVideo =
-        typeof call.args?.videoFilename === "string"
-          ? resolveUploadedMediaPath(call.args.videoFilename)
-          : {};
       const recordId = `neon_${randomUUID().slice(0, 10)}`;
       const workflowContext: WorkflowContext = {
         timeline,
-        targetVideoPath: requestedVideo.filePath ?? targetVideoPath,
-        safeVideoFilename: requestedVideo.filename ?? safeVideoFilename,
+        targetVideoPath: lastVideo,
+        targetAudioPath: lastAudio,
+        safeVideoFilename: lastVideo ? basename(lastVideo) : safeVideoFilename,
         sourceImagePaths: sourceImagePaths?.length ? sourceImagePaths : undefined,
         videoDir: VIDEO_UPLOAD_DIR,
         audioDir: AUDIO_UPLOAD_DIR,
@@ -1367,28 +1301,43 @@ export async function executeGeminiChatLoop({
         imageCount: workflowContext.sourceImagePaths?.length ?? 0,
       });
 
-      const toolResult = (await tool.execute(
-        { prompt: promptText, ...(call.args ?? {}) },
-        workflowContext
-      )) as Record<string, unknown>;
-
-      if (signal.aborted) break;
-
-      if (toolResult?.success === false) {
-        console.error("[GeminiRoutes] Agent tool failed:", {
-          tool: call.name,
-          error: toolResult?.error || toolResult?.message,
-        });
-      } else {
-        await persistGeneratedEditMedia({
-          toolResult,
-          ownerId,
-          ownerEmail,
-          projectId,
-          recordId,
-        });
+      const toolResult = await tool.execute(args, workflowContext) as Record<string, unknown>;
+      signal.throwIfAborted();
+      if (!toolResult || typeof toolResult.success !== "boolean") {
+        throw new Error(call.name + " returned an invalid result.");
       }
-
+      if (!toolResult.success) {
+        const reason = String(toolResult.error || toolResult.message || "Tool failed.").slice(0, 500);
+        // Never automatically replay an external operation that may already have run.
+        if (toolResult.retryable === true && corrections === 0) {
+          reject(reason);
+          continue;
+        }
+        throw new Error(call.name + " failed. " + reason);
+      }
+      if (toolResult.musicFilename) toolResult.audioFilename = toolResult.musicFilename;
+      if (toolResult.maskedVideoFilename) toolResult.videoFilename = toolResult.maskedVideoFilename;
+      for (const [field, dir] of [["videoFilename", VIDEO_UPLOAD_DIR], ["audioFilename", AUDIO_UPLOAD_DIR]] as const) {
+        const filename = toolResult[field];
+        if (typeof filename !== "string" || !filename) continue;
+        const path = join(dir, basename(filename));
+        const size = statSyncOrZero(path);
+        if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(filename) || !size) {
+          throw new Error(call.name + " did not produce the promised media.");
+        }
+        if (size <= 2048 && !readFileSync(path).some(byte => byte !== 0)) {
+          throw new Error(call.name + " returned placeholder media.");
+        }
+        if (field === "videoFilename") lastVideo = path;
+        else if (call.name !== "caption" && call.name !== "create_music") lastAudio = path;
+      }
+      await persistGeneratedEditMedia({ toolResult, ownerId, ownerEmail, projectId, recordId });
+      signal.throwIfAborted();
+      if (step) {
+        stepIndex++;
+        corrections = 0;
+        unresolved = "";
+      }
       const now = new Date().toISOString();
       await syncTransformJobToConvex({
         jobId: recordId,
@@ -1397,9 +1346,8 @@ export async function executeGeminiChatLoop({
         mode: "neon_tool_call",
         toolName: call.name,
         prompt: promptText,
-        status: toolResult?.success !== false ? "completed" : "failed",
+        status: "completed",
         result: toolResult,
-        error: typeof toolResult?.error === "string" ? toolResult.error : undefined,
         createdAt: now,
         updatedAt: now,
       });
@@ -1415,26 +1363,31 @@ export async function executeGeminiChatLoop({
         },
       });
 
-      responseParts.push({
-        functionResponse: {
-          name: call.name,
-          response: toolResult,
-        },
-      });
+      // Keep internal storage paths and renderer logs out of the model history.
+      const result = Object.fromEntries(Object.entries(toolResult).filter(([key]) =>
+        !/^(logs|storageKey)$|url$|filename$/i.test(key)));
+      respond(result);
     }
 
     if (signal.aborted) break;
 
+    if (unresolved && ++corrections > 1) throw new Error(unresolved);
     contents.push({ role: "user", parts: responseParts });
     rememberChatSession(interactionId, contents);
   }
 
+  signal.throwIfAborted();
+  if (unresolved) throw new Error(unresolved);
+  if (plan && stepIndex !== plan.length) {
+    throw new Error("Edit stopped before step " + (stepIndex + 1) + " (" + plan[stepIndex]!.tool + ").");
+  }
   // Ensure a visible main text answer is emitted even if MAX_TOOL_ROUNDS ended
   // right after tool calls or if Gemini only emitted thought parts.
   if (!signal.aborted && (!emittedMainText || contents.at(-1)?.role === "user")) {
     const { systemInstruction } = getNeonToolBundle({
-      activeSkills,
-      baseInstruction,
+      activeSkills: [],
+      phase: "execution",
+      baseInstruction: baseInstruction + "\nSummarize only verified tool results. Describe pending timeline work accurately.",
     });
     if (executedTools.length > 0 || contents.at(-1)?.role === "user") {
       if (contents.at(-1)?.role === "model") {
@@ -1522,9 +1475,11 @@ function toChatEventStream({
   promptText,
   timeline,
   targetVideoPath,
+  targetAudioPath,
   safeVideoFilename,
   sourceImagePaths,
   projectId,
+  ownerId,
   interactionId,
   abort,
   clientSignal,
@@ -1538,9 +1493,11 @@ function toChatEventStream({
   promptText: string;
   timeline?: EditTimeline;
   targetVideoPath?: string;
+  targetAudioPath?: string;
   safeVideoFilename?: string;
   sourceImagePaths?: string[];
   projectId?: string;
+  ownerId?: string;
   interactionId: string;
   abort: AbortController;
   clientSignal: AbortSignal;
@@ -1583,8 +1540,10 @@ function toChatEventStream({
           promptText,
           timeline,
           targetVideoPath,
+          targetAudioPath,
           safeVideoFilename,
           sourceImagePaths,
+          ownerId,
           projectId,
           interactionId,
           signal: clientSignal,
@@ -2014,8 +1973,9 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
       initialContents: prepared.initialContents,
       promptText: data.text,
       timeline: data.timeline,
-      targetVideoPath: prepared.activeMedia?.localPath,
-      safeVideoFilename: prepared.activeMedia?.localFilename,
+      targetVideoPath: prepared.targetVideoPath,
+      targetAudioPath: prepared.targetAudioPath,
+      sourceImagePaths: prepared.sourceImagePaths,
       projectId: data.projectId,
       ownerId: record.ownerId,
       ownerEmail,
@@ -2081,7 +2041,7 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
     record.usage = loopRes.usage;
     record.status = "completed";
     record.stage = "completed";
-    record.step = "Completed & saved";
+    record.step = "Edit instructions saved";
     record.progress = 100;
     record.updatedAt = Date.now();
     await publishTerminal({ type: "done", job: record, usage: loopRes.usage });
@@ -3091,7 +3051,22 @@ geminiRoutes.post("/files", async (c) => {
           config: { mimeType, displayName, abortSignal: request.signal },
         });
         const remoteInfo = toFileInfo({ file });
+        if (!remoteInfo.name || !GEMINI_FILE_NAME_PATTERN.test(remoteInfo.name)) {
+          throw new Error("Gemini did not return a usable file reference.");
+        }
         if (localInfo) remoteFileLocalMap.set(remoteInfo.name, localInfo.name);
+        else if (typeof source !== "string") {
+          const bucket = getWorkerObjectStore();
+          if (bucket) {
+            const key = attachmentStorageKey(getRequestUserContext(c).userId, remoteInfo.name);
+            try {
+              await bucket.put(key, source.stream(), { httpMetadata: { contentType: mimeType } });
+            } catch (error) {
+              await ai.files.delete({ name: remoteInfo.name }).catch(() => {});
+              throw error;
+            }
+          }
+        }
         return jsonResponse({ body: remoteInfo });
       } catch (uploadError) {
         if (!hasVertex || request.signal.aborted || !isRetryableModelFailure(uploadError)) {
@@ -3179,6 +3154,8 @@ geminiRoutes.delete("/files", async (c) => {
 
   try {
     await ai.files.delete({ name });
+    const bucket = getWorkerObjectStore();
+    if (bucket) await bucket.delete(attachmentStorageKey(getRequestUserContext(c).userId, name));
     return new Response(null, { status: 204 });
   } catch (error) {
     return jsonError(

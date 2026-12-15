@@ -1,10 +1,17 @@
 import { describe, expect, it, spyOn } from "bun:test";
+import { Hono } from "hono";
 import { GoogleGenAI } from "@google/genai/web";
 import * as auth from "./auth-context";
 import { geminiRoutes } from "./gemini-routes";
 import * as studio from "./gemini-studio";
 import * as vertex from "./gemini-veo-client";
 import * as runtime from "./runtime-io";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { getTool } from "./gemini-agent-workflow";
+import * as convex from "./convex-client";
+import * as storage from "./storage/provider";
+import { mediaAndCaptionRoutes } from "./captions-routes";
 
 const audio = Uint8Array.of(0x49, 0x44, 0x33, 0, 0xff, 0x80);
 const filename = "Voice - Henry, sample.mp3";
@@ -29,9 +36,87 @@ function postAudio(body: Uint8Array, headers: Record<string, string> = {}) {
 }
 
 describe("Gemini uploads on Cloudflare", () => {
+  it("restores the right MP3 for tools, saves output and plays it on a separate authorized request", async () => {
+    const name = "files/voice";
+    const objects = new Map<string, Uint8Array>([["_attachments/owner/" + name, audio]]);
+    const bucket = {
+      async get(key: string) {
+        const data = objects.get(key);
+        return data && { body: new Response(data).body, size: data.length, httpMetadata: { contentType: "audio/wav" } };
+      },
+      async put(key: string, data: Uint8Array) { objects.set(key, data); return {}; },
+    };
+    const model = {
+      files: { get: async () => ({ displayName: filename, state: "ACTIVE", mimeType: "audio/mpeg", uri: "https://example.test/voice" }) },
+      models: {
+        async *generateContentStream() {
+          const part = [
+            { functionCall: { name: "plan_edit", args: { steps: [{ tool: "caption", skills: [] }] } } },
+            { functionCall: { name: "caption", args: {} } },
+            { text: "Caption cues prepared." },
+          ][round++];
+          yield { candidates: [{ content: { parts: [part] } }] };
+        },
+      },
+    } as unknown as ReturnType<typeof webClient>;
+    let round = 0;
+    let source = "";
+    let output = "";
+    const identity = spyOn(auth, "getRequestUserContext").mockReturnValue({ userId: "owner" });
+    const mocks = [
+      identity,
+      spyOn(runtime, "isWorkersRuntime").mockReturnValue(true),
+      spyOn(studio, "hasGeminiCredentials").mockReturnValue(true),
+      spyOn(studio, "getGeminiClient").mockReturnValue(model),
+      spyOn(vertex, "getServiceAccountPath").mockReturnValue(null),
+      spyOn(vertex, "getGoogleGenAiClient").mockReturnValue(model),
+      spyOn(convex, "convexGetProjectOwner").mockResolvedValue("owner"),
+      spyOn(convex, "syncTransformJobToConvex").mockResolvedValue(undefined),
+      spyOn(convex, "syncCdnMediaToConvex").mockResolvedValue({ ok: true }),
+      spyOn(storage, "getStorageProvider").mockReturnValue(new storage.LocalStorageProvider()),
+      spyOn(getTool("caption")!, "execute").mockImplementation(async (_, context) => {
+        source = context.targetAudioPath!;
+        expect(context.targetVideoPath).toBeUndefined();
+        expect(new Uint8Array(readFileSync(source))).toEqual(audio);
+        const audioFilename = context.recordId + ".wav";
+        output = join(context.audioDir, audioFilename);
+        writeFileSync(output, "rendered");
+        return { success: true, captions: [{ text: "Hi" }], audioFilename, audioUrl: "/api/stream/audio/" + audioFilename };
+      }),
+    ];
+    const worker = <T>(run: () => T) => runtime.withWorkerBindings({ MEDIA_BUCKET: bucket }, run);
+    try {
+      const sse = await worker(async () => (await geminiRoutes.request("/chat", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text: "Transcribe this", attachments: [{ name }], thinkingLevel: "low", projectId: "p1" }),
+      })).text());
+      expect(sse).toContain('"type":"done"');
+      const key = [...objects.keys()].find(key => key.startsWith("users/owner/projects/p1/edits/"));
+      expect(key).toBeDefined();
+      expect(sse).toContain("/api/media/cdn/" + key);
+      unlinkSync(output);
+      const api = new Hono().route("/api", mediaAndCaptionRoutes);
+      const play = () => worker(() => api.request("/api/media/cdn/" + key));
+      expect(await (await play()).text()).toBe("rendered");
+      identity.mockReturnValue({ userId: "other" });
+      expect((await play()).status).toBe(404);
+    } finally {
+      for (const mock of mocks) mock.mockRestore();
+      for (const path of [source, output]) if (path && existsSync(path)) unlinkSync(path);
+    }
+  });
+
   it("sends the original MP3 bytes and filename through the web SDK", async () => {
     const worker = spyOn(runtime, "isWorkersRuntime").mockReturnValue(true);
     const ai = spyOn(studio, "getGeminiClient").mockReturnValue(webClient());
+    const owner = spyOn(auth, "getRequestUserContext").mockReturnValue({ userId: "upload-user" });
+    const stored = new Map<string, Uint8Array>();
+    const bucket = {
+      async put(key: string, body: ReadableStream<Uint8Array>) {
+        stored.set(key, new Uint8Array(await new Response(body).arrayBuffer()));
+        return {};
+      },
+    };
     const file = {
       name: "files/testaudio",
       uri: "https://example.test/files/testaudio",
@@ -50,7 +135,8 @@ describe("Gemini uploads on Cloudflare", () => {
       return Response.json({ file }, { headers: { "x-goog-upload-status": "final" } });
     }) as typeof fetch);
     try {
-      const res = await postAudio(audio);
+      const res = await runtime.withWorkerBindings({ MEDIA_BUCKET: bucket }, () => postAudio(audio));
+      expect(stored.get("_attachments/upload-user/" + file.name)).toEqual(audio);
       expect(await res.json()).toEqual(file);
       expect(res.status).toBe(200);
       expect(requests).toHaveLength(2);
@@ -62,6 +148,7 @@ describe("Gemini uploads on Cloudflare", () => {
       expect(new Uint8Array(await finish!.arrayBuffer())).toEqual(audio);
     } finally {
       network.mockRestore();
+      owner.mockRestore();
       ai.mockRestore();
       worker.mockRestore();
     }
