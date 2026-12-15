@@ -11,6 +11,7 @@
 import { TOOL_REGISTRY, registerTool, type AgentTool } from "./gemini-agent-workflow";
 import {
   SKILL_ACTIVATION_TOOL_NAME,
+  getSkill,
   listSkills,
   loadBundledSkills,
   loadSkillsFromDir,
@@ -22,6 +23,8 @@ export interface AgentPlugin {
   name: string;
   version: string;
   description: string;
+  /** Trusted instructions applied when a skill from this plugin is selected. */
+  rules?: string;
   /** Tools the plugin adds. A tool can't reuse the name of a tool that is already registered. */
   tools?: AgentTool[];
   /** Absolute path of a folder with skill subfolders, each containing a SKILL.md. */
@@ -64,7 +67,7 @@ export function loadPlugin(plugin: AgentPlugin): LoadedPlugin | null {
 
   const tools: string[] = [];
   for (const tool of plugin.tools ?? []) {
-    if (!TOOL_NAME_PATTERN.test(tool.name) || tool.name === SKILL_ACTIVATION_TOOL_NAME || tool.name === "plan_edit") {
+    if (!TOOL_NAME_PATTERN.test(tool.name) || [SKILL_ACTIVATION_TOOL_NAME, "plan_edit", "reply_without_edit"].includes(tool.name)) {
       console.warn(`[AgentPlugins] ${plugin.name}: skipping tool with invalid or reserved name "${tool.name}".`);
       continue;
     }
@@ -86,6 +89,10 @@ export function loadPlugin(plugin: AgentPlugin): LoadedPlugin | null {
         ? loadBundledSkills(plugin.bundledSkills, `plugin:${plugin.name}`).map((s) => s.name)
         : [];
 
+  for (const name of skills) {
+    const skill = getSkill(name);
+    if (skill && plugin.rules) skill.pluginRules = plugin.rules;
+  }
   const loaded: LoadedPlugin = {
     name: plugin.name,
     version: plugin.version,

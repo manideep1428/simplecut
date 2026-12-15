@@ -70,6 +70,7 @@ export function GeminiTransformCard({
 	const isFaceswap = transform.mode === "colab_faceswap" || transform.decision === "colab_faceswap";
 	const isVeo = transform.mode === "veo_generate" || transform.decision === "veo" || transform.veoStarted;
 	const isVideoEffects = transform.mode === "video_effects";
+	const isAnimation = transform.mode === "narrated_animation";
 
 	const [cues, setCues] = useState(transform.captions || []);
 	const [applied, setApplied] = useState(Boolean(transform.details?.trackId));
@@ -174,7 +175,7 @@ export function GeminiTransformCard({
 						? "Human-Depth Mask & Face Swap Pipeline"
 						: isVideoEffects
 							? "Face-Tracking Effects"
-							: "Edited Video Output";
+							: isAnimation ? "Narrated 2D animation" : "Edited Video Output";
 
 	const icon = isCaption
 		? MusicNote03Icon
@@ -202,7 +203,7 @@ export function GeminiTransformCard({
 						? "Face Swap"
 						: isVideoEffects
 							? "Effects"
-							: "Rendered";
+							: isAnimation ? "720p MP4" : "Rendered";
 
 	const details = transform.details as Record<string, any> | undefined;
 
@@ -505,7 +506,7 @@ export function GeminiTransformCard({
 					<div className="flex justify-end border-t border-border bg-card p-2">
 						<Button type="button" size="sm" variant="secondary" disabled={addingVideoLayer}
 							onClick={() => { if (transform.videoUrl) void addVideoLayer(transform.videoUrl); }}>
-							{addingVideoLayer ? "Importing video" : "Add as video layer"}
+							{addingVideoLayer ? "Importing video" : isAnimation ? "Add animation to timeline" : "Add as video layer"}
 						</Button>
 					</div>
 				</div>

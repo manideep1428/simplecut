@@ -3,8 +3,8 @@
   "module": "index.ts",
   "type": "module",
   "scripts": {
-    "start": "bun run index.ts",
-    "dev": "bun --watch index.ts",
+    "start": "bun --use-system-ca run index.ts",
+    "dev": "bun --use-system-ca --watch index.ts",
     "cf:sync-assets": "bun run scripts/sync-worker-assets.ts",
     "cf:dev": "bun run cf:sync-assets && npx cf dev",
     "cf:build": "bun run cf:sync-assets && npx cf build",

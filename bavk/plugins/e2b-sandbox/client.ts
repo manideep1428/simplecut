@@ -142,6 +142,9 @@ export interface E2BOutputTarget {
 }
 
 export interface RunMultiOutputTaskInE2BRequest {
+  /** A trusted plugin can inspect intermediate output and continue in this isolated job. */
+  interact?: (workspace: Pick<SandboxExecutionHandle, "files" | "commands">) => Promise<void>;
+  signal?: AbortSignal;
   inputs: E2BStagedFile[];
   commands: string[];
   requiresFfmpeg?: boolean;
@@ -304,10 +307,27 @@ function isHobbyTimeoutRejection(message: string): boolean {
   return /3600|1\s*hour|hobby|max.*timeout|timeout.*exceed/i.test(message);
 }
 
+function certificateFailure(error: unknown): boolean {
+  // Bun can put the TLS detail in the message. Node fetch often nests the code.
+  for (let depth = 0; error && depth < 4; depth++) {
+    const cause = error as { code?: string; message?: string; cause?: unknown };
+    const detail = [cause.code, cause.message ?? String(error)].join(" ");
+    if (/certificate|ERR_TLS_CERT_|CERT_HAS_EXPIRED|UNABLE_TO_GET_ISSUER_CERT|UNABLE_TO_VERIFY_LEAF_SIGNATURE|SELF_SIGNED_CERT/i.test(detail)) return true;
+    error = cause.cause;
+  }
+  return false;
+}
+
 const defaultCreateSandbox: CreateSandboxHandleFn = async (template, opts) => {
   let activeTemplate = missingCustomTemplates.has(template) ? "base" : template;
   let cacheKey = `${activeTemplate}|${opts.domain ?? ""}`;
   let currentOpts: SandboxOpts = { ...opts };
+  // The managed gateway routes by sandbox ID and port. Keep TLS and hostname
+  // checks on the same host even when create returns an alternate domain.
+  // Leave custom deployments and explicit SDK endpoints untouched.
+  if (!opts.domain && !opts.sandboxUrl && !process.env.E2B_SANDBOX_URL && !process.env.E2B_API_URL) {
+    currentOpts.sandboxUrl = "https://sandbox.e2b.app";
+  }
 
   if (fixedSizeTemplates.has(cacheKey)) {
     delete currentOpts.cpuCount;
@@ -326,6 +346,7 @@ const defaultCreateSandbox: CreateSandboxHandleFn = async (template, opts) => {
       const sandbox = await Sandbox.create(activeTemplate, currentOpts);
       return wrapSdkSandbox(sandbox);
     } catch (error: any) {
+      if (certificateFailure(error)) throw error;
       const msg = error?.message || String(error);
       if (
         activeTemplate !== "base" &&
@@ -492,6 +513,10 @@ async function executeSingleSandboxAttempt({
   let sandbox: SandboxExecutionHandle | null = null;
   let keepaliveTimer: ReturnType<typeof setInterval> | undefined;
   let shouldKillSandbox = !useIdlePool;
+  let closing: Promise<unknown> | undefined;
+  const interrupt = () => {
+    if (sandbox) closing ??= sandbox.kill().catch(() => {});
+  };
   let lastStdout = "";
   let lastStderr = "";
 
@@ -537,6 +562,8 @@ async function executeSingleSandboxAttempt({
       }
     }
 
+    request.signal?.addEventListener("abort", interrupt, { once: true });
+    request.signal?.throwIfAborted();
     // Active heartbeat so long video uploads, renders, or downloads never hit an idle timeout
     if (sandbox.setTimeout) {
       const activeHandle = sandbox;
@@ -610,6 +637,9 @@ async function executeSingleSandboxAttempt({
       }
     }
 
+    request.signal?.throwIfAborted();
+    if (request.interact) await request.interact({ files: sandbox.files, commands: sandbox.commands });
+    request.signal?.throwIfAborted();
     for (const out of request.outputs) {
       const temporaryPath = `${out.localPath}.${randomUUID()}.part`;
       downloads.push({ temporaryPath, localPath: out.localPath });
@@ -652,7 +682,10 @@ async function executeSingleSandboxAttempt({
     };
   } catch (err: any) {
     shouldKillSandbox = true;
-    const safeMsg = redactApiKey(err?.message || String(err), config.apiKey);
+    const tlsFailure = certificateFailure(err);
+    const safeMsg = tlsFailure
+      ? "E2B certificate verification failed. Check the trusted roots and gateway hostname."
+      : redactApiKey(err?.message || String(err), config.apiKey);
     log(`Task notice: ${safeMsg}`);
     return {
       success: false,
@@ -665,9 +698,10 @@ async function executeSingleSandboxAttempt({
       error: safeMsg,
       logs: [],
       // A new paid sandbox cannot correct a client certificate trust failure.
-      retryable: !/certificate verification|certificate verify failed|unable to verify the first certificate|self[- ]signed certificate|CERT_HAS_EXPIRED|UNABLE_TO_GET_ISSUER_CERT/i.test(safeMsg),
+      retryable: !tlsFailure,
     };
   } finally {
+    request.signal?.removeEventListener("abort", interrupt);
     if (keepaliveTimer) clearInterval(keepaliveTimer);
     await Promise.allSettled(
       downloads.map(({ temporaryPath }) => rm(temporaryPath, { force: true }))
@@ -676,10 +710,10 @@ async function executeSingleSandboxAttempt({
     if (sandbox) {
       const isOverSessionAge =
         poolEntry && Date.now() - poolEntry.createdAt >= config.maxSessionMs - 60_000;
-      if (shouldKillSandbox || !poolEntry || isOverSessionAge) {
+      if (closing || shouldKillSandbox || !poolEntry || isOverSessionAge) {
         if (poolEntry) removeFromPool(poolEntry);
         try {
-          await sandbox.kill();
+          await (closing ?? sandbox.kill());
         } catch {
           // Ignore cleanup errors on already-expired sandboxes
         }
@@ -756,12 +790,13 @@ export async function runMultiOutputTaskInE2B(
   const timeoutMs = normalizeE2BTimeoutMs(request.timeoutMs, config.defaultTimeoutMs);
   const requestTimeoutMs = config.requestTimeoutMs;
   const isTestEnv = process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test";
-  const useIdlePool =
+  const useIdlePool = !request.interact && (
     request.keepIdle === true ||
-    (config.keepIdle && !isTestEnv && createImpl === defaultCreateSandbox);
+    (config.keepIdle && !isTestEnv && createImpl === defaultCreateSandbox));
 
   let lastResult: (RunMultiOutputTaskInE2BResult & { retryable?: boolean }) | null = null;
   for (let attempt = 1; attempt <= MAX_E2B_TASK_ATTEMPTS; attempt++) {
+    request.signal?.throwIfAborted();
     const res = await executeSingleSandboxAttempt({
       request,
       config,
@@ -773,7 +808,8 @@ export async function runMultiOutputTaskInE2B(
       log,
     });
     lastResult = res;
-    if (res.success || !res.retryable || attempt === MAX_E2B_TASK_ATTEMPTS) {
+    request.signal?.throwIfAborted();
+    if (request.interact || res.success || !res.retryable || attempt === MAX_E2B_TASK_ATTEMPTS) {
       break;
     }
     const backoffMs = 600 * attempt;

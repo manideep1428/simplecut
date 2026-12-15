@@ -31,6 +31,7 @@ function run(rounds: Part[][]) {
   };
   const requests: Request[] = [];
   const results: string[] = [];
+  const text: string[] = [];
   const client = { models: {
     async *generateContentStream({ config, contents }: Request) {
       const parts = rounds[requests.length];
@@ -45,12 +46,47 @@ function run(rounds: Part[][]) {
     baseGenerationConfig: {}, baseInstruction: "Edit the project.", timeline,
     initialContents: [{ role: "user", parts: [{ text: promptText }] }],
     promptText, interactionId: crypto.randomUUID(), signal: new AbortController().signal,
-    send(event) { if (event.type === "tool_result") results.push(event.toolName); },
+    send(event) {
+      if (event.type === "tool_result") results.push(event.toolName);
+      if (event.type === "text") text.push(event.text);
+    },
   });
-  return { job, requests, results };
+  return { job, requests, results, text };
 }
 
 describe("Gemini edit planning", () => {
+  it("discards false completion and recovers with one real edit", async () => {
+    const { job, text, results, requests } = run([
+      [{ text: "Done, saved the entire video." }],
+      [plan(zoom)],
+      [{ text: "Already finished." }, call(zoom.tool, { motion: "push_in" })], [done],
+    ]);
+    await job;
+    expect(results).toEqual([zoom.tool]);
+    expect(text).toEqual([done.text]);
+    expect(requests[1]!.config).toMatchObject({ toolConfig: { functionCallingConfig: { mode: "ANY" } } });
+  });
+
+  it("never finishes on an activation or an unsupported completion claim", async () => {
+    for (const rounds of [
+      [[{ text: "Done" }], [{ text: "Done" }]],
+      [[call("activate_skill", { name: "slow-zoom" })], [{ text: "Done" }], [{ text: "Done" }]],
+      [[call("reply_without_edit", { reason: "question", message: "Done!" })], [{ text: "Done" }]],
+    ]) {
+      const { job, text, results } = run(rounds);
+      await expect(job).rejects.toThrow("No edit");
+      expect(text).toEqual([]);
+      expect(results).toEqual([]);
+    }
+  });
+
+  it("requests missing media without claiming an edit or triggering a tool", async () => {
+    const { job, results, text } = run([[call("reply_without_edit", { reason: "missing_input", message: "Please attach the narration." })]]);
+    expect((await job).status).toBe("REPLIED");
+    expect(text).toEqual(["No edit was made. Please attach the narration."]);
+    expect(results).toEqual([]);
+  });
+
   it("routes a paraphrase by description and supplies only each step's instructions and tool", async () => {
     expect(matchSkillsByTrigger(promptText)).toHaveLength(0);
     const { job, requests, results } = run([
@@ -74,10 +110,12 @@ describe("Gemini edit planning", () => {
 
   it("validates the entire plan, plugin requirements, and allowed tools before running edits", () => {
     for (const step of [
-      { tool: "missing" }, { tool: zoom.tool, skills: ["missing"] },
+      { tool: "missing" }, { tool: "list_available_effects" }, { tool: zoom.tool, skills: ["missing"] },
       { tool: zoom.tool, skills: fade.skills }, { tool: fade.tool, skills: [] },
     ]) expect(() => parseEditPlan({ steps: [zoom, step] })).toThrow();
     expect(() => parseEditPlan({ steps: Array(9).fill(zoom) })).toThrow();
+    expect(parseEditPlan({ steps: [{ tool: "render_narrated_animation", skills: [] }] })[0]?.skills[0]?.name)
+      .toBe("narrated-animation");
   });
 
   it("lets Gemini correct bad arguments once without replaying a completed step", async () => {

@@ -3,7 +3,7 @@
  * and Gemini Files API upload/poll/delete/content streaming.
  */
 import { Hono } from "hono";
-import { PLAN_EDIT, parseEditPlan, planDeclaration, planningBrief, toolArguments, type EditStep } from "./agent-plan";
+import { PLAN_EDIT, REPLY, parseEditPlan, parseReply, planDeclaration, planningBrief, replyDeclaration, toolArguments, type EditStep } from "./agent-plan";
 import { createHmac, randomUUID } from "node:crypto";
 import { copyFile, open, readFile, rm, stat } from "node:fs/promises";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
@@ -76,6 +76,7 @@ import {
 } from "./agent-skills";
 import {
   convexGetActiveUserSkill,
+  isConvexSyncDisabled,
   editWorkerContext,
   takeEditWorkflowInput,
   type EditWorkerClaim,
@@ -96,6 +97,7 @@ import { getStorageProvider, sanitizeStorageSegment } from "./storage/provider";
 import { getWorkerObjectStore } from "./storage/worker-uploads";
 import { toHumanStyleError } from "./style-onboarding";
 import { getUploadRoot, isWorkersRuntime, scheduleBackgroundTask, writeFileData } from "./runtime-io";
+import { CHAT_SYSTEM_INSTRUCTION } from "./prompt";
 
 const UPLOAD_ROOT = getUploadRoot();
 const VIDEO_UPLOAD_DIR = join(UPLOAD_ROOT, "video");
@@ -149,6 +151,8 @@ function emitEditJobEvent(jobId: string, event: Record<string, unknown>) {
 
 function describeToolProgressStep(toolName: string): string {
   switch (toolName) {
+    case "render_narrated_animation":
+      return "Preparing an illustrated video from the narration...";
     case "veo_video_generate":
       return "Editing / generating AI video (Omni Flash 1.2)...";
     case "hono_media_transform":
@@ -375,17 +379,6 @@ export const geminiRoutes = new Hono();
 // 1. CHAT STREAMING (/api/gemini/chat)
 // ============================================================================
 
-const CHAT_SYSTEM_INSTRUCTION = `You are Simple Cut,  An AI video editor coordinating existing editing plugins, skills, and isolated cloud sandboxes.
-CORE RULES:
-- Combine applicable skills for each request. Use the planning tool for edits and follow the selected instructions before acting. Give a concise final answer based on verified outcomes.
-- Use "hono_media_transform" for rendered cuts, trims, speed adjustments, audio extraction, and basic filters. Use "remove_audio" for a rendered mute. The backend runs bounded work locally and routes heavier renders to E2B. Use "video_effects" for the face-tracking effects.
-- Use "veo_video_generate" with task="edit" and useSourceClip=true for ANY AI visual video editing or style transformation on an attached or active video (e.g. "make into anime style", cartoon, Pixar, Ghibli, cyberpunk, background swap, lighting/weather edit), or task="extend" to continue a clip. Never use FFmpeg filters for generative restyling and never force durationSeconds to 5s when editing a source clip—the workflow dynamically reads input video duration, splits clips > 15s (e.g. 30s -> 15s + 15s) inside an isolated sandbox, runs Omni Flash per segment, and combines all edited segments into one final playable video. If the tool returns success=false, clearly explain the exact error returned instead of claiming the video was transformed.
-- For existing timeline clips, use "animate_clip_zoom" for zooms and punch-ins, and "mix_clip_audio" for audio fades or timed ducking. These produce editable keyframes. Keep camera instructions for newly generated footage in the generation prompt.
-- Use live timeline tools ("edit_timeline_timing", "apply_timeline_effect", "style_captions", "undo_last_edit") for non-destructive timeline edits, and "open_live_preview" / "open_studio_editor" to control the view.
-- For standard captions, use "caption" for editable speech cues or "style_captions" for native fonts, placement, and presets. Plain requests for captions use this standard path. If a request for stylized captions could mean either a built-in style or a custom animation, ask "Standard editable captions or custom animated captions?" once. When custom animation is requested, keep the words editable and use separate animation layers for supported accents. Use "create_music" or "face_swap" for AI music or masking.
-- For a composition with editable layers, call "compose_studio_layers". Use it for Paris animations, transparent overlays, hand-drawn underlines, and mixed text and sound compositions. When provided, inspect the reference video to identify placement and timing. Describe a returned animation as queued; Studio reports when it is ready.
-- Use "sound_effects" and the matching skill for named sounds, foley, or caption accents. For requests to place sound, use action="insert" and call once per requested cue with its timeline timestamp and gain. Use action="search" for previews and recommendations. When the user asks for both captions/effects and sound, call the matching tools for both.
-- NEVER narrate internal sandbox startup, sandbox IDs, container state, or staging plumbing. Report only what edit happened (with MM:SS timestamps) and the clean result.`;
 
 const historyTurnSchema = z.object({
   role: z.enum(["user", "model"]),
@@ -665,9 +658,13 @@ async function resolveChatExecutionInputs({
     }
   }
 
-  const baseInstruction = resolvedUserSkill
-    ? `${CHAT_SYSTEM_INSTRUCTION}\n\n<personal_user_style_skill user_only="true" name="${resolvedUserSkill.name.replace(/"/g, "'")}">\nApply this private personalized editing skill EXCLUSIVELY for this signed-in user across all edits, pacing, captions, effects, audio/SFX, and skill selections:\n${resolvedUserSkill.description ? `Summary: ${resolvedUserSkill.description}\n` : ""}${resolvedUserSkill.styleProfile ? `Structured Style Profile:\n${JSON.stringify(resolvedUserSkill.styleProfile, null, 2)}\n` : ""}Instructions:\n${resolvedUserSkill.instructions}\n</personal_user_style_skill>`
-    : CHAT_SYSTEM_INSTRUCTION;
+  // Personal style is user guidance. Keep it out of the trusted server instructions.
+  if (resolvedUserSkill) {
+    userParts.unshift({ text: "Apply these private style preferences where compatible with the request and installed rules.\n" +
+      JSON.stringify({ name: resolvedUserSkill.name, description: resolvedUserSkill.description,
+        styleProfile: resolvedUserSkill.styleProfile, instructions: resolvedUserSkill.instructions }) });
+  }
+  const baseInstruction = CHAT_SYSTEM_INSTRUCTION;
 
   return {
     resolvedMedia,
@@ -722,12 +719,15 @@ async function persistGeneratedEditMedia({
       toolResult.maskedVideoUrl = playback;
       toolResult.maskedVideoDownloadUrl = playback;
     }
-    await syncCdnMediaToConvex({
+    const synced = await syncCdnMediaToConvex({
       ownerId, ownerEmail, projectId,
       mediaId: primary ? recordId : recordId + "_audio",
       filename, mimeType, size: statSyncOrZero(path), mediaType: kind,
       storageProvider: storage.name, storageKey: put.key, cdnUrl: playback, originalUrl: playback,
     });
+    if (!synced.ok && !isConvexSyncDisabled()) {
+      throw new Error("The rendered media could not be registered with the project.");
+    }
   }
 }
 
@@ -1120,6 +1120,8 @@ export async function executeGeminiChatLoop({
   let plan: EditStep[] | undefined;
   let stepIndex = 0;
   let corrections = 0;
+  let requestedDecision = false;
+  const listingEffects = /^\s*(?:(?:please\s+)?list\b|(?:what|which|show|tell)\b.*\beffects?\b)/i.test(promptText);
   let unresolved = "";
   let lastVideo = targetVideoPath;
   let lastAudio = targetAudioPath;
@@ -1140,6 +1142,10 @@ export async function executeGeminiChatLoop({
   for (let round = 0; round < MAX_TOOL_ROUNDS + (plan?.length ?? 0); round++) {
     if (signal.aborted || (plan && stepIndex === plan.length)) break;
     const step = plan?.[stepIndex];
+    if (step?.skills.length && !corrections) {
+      send({ type: "progress", toolName: step.tool, step: "Reading editing instructions",
+        detail: step.skills.map(skill => skill.name).join(", ") });
+    }
     const bundle = getNeonToolBundle({
       activeSkills: step?.skills ?? activeSkills,
       baseInstruction,
@@ -1147,16 +1153,17 @@ export async function executeGeminiChatLoop({
     });
     const declarations = step
       ? bundle.functionDeclarations.filter(fn => fn.name === step.tool)
-      : [planDeclaration(), ...bundle.functionDeclarations.filter(fn =>
-          fn.name === SKILL_ACTIVATION_TOOL_NAME || fn.name === "list_available_effects")];
+      : [planDeclaration(), replyDeclaration, ...bundle.functionDeclarations.filter(fn =>
+        fn.name === SKILL_ACTIVATION_TOOL_NAME || fn.name === "list_available_effects")];
     if (!declarations.length) throw new Error("The planned tool is unavailable.");
     const systemInstruction = bundle.systemInstruction + "\n" + (step
       ? "Execute only step " + (stepIndex + 1) + " of " + plan!.length + " using " + step.tool +
-        ". Call it once. Use previous results and correct invalid arguments when asked. If blocked, explain what is missing."
+      ". Call it once. Use previous results and correct invalid arguments when asked. If blocked, explain what is missing."
       : brief);
     const roundConfig = {
       ...baseGenerationConfig,
-      tools: step ? [{ functionDeclarations: declarations }] : [{ functionDeclarations: declarations }, { googleSearch: {} }],
+      tools: [{ functionDeclarations: declarations }],
+      ...(step || requestedDecision ? { toolConfig: { functionCallingConfig: { mode: "ANY" } } } : {}),
       systemInstruction,
     };
 
@@ -1166,7 +1173,8 @@ export async function executeGeminiChatLoop({
       config: roundConfig,
       contents,
       signal,
-      send,
+      // Keep speculative narration out of SSE, Convex and the editor until we know what ran.
+      send: event => { if (event.type !== "text") send(event); },
     });
     // Preserve a signed function-calling turn on the model and API that issued it.
     if (roundResult.collectedParts.some(part => part.thoughtSignature)) {
@@ -1175,12 +1183,24 @@ export async function executeGeminiChatLoop({
     }
     if (roundResult.status) status = roundResult.status;
     if (roundResult.usage) usage = roundResult.usage;
-    if (roundResult.emittedMainText) emittedMainText = true;
 
     const { collectedParts, collectedCalls } = roundResult;
     if (signal.aborted) break;
 
     if (collectedCalls.length === 0) {
+      if (step || unresolved) break;
+      if (!executedTools.length || !listingEffects) {
+        if (requestedDecision) throw new Error("No edit ran. Gemini returned text without an edit plan. Please retry.");
+        requestedDecision = true;
+        contents.push({ role: "model", parts: collectedParts }, { role: "user", parts: [{
+          text: "No action was executed. Call plan_edit now for an edit, or reply_without_edit for a question or missing input.",
+        }] });
+        continue;
+      }
+      if (roundResult.emittedMainText) {
+        for (const part of collectedParts) if (part.text && !part.thought) send({ type: "text", text: part.text });
+        emittedMainText = true;
+      }
       if (collectedParts.length > 0) {
         contents.push({ role: "model", parts: collectedParts });
       }
@@ -1200,11 +1220,13 @@ export async function executeGeminiChatLoop({
     for (const call of collectedCalls) {
       signal.throwIfAborted();
       const respond = (response: Record<string, unknown>) => {
-        responseParts.push({ functionResponse: {
-          name: call.name,
-          ...(call.id ? { id: call.id } : {}),
-          response,
-        } });
+        responseParts.push({
+          functionResponse: {
+            name: call.name,
+            ...(call.id ? { id: call.id } : {}),
+            response,
+          }
+        });
       };
       const reject = (error: string) => {
         unresolved = error;
@@ -1214,13 +1236,25 @@ export async function executeGeminiChatLoop({
         reject(step ? "Expected " + step.tool + " for this step." : "Use plan_edit before executing an edit.");
         continue;
       }
-      if ((step || collectedCalls.some(c => c.name === PLAN_EDIT)) && collectedCalls.length !== 1) {
+      if ((step || collectedCalls.some(c => c.name === PLAN_EDIT || c.name === REPLY)) && collectedCalls.length !== 1) {
         reject("Send one call for this step and wait for its result.");
         continue;
       }
+      if (call.name === REPLY) {
+        const message = parseReply(call.args);
+        if (!message || unresolved) {
+          reject("No edit was performed. Plan the requested action or ask for missing input.");
+          continue;
+        }
+        respond({ delivered: true });
+        contents.push({ role: "user", parts: responseParts }, { role: "model", parts: [{ text: message }] });
+        rememberChatSession(interactionId, contents);
+        send({ type: "text", text: message });
+        return { status: "REPLIED", usage };
+      }
       if (call.name === PLAN_EDIT) {
         try {
-          plan = parseEditPlan(call.args);
+          plan = parseEditPlan(call.args, activeSkills);
         } catch (error) {
           reject(error instanceof Error ? error.message : "Invalid edit plan.");
           continue;
@@ -1228,8 +1262,10 @@ export async function executeGeminiChatLoop({
         unresolved = "";
         corrections = 0;
         const steps = plan.map(item => ({ tool: item.tool, skills: item.skills.map(skill => skill.name) }));
-        send({ type: "progress", toolName: PLAN_EDIT, step: "Planned " + steps.length + " editing steps",
-          detail: steps.map(item => item.tool).join(" → ") });
+        send({
+          type: "progress", toolName: PLAN_EDIT, step: "Planned " + steps.length + " editing steps",
+          detail: steps.map(item => item.tool).join(" → ")
+        });
         respond({ success: true, steps, next: steps[0]!.tool });
         continue;
       }
@@ -1262,6 +1298,12 @@ export async function executeGeminiChatLoop({
       if (needsVideo && (!lastVideo || !existsSync(lastVideo))) {
         throw new Error("Select or attach the video to edit first.");
       }
+      if (tool.requiresMedia === "audio" && (!lastAudio || !existsSync(lastAudio))) {
+        throw new Error("Attach a voice recording before requesting this animation.");
+      }
+      if (tool.name === "render_narrated_animation" && isWorkersRuntime() && (!projectId || !ownerId || !getWorkerObjectStore())) {
+        throw new Error("Open a project with media storage before rendering a narrated video.");
+      }
       if (tool.requiresMedia === "audio-or-video" && !lastVideo && !lastAudio) {
         throw new Error("Select or attach audio or video before requesting this edit.");
       }
@@ -1274,6 +1316,36 @@ export async function executeGeminiChatLoop({
 
       const recordId = `neon_${randomUUID().slice(0, 10)}`;
       const workflowContext: WorkflowContext = {
+        skills: step?.skills,
+        decide: async ({ task, schema, preview }) => {
+          signal.throwIfAborted();
+          // Standalone multimodal review. Keep the signed tool-call conversation intact.
+          const source = [...(initialContents.at(-1)?.parts ?? [])];
+          if (lastAudio && !source.some(p => (p.inlineData?.mimeType ?? p.fileData?.mimeType)?.startsWith("audio/"))) {
+            if (statSyncOrZero(lastAudio) > MAX_INLINE_MEDIA_BYTES) {
+              throw new Error("This recording needs to be uploaded again before Gemini can listen to it.");
+            }
+            source.push({ inlineData: {
+              mimeType: getMimeFromFilename(lastAudio), data: (await readFile(lastAudio)).toString("base64"),
+            } });
+          }
+          const decision = await roundResult.client.models.generateContent({
+            model: roundResult.model,
+            contents: [{ role: "user", parts: [
+              ...source,
+              ...(preview ? [{ inlineData: { mimeType: "image/png", data: Buffer.from(preview).toString("base64") } }] : []),
+              { text: task },
+            ] }],
+            config: {
+              abortSignal: signal, maxOutputTokens: 16384, responseMimeType: "application/json",
+              responseJsonSchema: schema, systemInstruction: bundle.systemInstruction +
+                "\nYou are reviewing this selected plugin's work. Return the requested JSON only. No tools or commands.",
+            },
+          });
+          signal.throwIfAborted();
+          if (!decision.text) throw new Error("Gemini returned an empty storyboard decision.");
+          return JSON.parse(decision.text);
+        },
         timeline,
         targetVideoPath: lastVideo,
         targetAudioPath: lastAudio,
@@ -1317,6 +1389,14 @@ export async function executeGeminiChatLoop({
       }
       if (toolResult.musicFilename) toolResult.audioFilename = toolResult.musicFilename;
       if (toolResult.maskedVideoFilename) toolResult.videoFilename = toolResult.maskedVideoFilename;
+      if (["remove_audio", "video_effects", "render_narrated_animation", "veo_video_generate"].includes(call.name)
+        && !toolResult.videoFilename) throw new Error(call.name + " did not produce a video.");
+      if (call.name === "hono_media_transform" && !toolResult.videoFilename && !toolResult.audioFilename) {
+        throw new Error("The transformation did not produce any media.");
+      }
+      if (call.name === "compose_studio_layers" && (!Array.isArray(toolResult.layers) || !toolResult.layers.length)) {
+        throw new Error("No editable layers were produced.");
+      }
       for (const [field, dir] of [["videoFilename", VIDEO_UPLOAD_DIR], ["audioFilename", AUDIO_UPLOAD_DIR]] as const) {
         const filename = toolResult[field];
         if (typeof filename !== "string" || !filename) continue;
@@ -1381,83 +1461,52 @@ export async function executeGeminiChatLoop({
   if (plan && stepIndex !== plan.length) {
     throw new Error("Edit stopped before step " + (stepIndex + 1) + " (" + plan[stepIndex]!.tool + ").");
   }
-  // Ensure a visible main text answer is emitted even if MAX_TOOL_ROUNDS ended
-  // right after tool calls or if Gemini only emitted thought parts.
-  if (!signal.aborted && (!emittedMainText || contents.at(-1)?.role === "user")) {
+  if (!executedTools.length || (!plan && !listingEffects)) throw new Error("No edit ran. Please retry or specify the missing input.");
+  if (executedTools.some(item => item.toolName === "render_narrated_animation" || item.toolName === "compose_studio_layers")) {
+    const text = buildMainOutputFallbackFromTools(executedTools);
+    send({ type: "text", text });
+    contents.push({ role: "model", parts: [{ text }] });
+    rememberChatSession(interactionId, contents);
+    return { status: "STOP", usage };
+  }
+  // Only a real result can reach the tool-free summary round.
+  if (!emittedMainText || contents.at(-1)?.role === "user") {
     const { systemInstruction } = getNeonToolBundle({
-      activeSkills: [],
-      phase: "execution",
-      baseInstruction: baseInstruction + "\nSummarize only verified tool results. Describe pending timeline work accurately.",
+      activeSkills: [], phase: "execution",
+      baseInstruction: baseInstruction + "\nSummarize verified results only. Describe pending timeline work accurately.",
     });
-    if (executedTools.length > 0 || contents.at(-1)?.role === "user") {
-      if (contents.at(-1)?.role === "model") {
-        contents.push({
-          role: "user",
-          parts: [{ text: "Provide the concise final response summarizing the edit result for the user." }],
-        });
-      }
-      try {
-        const finalRound = await streamGeminiChatRound({
-          clientCandidates,
-          modelCandidates,
-          config: {
-            ...baseGenerationConfig,
-            systemInstruction,
-          },
-          contents,
-          signal,
-          send,
-        });
-        if (finalRound.status) status = finalRound.status;
-        if (finalRound.usage) usage = finalRound.usage;
-        if (finalRound.emittedMainText) emittedMainText = true;
-        if (finalRound.collectedParts.length > 0) {
-          contents.push({ role: "model", parts: finalRound.collectedParts });
-          rememberChatSession(interactionId, contents);
-        }
-      } catch (err) {
-        console.warn("[GeminiRoutes] Final main-output synthesis pass failed:", err);
-      }
-
-      if (!emittedMainText && !signal.aborted && executedTools.length > 0) {
-        const fallbackText = buildMainOutputFallbackFromTools(executedTools);
-        emittedMainText = true;
-        send({ type: "text", text: fallbackText });
-        contents.push({ role: "model", parts: [{ text: fallbackText }] });
+    if (contents.at(-1)?.role === "model") {
+      contents.push({ role: "user", parts: [{ text: "Summarize the verified result." }] });
+    }
+    try {
+      const finalRound = await streamGeminiChatRound({
+        clientCandidates,
+        modelCandidates,
+        config: {
+          ...baseGenerationConfig,
+          systemInstruction,
+        },
+        contents,
+        signal,
+        send,
+      });
+      if (finalRound.status) status = finalRound.status;
+      if (finalRound.usage) usage = finalRound.usage;
+      if (finalRound.emittedMainText) emittedMainText = true;
+      if (finalRound.collectedParts.length > 0) {
+        contents.push({ role: "model", parts: finalRound.collectedParts });
         rememberChatSession(interactionId, contents);
       }
-    } else if (contents.length > 0) {
-      if (contents.at(-1)?.role === "model") {
-        contents.pop();
-      }
-      if (contents.length > 0) {
-        try {
-          const retryRound = await streamGeminiChatRound({
-            clientCandidates,
-            modelCandidates,
-            config: {
-              ...baseGenerationConfig,
-              thinkingConfig: {
-                includeThoughts: true,
-                thinkingLevel: ThinkingLevel.LOW,
-              },
-              systemInstruction,
-            },
-            contents,
-            signal,
-            send,
-          });
-          emittedMainText ||= retryRound.emittedMainText;
-          if (retryRound.status) status = retryRound.status;
-          if (retryRound.usage) usage = retryRound.usage;
-          if (retryRound.collectedParts.length > 0) {
-            contents.push({ role: "model", parts: retryRound.collectedParts });
-            rememberChatSession(interactionId, contents);
-          }
-        } catch (err) {
-          console.warn("[GeminiRoutes] Low-thinking main-output retry failed:", err);
-        }
-      }
+    } catch (err) {
+      console.warn("[GeminiRoutes] Final main-output synthesis pass failed:", err);
+    }
+
+    if (!emittedMainText && !signal.aborted) {
+      const fallbackText = buildMainOutputFallbackFromTools(executedTools);
+      emittedMainText = true;
+      send({ type: "text", text: fallbackText });
+      contents.push({ role: "model", parts: [{ text: fallbackText }] });
+      rememberChatSession(interactionId, contents);
     }
   }
 
@@ -1764,8 +1813,10 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
     let workflowInput: string | undefined;
     if (durable) {
       const skill = data.usePersonalStyle && authToken ? await convexGetActiveUserSkill(authToken) : null;
-      const userSkill = skill ? { ...data.userSkill, name: skill.name, instructions: skill.instructions,
-        description: skill.description, styleProfile: skill.styleProfile } : data.userSkill;
+      const userSkill = skill ? {
+        ...data.userSkill, name: skill.name, instructions: skill.instructions,
+        description: skill.description, styleProfile: skill.styleProfile
+      } : data.userSkill;
       workflowInput = JSON.stringify({ record, data: { ...data, userSkill }, ownerEmail: userCtx.email });
     }
     const claim = await convexStartEditJob(authToken, {
@@ -1824,8 +1875,10 @@ function streamPersistedEditJob(initial: PersistedJob, read: () => Promise<Persi
         if (!job) { controller.close(); return; }
         if (first) send({ type: "job_started", job });
         if (job.status === "completed" || job.status === "failed" || job.status === "stopped") {
-          send({ type: job.status === "completed" ? "done" : job.status === "failed" ? "error" : "stopped",
-            job, message: job.error });
+          send({
+            type: job.status === "completed" ? "done" : job.status === "failed" ? "error" : "stopped",
+            job, message: job.error
+          });
           controller.close();
         } else {
           if (!first && job.updatedAt !== lastVersion) send({ type: "snapshot", job });
@@ -1892,7 +1945,7 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
       }
     });
     // Keep subsequent snapshots writable after a transient failure.
-    writes = commit.then(() => {}, () => console.warn("[edit-jobs] Could not persist worker update", jobId));
+    writes = commit.then(() => { }, () => console.warn("[edit-jobs] Could not persist worker update", jobId));
     return terminal ? commit : writes;
   };
 
@@ -2041,7 +2094,8 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
     record.usage = loopRes.usage;
     record.status = "completed";
     record.stage = "completed";
-    record.step = "Edit instructions saved";
+    record.step = record.toolCalls.some(call => call.toolName !== "list_available_effects")
+      ? "Edit results saved" : "Replied without editing";
     record.progress = 100;
     record.updatedAt = Date.now();
     await publishTerminal({ type: "done", job: record, usage: loopRes.usage });
@@ -2077,10 +2131,10 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
     record.error = serverTimeout.aborted
       ? "Editing exceeded the one-hour server limit. Please retry with a shorter clip or request."
       : toHumanStyleError(
-          errInfo.message,
-          "Background AI edit ran into a temporary issue. Please retry.",
-          false,
-        );
+        errInfo.message,
+        "Background AI edit ran into a temporary issue. Please retry.",
+        false,
+      );
     record.updatedAt = Date.now();
     await publishTerminal({
       type: "error",
@@ -3062,7 +3116,7 @@ geminiRoutes.post("/files", async (c) => {
             try {
               await bucket.put(key, source.stream(), { httpMetadata: { contentType: mimeType } });
             } catch (error) {
-              await ai.files.delete({ name: remoteInfo.name }).catch(() => {});
+              await ai.files.delete({ name: remoteInfo.name }).catch(() => { });
               throw error;
             }
           }
@@ -3177,10 +3231,12 @@ geminiRoutes.get("/files/content", async (c) => {
     if (bucket) {
       const object = await bucket.get(attachmentStorageKey(getRequestUserContext(c).userId, name));
       if (!object) return jsonError({ status: 404, message: "Uploaded file not found." });
-      return new Response(object.body, { headers: {
-        "Content-Type": object.httpMetadata?.contentType ?? local.mimeType,
-        "Content-Length": String(object.size), "Cache-Control": "no-store",
-      } });
+      return new Response(object.body, {
+        headers: {
+          "Content-Type": object.httpMetadata?.contentType ?? local.mimeType,
+          "Content-Length": String(object.size), "Cache-Control": "no-store",
+        }
+      });
     }
     if (!existsSync(local.filePath)) {
       return jsonError({ status: 404, message: "Uploaded file not found." });

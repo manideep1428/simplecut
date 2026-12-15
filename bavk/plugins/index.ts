@@ -11,6 +11,7 @@ import videoEffectsPlugin from "./video-effects";
 import htmlMotionPlugin from "./html-motion";
 import clipMotionPlugin from "./clip-motion";
 import audioMixPlugin from "./audio-mix";
+import storyAnimationPlugin from "./story-animation";
 
 export const INSTALLED_PLUGINS: AgentPlugin[] = [
   socialVideoPlugin,
@@ -18,4 +19,5 @@ export const INSTALLED_PLUGINS: AgentPlugin[] = [
   htmlMotionPlugin,
   clipMotionPlugin,
   audioMixPlugin,
+  storyAnimationPlugin,
 ];

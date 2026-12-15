@@ -1275,7 +1275,11 @@ function applyBackendToolResult({
 		...toolFallbackPatch({ message, fallbackText, preserveStreamedText, failed }),
 		transform: {
 			backend: "hono",
-			mode: toolName === "video_effects" || result.tool === "video_effects" ? "video_effects" : "hono_direct",
+			mode: toolName === "render_narrated_animation"
+				? "narrated_animation"
+				: toolName === "video_effects" || result.tool === "video_effects"
+					? "video_effects"
+					: "hono_direct",
 			decision: "hono_direct",
 			reasoning: undefined,
 			veoStarted: false,

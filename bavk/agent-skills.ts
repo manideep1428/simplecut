@@ -17,8 +17,7 @@
  * bavk-specific frontmatter behaviour:
  *  - `allowed-tools` (space-separated): while the skill is active, Gemini can only call these tools.
  *  - `metadata.triggers` (comma-separated): keywords that activate the skill before keyword routing.
- *  - Only the SKILL.md body is used. Gemini has no file-read tool here, so files in `scripts/`,
- *    `references/` or `assets/` are never read or executed. Put executable logic in a plugin tool.
+ *  - Selected skills include their checked-in references. Only registered plugin code can run scripts.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -32,6 +31,8 @@ export interface AgentSkill {
   description: string;
   /** Markdown body of SKILL.md (frontmatter removed). */
   instructions: string;
+  references?: Record<string, string>;
+  pluginRules?: string;
   /** Absolute path of the SKILL.md file. */
   location: string;
   source: SkillSource;
@@ -98,6 +99,7 @@ export function loadBundledSkills(
   for (const entry of entries) {
     const skill = parseSkillContent(entry.raw, entry.location, entry.name, source);
     if (skill) {
+      skill.references = entry.references;
       registerSkill(skill);
       loaded.push(skill);
     }
@@ -118,7 +120,15 @@ export function parseSkillFile(location: string, source: SkillSource): AgentSkil
     console.warn(`[AgentSkills] Skipping ${location}: ${err?.message || String(err)}`);
     return null;
   }
-  return parseSkillContent(raw, location, dirName, source);
+  const skill = parseSkillContent(raw, location, dirName, source);
+  const refs = join(dirname(location), "references");
+  if (skill && existsSync(refs)) {
+    skill.references = Object.fromEntries(readdirSync(refs, { withFileTypes: true })
+      .filter(f => f.isFile() && /^[\w.-]+\.md$/i.test(f.name))
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(f => [f.name, readFileSync(join(refs, f.name), "utf8")]));
+  }
+  return skill;
 }
 
 export function parseSkillContent(
@@ -190,7 +200,14 @@ ${entries}
 
 /** Tier 2 of progressive disclosure: the full instructions, wrapped so the model can tell them apart. */
 export function renderSkillContent(skill: AgentSkill): string {
-  return `<skill_content name="${escapeXml(skill.name)}">\n${skill.instructions}\n</skill_content>`;
+  return [
+    `<skill_content name="${escapeXml(skill.name)}">`,
+    ...(skill.pluginRules ? [`<plugin_rules>\n${skill.pluginRules}\n</plugin_rules>`] : []),
+    skill.instructions,
+    ...Object.entries(skill.references ?? {}).map(([name, body]) =>
+      `<reference path="references/${escapeXml(name)}">\n${body}\n</reference>`),
+    "</skill_content>",
+  ].join("\n");
 }
 
 function splitFrontmatter(raw: string): { yaml: string; body: string } | null {

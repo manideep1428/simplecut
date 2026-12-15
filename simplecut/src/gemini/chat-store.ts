@@ -24,7 +24,7 @@ import type { OpenverseSoundEffect } from "@/sound-effects/types";
 
 export interface GeminiTransformResult {
 	backend: "hono" | "colab" | "veo" | "gemini";
-	mode: "hono_direct" | "video_effects" | "colab_faceswap" | "veo_generate" | "caption" | "create_music" | "remove_audio" | "sound_effects";
+	mode: "hono_direct" | "narrated_animation" | "video_effects" | "colab_faceswap" | "veo_generate" | "caption" | "create_music" | "remove_audio" | "sound_effects";
 	decision?: "veo" | "hono_direct" | "colab_faceswap" | "caption" | "create_music" | "remove_audio" | "sound_effects";
 	reasoning?: string;
 	pyStarted: boolean;

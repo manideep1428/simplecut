@@ -20,7 +20,14 @@ function readSkills(dir: string) {
   return subdirectories(dir).flatMap(name => {
     const path = dir + "/" + name + "/SKILL.md";
     if (!existsSync(join(root, path))) return [];
-    return [{ name, location: "bundle://" + path, raw: readAsset(path) }];
+    const refs = dir + "/" + name + "/references";
+    const references = existsSync(join(root, refs)) ? Object.fromEntries(
+      readdirSync(join(root, refs), { withFileTypes: true })
+        .filter(f => f.isFile() && /^[\w.-]+\.md$/i.test(f.name))
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map(f => [f.name, readAsset(refs + "/" + f.name)])
+    ) : undefined;
+    return [{ name, location: "bundle://" + path, raw: readAsset(path), references }];
   });
 }
 
@@ -31,6 +38,7 @@ const pluginSkills = Object.fromEntries(subdirectories("plugins").flatMap(plugin
 }));
 
 const textAssets = {
+  "story-animation/render.py": readAsset("plugins/story-animation/skills/narrated-animation/scripts/render.py"),
   "html-motion/templates/paris.html": readAsset("plugins/html-motion/templates/paris.html"),
   "html-motion/templates/brush-underline.html": readAsset("plugins/html-motion/templates/brush-underline.html"),
   "html-motion/render.py": readAsset("plugins/html-motion/render.py"),
@@ -46,6 +54,7 @@ const output = [
   "  name: string;",
   "  location: string;",
   "  raw: string;",
+  "  references?: Record<string, string>;",
   "}",
   "",
   `export const BUNDLED_PROJECT_SKILLS: BundledSkillSource[] = ${JSON.stringify(projectSkills, null, 2)};`,

@@ -45,6 +45,9 @@ import {
 } from "./openverse-routes";
 
 export interface WorkflowContext {
+  /** Only the current step's registered skills are made available to the plugin. */
+  skills?: AgentSkill[];
+  decide?: (request: { task: string; schema: Record<string, unknown>; preview?: Uint8Array }) => Promise<unknown>;
   timeline?: import("./plugins/timeline").EditTimeline;
   targetVideoPath?: string;
   targetAudioPath?: string;
@@ -72,7 +75,7 @@ export interface ToolParameterSchema {
 export interface AgentTool<TArgs = any, TResult = any> {
   name: string;
   description: string;
-  requiresMedia?: "video" | "audio-or-video";
+  requiresMedia?: "video" | "audio" | "audio-or-video";
   parameters: {
     type: "OBJECT" | "object";
     properties: Record<string, ToolParameterSchema>;

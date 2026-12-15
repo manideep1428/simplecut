@@ -286,6 +286,37 @@ describe("persistent server background edit jobs", () => {
 });
 
 describe("E2B 24h session limit, 1h idle reuse & resilient video retries", () => {
+  it("uses the managed TLS gateway, preserves custom domains and stops on a nested hostname error", async () => {
+    const names = ["E2B_API_KEY", "E2B_DISABLED", "E2B_DOMAIN", "E2B_API_URL", "E2B_SANDBOX_URL"];
+    const previous = names.map(name => [name, process.env[name]] as const);
+    const endpoints: unknown[] = [];
+    const create = spyOn(Sandbox, "create").mockImplementation(async (...args: unknown[]) => {
+      const opts = args[1] as { domain?: string; sandboxUrl?: string };
+      endpoints.push([opts.domain, opts.sandboxUrl]);
+      throw new TypeError("fetch failed", { cause: { code: "ERR_TLS_CERT_ALTNAME_INVALID" } });
+    });
+    try {
+      for (const name of names) delete process.env[name];
+      process.env.E2B_API_KEY = "test-gateway-config";
+      for (const domain of ["", "example.test"]) {
+        process.env.E2B_DOMAIN = domain;
+        const result = await runMediaTaskInE2B({
+          inputs: [], commands: ["true"], outputRemotePath: "/workspace/out/atlas.png",
+          outputLocalPath: join(tmpdir(), "unused-gateway.png"),
+        });
+        expect(result.success).toBe(false);
+        expect(result.error).toContain("certificate verification failed");
+      }
+      expect(endpoints).toEqual([[undefined, "https://sandbox.e2b.app"], ["example.test", undefined]]);
+    } finally {
+      create.mockRestore();
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
   it("closes a sandbox on certificate failure without provisioning replacements", async () => {
     const key = process.env.E2B_API_KEY;
     const disabled = process.env.E2B_DISABLED;
@@ -617,6 +648,7 @@ Body text`;
       "clip-motion",
       "html-motion",
       "social-video",
+      "story-animation",
       "video-effects",
     ]);
   });
@@ -813,11 +845,17 @@ Body text`;
       const timeout = new AbortController();
       const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
       const statuses: string[] = [];
+      let round = 0;
       const model = {
         models: {
           async *generateContentStream() {
             await ready;
-            yield { text: "Finished." };
+            const part = [
+              { functionCall: { name: "plan_edit", args: { steps: [{ tool: "open_studio_editor", skills: [] }] } } },
+              { functionCall: { name: "open_studio_editor", args: {} } },
+              { text: "Prepared the Studio view." },
+            ][round++];
+            yield { candidates: [{ content: { parts: [part] } }] };
             if (scenario === "timeout") timeout.abort();
           },
         },
