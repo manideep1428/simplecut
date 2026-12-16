@@ -36,6 +36,28 @@ function postAudio(body: Uint8Array, headers: Record<string, string> = {}) {
 }
 
 describe("Gemini uploads on Cloudflare", () => {
+  it("serves saved edit ranges via the local origin only for their owner", async () => {
+    const provider = new storage.BunnyStorageProvider({
+      storageZone: "fixture", accessKey: "test", cdnUrl: "https://example.invalid",
+    });
+    using source = spyOn(storage, "getStorageProvider").mockReturnValue(provider);
+    using identity = spyOn(auth, "getRequestUserContext").mockReturnValue({ userId: "other" });
+    using read = spyOn(provider, "getObjectResponse").mockImplementation(async () => new Response("abc", {
+      status: 206, headers: { "Content-Type": "video/mp4", "Content-Range": "bytes 0-2/6" },
+    }));
+    const api = new Hono().route("/api", mediaAndCaptionRoutes);
+    const key = "users/owner/projects/proj/edits/neon_1234-ab/animation.mp4";
+    const play = () => api.request("/api/media/cdn/" + key, { headers: { Range: "bytes=0-2" } });
+    expect((await play()).status).toBe(404);
+    expect(read).not.toHaveBeenCalled();
+    identity.mockReturnValue({ userId: "owner" });
+    const response = await play();
+    expect(read).toHaveBeenCalledWith(key, "bytes=0-2");
+    expect(response.status).toBe(206);
+    expect(response.headers.get("Content-Range")).toBe("bytes 0-2/6");
+    expect(await response.text()).toBe("abc");
+  });
+
   it("restores the right MP3 for tools, saves output and plays it on a separate authorized request", async () => {
     const name = "files/voice";
     const objects = new Map<string, Uint8Array>([["_attachments/owner/" + name, audio]]);

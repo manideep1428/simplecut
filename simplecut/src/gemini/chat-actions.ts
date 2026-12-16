@@ -238,6 +238,9 @@ export function syncEditJobToChatAndTimeline({
 	const modelId = existingModel?.id ?? job.modelMessageId;
 
 	const parsedUsage = parseEditJobUsage(job);
+	const toolLabels = parseEditJobToolCalls(job).flatMap(({ result }) =>
+		typeof result.toolLabel === "string" && result.success ? [result.toolLabel] : [],
+	);
 	const isTerminal =
 		job.status === "completed" ||
 		job.status === "failed" ||
@@ -319,6 +322,7 @@ export function syncEditJobToChatAndTimeline({
 		return {
 			...message,
 			editJobId: job.jobId,
+			toolLabels,
 			...(typeof job.thoughts === "string" ? { thoughts: job.thoughts } : {}),
 			...(textSync.shouldUpdate ? { text: textSync.nextText } : {}),
 			...(computedThoughtSeconds !== undefined
@@ -1969,10 +1973,10 @@ async function runTurn({
 		editJobId: jobId,
 		status: "streaming",
 		liveProgress: {
-			step: "Connecting live to AI editor...",
+			step: "Reading your request",
 			current: 4,
 			total: 100,
-			updates: ["Connecting live to AI editor..."],
+			updates: ["Reading your request"],
 		},
 	}));
 
@@ -2000,6 +2004,9 @@ async function runTurn({
 		const historyTurns = buildCompactHistoryTurns(priorMessages);
 		const startedAt = Date.now();
 		const syncLiveEdit = createLiveEditJobSync();
+		// Tool cards may supply temporary text. Append only server deltas to
+		// the server prefix so the final reply never inherits that fallback.
+		let reply = "";
 
 		const appendLiveStep = (
 			prev: string[] | undefined,
@@ -2048,6 +2055,10 @@ async function runTurn({
 				if (controller.signal.aborted) return;
 				syncLiveEdit(event);
 				switch (event.type) {
+					case "job_started":
+					case "snapshot":
+						reply = event.job.text ?? "";
+						break;
 					case "stage":
 						update((message) => ({
 							...message,
@@ -2076,10 +2087,11 @@ async function runTurn({
 						}));
 						break;
 					case "text":
+						reply += event.text;
 						update((message) => ({
 							...message,
 							status: "streaming",
-							text: message.text + event.text,
+							text: reply,
 							thoughtSeconds:
 								message.thoughtSeconds ??
 								(message.thoughts.trim()
@@ -2092,6 +2104,9 @@ async function runTurn({
 							...message,
 							status: "streaming",
 							processingSteps: message.processingSteps + 1,
+							thoughtSeconds: message.thoughtSeconds ?? (message.thoughts.trim()
+								? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
+								: undefined),
 						}));
 						break;
 					case "progress": {

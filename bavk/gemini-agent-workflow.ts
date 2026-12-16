@@ -47,7 +47,7 @@ import {
 export interface WorkflowContext {
   /** Only the current step's registered skills are made available to the plugin. */
   skills?: AgentSkill[];
-  decide?: (request: { task: string; schema: Record<string, unknown>; preview?: Uint8Array }) => Promise<unknown>;
+  decide?: import("./gemini-decision").Decide;
   timeline?: import("./plugins/timeline").EditTimeline;
   targetVideoPath?: string;
   targetAudioPath?: string;
@@ -1982,7 +1982,7 @@ function activateSkillDeclaration(skillNames: string[]): FunctionDeclaration {
   return {
     name: SKILL_ACTIVATION_TOOL_NAME,
     description:
-      "Loads the full instructions of a skill listed in <available_skills>. Call it before any other tool when the request matches a skill's description.",
+      "Inspect one skill if its description is insufficient to choose an action. When plan_edit is available it loads the chosen skills automatically.",
     parameters: {
       type: Type.OBJECT,
       properties: {

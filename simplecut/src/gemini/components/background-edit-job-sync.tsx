@@ -14,6 +14,7 @@ import {
 } from "@/gemini/chat-store";
 import {
 	isBackgroundEditJobActive,
+	supersededReplyIds,
 	toHumanEditJobError,
 	type BackgroundEditJobRecord,
 } from "@/gemini/edit-jobs";
@@ -136,42 +137,43 @@ export function BackgroundEditJobSync() {
 			return;
 		}
 
-		const serializedMessages = serializeMessagesForPersistence(chatMessages);
-		const remoteClearedAt = remoteProjectChat?.clearedAt ?? 0;
-		const hasContentToSave = serializedMessages.length > 0;
-		const hasNewerClearToSave =
-			remoteProjectChat !== null &&
-			serializedMessages.length === 0 &&
-			clearedAt > remoteClearedAt;
-
-		if (!hasContentToSave && !hasNewerClearToSave) return;
-		if (chatUpdatedAt <= 0 && !hasContentToSave) return;
-
-		const sig = buildConversationSyncSignature({
-			clearedAt,
-			previousInteractionId,
-			usage: chatUsage,
-			messages: serializedMessages,
-		});
-		if (lastSavedChatSigRef.current.get(currentChatProjectId) === sig) {
-			return;
-		}
-
 		const hasStreamingMsg = chatMessages.some(
 			(m) => m.role === "model" && (m.status === "pending" || m.status === "streaming"),
 		);
 		const delayMs = hasStreamingMsg ? 700 : 180;
 		const targetProjectId = currentChatProjectId;
-		const payload = {
-			projectId: targetProjectId,
-			messagesJson: JSON.stringify(serializedMessages),
-			previousInteractionId,
-			usageJson: chatUsage ? JSON.stringify(chatUsage) : null,
-			clearedAt,
-			updatedAt: chatUpdatedAt || Date.now(),
-		};
-
+		// Build the full persistence payload only when a save is due.
 		const timer = setTimeout(() => {
+			const serializedMessages = serializeMessagesForPersistence(chatMessages);
+			const remoteClearedAt = remoteProjectChat?.clearedAt ?? 0;
+			const hasContentToSave = serializedMessages.length > 0;
+			const hasNewerClearToSave =
+				remoteProjectChat !== null &&
+				serializedMessages.length === 0 &&
+				clearedAt > remoteClearedAt;
+
+			if (!hasContentToSave && !hasNewerClearToSave) return;
+			if (chatUpdatedAt <= 0 && !hasContentToSave) return;
+
+			const sig = buildConversationSyncSignature({
+				clearedAt,
+				previousInteractionId,
+				usage: chatUsage,
+				messages: serializedMessages,
+			});
+			if (lastSavedChatSigRef.current.get(currentChatProjectId) === sig) {
+				return;
+			}
+
+			const payload = {
+				projectId: targetProjectId,
+				messagesJson: JSON.stringify(serializedMessages),
+				previousInteractionId,
+				usageJson: chatUsage ? JSON.stringify(chatUsage) : null,
+				clearedAt,
+				updatedAt: chatUpdatedAt || Date.now(),
+			};
+
 			void saveProjectChat(payload)
 				.then((result) => {
 					if (result?.saved) {
@@ -210,14 +212,21 @@ export function BackgroundEditJobSync() {
 			remoteProjectChat?.clearedAt ?? 0,
 		);
 
+		const superseded = supersededReplyIds(projectJobs);
 		const syncIntoCurrentProject = () => {
 			let activeFoundJobId: string | null = null;
+			const store = useGeminiChatStore.getState();
+			if (store.projectId !== currentChatProjectId) return false;
+			if (store.messages.some((m) => m.role === "model" && superseded.has(m.id))) {
+				store.removeMessages([...superseded]);
+			}
 			const editor = EditorCore.getInstance();
 			const editorReady = editor.project.getActiveOrNull()?.metadata.id === currentChatProjectId
 				&& !editor.project.getIsLoading() && Boolean(editor.scenes.getActiveSceneOrNull());
 
 			for (const rawJob of projectJobs) {
 				const job = rawJob as unknown as BackgroundEditJobRecord;
+				if (superseded.has(job.modelMessageId)) continue;
 				const isActive = isBackgroundEditJobActive(job);
 				if (isActive) {
 					activeFoundJobId = job.jobId;

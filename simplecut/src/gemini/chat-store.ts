@@ -124,6 +124,8 @@ export interface GeminiModelMessage {
 	thoughtSeconds?: number;
 	/** Video segments loaded by agentic video understanding. */
 	processingSteps: number;
+	/** Display labels of tools with confirmed results, in execution order. */
+	toolLabels?: string[];
 	status: GeminiModelMessageStatus;
 	error?: string;
 	/** Shown under a finished reply, such as hitting the output limit. */
@@ -211,6 +213,7 @@ function sanitizeMessageForPersistence(
 			? { thoughtSeconds: message.thoughtSeconds }
 			: {}),
 		processingSteps: message.processingSteps,
+		...(message.toolLabels?.length ? { toolLabels: message.toolLabels } : {}),
 		status: message.status,
 		...(message.error ? { error: message.error } : {}),
 		...(message.notice ? { notice: message.notice } : {}),
@@ -286,6 +289,9 @@ export function normalizeHydratedMessages(
 					: {}),
 				text: typeof candidate.text === "string" ? candidate.text : "",
 				thoughts: typeof candidate.thoughts === "string" ? candidate.thoughts : "",
+				...(Array.isArray(candidate.toolLabels)
+					? { toolLabels: candidate.toolLabels.filter((name) => typeof name === "string") }
+					: {}),
 				...(typeof candidate.thoughtSeconds === "number"
 					? { thoughtSeconds: candidate.thoughtSeconds }
 					: {}),

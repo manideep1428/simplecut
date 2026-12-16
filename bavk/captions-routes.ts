@@ -19,6 +19,7 @@ import {
   initDirectUpload,
 } from "./media-jobs";
 import {
+  BunnyStorageProvider,
   getStorageProvider,
   LocalStorageProvider,
   sanitizeStorageSegment,
@@ -33,7 +34,7 @@ import {
   scheduleBackgroundTask,
   writeFileData,
 } from "./runtime-io";
-import { getWorkerObjectStore } from "./storage/worker-uploads";
+import { createBunnyObjectStore, getWorkerObjectStore } from "./storage/worker-uploads";
 
 export const mediaAndCaptionRoutes = new Hono();
 
@@ -337,8 +338,11 @@ mediaAndCaptionRoutes.delete("/media/project/:projectId", async (c) => {
 mediaAndCaptionRoutes.get("/media/cdn/*", async (c) => {
   const storage = getStorageProvider();
   const key = c.req.path.replace(/^\/api\/media\/cdn\//, "");
-  const bucket = getWorkerObjectStore();
   const edit = /^users\/[a-zA-Z0-9_-]+\/projects\/[a-zA-Z0-9_-]+\/edits\/neon_[a-f0-9-]+\/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(key);
+  // Also support authenticated origin playback on the local Hono server
+  // when the browser cannot reach the public CDN. Never proxy arbitrary URLs.
+  const bucket = getWorkerObjectStore() ??
+    (edit && storage instanceof BunnyStorageProvider ? createBunnyObjectStore(storage) : null);
   if (bucket && !(storage instanceof LocalStorageProvider) && !edit) {
     return c.json({ error: "Object not found." }, 404);
   }

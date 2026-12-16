@@ -1,6 +1,7 @@
 "use client";
 
 import { useMediaSource } from "@/lib/use-media-source";
+import { savedVideoSource } from "@/gemini/chat-turn";
 import { resolveMediaSource } from "@/lib/bavk-client";
 import { bavkApiUrl, toClientBackendUrl } from "@/lib/env-config";
 import { useState } from "react";
@@ -43,11 +44,15 @@ export function GeminiTransformCard({
 }: {
 	transform: GeminiTransformResult;
 }) {
-	const audioSrc = useMediaSource(transform.audioUrl);
-	const videoSrc = useMediaSource(transform.videoUrl);
+	const { src: audioSrc } = useMediaSource(transform.audioUrl);
+	const [attempt, setAttempt] = useState(0);
+	const backup = transform.videoUrl && savedVideoSource(transform.videoUrl);
+	const videoUrl = attempt && backup ? backup : transform.videoUrl;
+	const { src: videoSrc, failed: loadFailed } = useMediaSource(videoUrl, attempt);
+	const downloadUrl = attempt && backup && !loadFailed ? backup : transform.downloadUrl;
 
 	async function download(event: React.MouseEvent<HTMLAnchorElement>) {
-		const url = transform.downloadUrl;
+		const url = downloadUrl;
 		if (!url || !bavkApiUrl(url)) return;
 		event.preventDefault();
 		const link = document.createElement("a");
@@ -486,26 +491,33 @@ export function GeminiTransformCard({
 							<span className="font-mono text-[10px] text-muted-foreground">Stream Copy</span>
 						</div>
 					)}
-					{playbackError ? (
-						<div className="p-3 text-xs text-muted-foreground">{playbackError}</div>
+					{playbackError || loadFailed ? (
+						<div className="flex items-center gap-3 bg-card p-3 text-xs text-muted-foreground">
+							<span role="status">{playbackError ?? "Could not load the saved video."}</span>
+							<Button type="button" size="sm" variant="outline" onClick={() => {
+								setPlaybackError(null);
+								setAttempt(n => n + 1);
+							}}>Retry preview</Button>
+						</div>
+					) : !videoSrc ? (
+						<div role="status" className="p-3 text-xs text-zinc-300">Loading saved video…</div>
 					) : (
 						<video
-							key={transform.videoUrl}
+							key={attempt}
 							controls
 							playsInline
 							preload="metadata"
 							src={videoSrc}
-							onError={() =>
-								setPlaybackError(
-									"Video stream could not be decoded in this browser. Use Download Media or retry.",
-								)
-							}
+							onError={() => {
+								if (!attempt && backup) setAttempt(1);
+								else setPlaybackError("This preview could not play. Your video is still saved.");
+							}}
 							className="max-h-56 w-full object-contain"
 						/>
 					)}
 					<div className="flex justify-end border-t border-border bg-card p-2">
 						<Button type="button" size="sm" variant="secondary" disabled={addingVideoLayer}
-							onClick={() => { if (transform.videoUrl) void addVideoLayer(transform.videoUrl); }}>
+							onClick={() => { if (videoUrl) void addVideoLayer(videoUrl); }}>
 							{addingVideoLayer ? "Importing video" : isAnimation ? "Add animation to timeline" : "Add as video layer"}
 						</Button>
 					</div>
@@ -551,7 +563,7 @@ export function GeminiTransformCard({
 						className="h-7 text-xs"
 						render={
 							<a
-								href={transform.downloadUrl}
+								href={downloadUrl}
 								onClick={download}
 								target="_blank"
 								rel="noreferrer"

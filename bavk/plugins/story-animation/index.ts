@@ -2,6 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { DecisionError } from "../../gemini-decision";
 import { definePlugin } from "../../agent-plugins";
 import { BUNDLED_PLUGIN_SKILLS, BUNDLED_TEXT_ASSETS } from "../../bundled-assets";
 import type { AgentTool } from "../../gemini-agent-workflow";
@@ -16,14 +17,35 @@ const scene = z.object({
 }).strict();
 const scenes = z.array(scene).min(1).max(48);
 const draft = z.object({ scenes }).strict();
-const review = z.object({
-  approved: z.boolean(), feedback: z.string().min(1).max(500),
-  replacement: z.array(scene).max(48),
-}).strict();
+const visual = scene.omit({ start: true });
+const inspection = z.object({
+  duration: z.number().positive(),
+  pauses: z.array(z.number().nonnegative()).max(1000),
+});
 
-function schemaFor(model: z.ZodType) {
-  const { $schema, ...schema } = z.toJSONSchema(model, { target: "draft-7" });
-  return schema;
+// Aim for five seconds per beat. Bounded offsets keep even a long stretch
+// without pauses in range, and prevent drift from accumulating across cuts.
+export function speechWindows(seconds: number, pauses: number[]) {
+  if (!Number.isFinite(seconds) || seconds < 1 || seconds > 180) throw new Error("Unsupported narration duration.");
+  const count = Math.max(1, Math.round(seconds / 5));
+  const spacing = seconds / count;
+  const radius = Math.min(1.6, (spacing - 2) / 2);
+  const starts = Array.from({ length: count }, (_, i) => {
+    if (!i) return 0;
+    const center = spacing * i;
+    const nearby = pauses.filter(p => Math.abs(p - center) <= radius);
+    const cut = nearby.sort((a, b) => Math.abs(a - center) - Math.abs(b - center))[0] ?? center;
+    return Math.round(cut * 1000) / 1000;
+  });
+  return starts.map((start, i) => ({ start, end: starts[i + 1] ?? seconds }));
+}
+
+function reviewSchema(count: number) {
+  return z.object({
+    approved: z.boolean(), feedback: z.string().trim().min(1).max(500),
+    changes: z.array(visual.extend({ number: z.number().int().min(1).max(count) })).max(count),
+  }).strict().refine(({ approved, changes }) =>
+    approved === (changes.length === 0) && new Set(changes.map(c => c.number)).size === changes.length);
 }
 
 export function validateStoryboard(input: unknown, duration: number) {
@@ -62,9 +84,10 @@ const tool: AgentTool<{ brief: string }> = {
     const localPath = join(ctx.videoDir, videoFilename);
     const progress = (step: string, current: number) => {
       ctx.abortSignal?.throwIfAborted();
-      ctx.onProgress?.({ step, current, total: 6 });
+      ctx.onProgress?.({ step, current, total: 8 });
     };
     let verified: { duration: number; scenes: number; bytes: number } | undefined;
+    let decisionFailure: DecisionError | undefined;
     let stage = "inspecting the recording";
     progress("Checking the narration", 1);
     // envd versions before 0.5.7 cannot stage a ReadStream. Keep this small
@@ -88,57 +111,92 @@ const tool: AgentTool<{ brief: string }> = {
           if (response.exitCode !== 0) throw new Error("Animation " + action + " failed.");
           return response.stdout.trim();
         }
-        const seconds = Number(await run("inspect"));
-        if (!Number.isFinite(seconds) || seconds < 1 || seconds > 180) {
-          stage = "checking duration. Use a recording between 1 and 180 seconds";
-          throw new Error("Unsupported narration duration.");
-        }
-        const info = "Duration " + seconds + " seconds. Creative direction " + JSON.stringify(brief);
-        stage = "timing the storyboard";
-        progress("Matching scenes to " + seconds.toFixed(1) + " seconds of speech", 2);
-        const makePlan = async (correction = "") => validateStoryboard(await decide({
-          task: info + ". Listen to the attached audio. Write the complete illustrated storyboard. " + correction,
-          schema: schemaFor(draft),
-        }), seconds);
-        let plan;
         try {
-          plan = await makePlan();
+          const { duration: seconds, pauses } = inspection.parse(JSON.parse(await run("inspect")));
+          if (seconds < 1 || seconds > 180) {
+            stage = "checking duration. Use a recording between 1 and 180 seconds";
+            throw new Error("Unsupported narration duration.");
+          }
+
+          const windows = speechWindows(seconds, pauses);
+          const count = windows.length;
+          stage = "transcribing the recording";
+          progress("Transcribing " + count + " timed sections of speech", 2);
+          const { lines } = await decide({
+            stage: "transcript",
+            task: "Transcribe the attached recording in its original language. Return lines, an array of exactly " +
+              count + " strings, one per time range in order. Use an empty string for silence. No labels or timestamps in the strings. " +
+              "The following ranges are in seconds. " + JSON.stringify(windows),
+            schema: z.object({
+              lines: z.array(z.string().trim().max(800)).length(count).refine(items => items.some(Boolean)),
+            }).strict(),
+          });
+          const transcript = windows.map((window, i) => ({ ...window, text: lines[i] }));
+          await files.write(remote + "transcript.json", JSON.stringify(transcript));
+
+          stage = "timing the storyboard";
+          progress("Matching illustrations to " + seconds.toFixed(1) + " seconds of speech", 3);
+          const info = "Creative direction and timed transcript (seconds) " + JSON.stringify({ brief, transcript });
+          const limits = " Use titles of 1–36 characters and captions of at most 72 characters. Use the speaker's language.";
+          const design = await decide({
+            stage: "storyboard",
+            task: info + ". Create exactly " + count + " illustrated scenes, one for each transcript entry in order. " +
+              "Only supply visuals. The server assigns the times." + limits,
+            schema: z.object({ scenes: z.array(visual).length(count) }).strict(),
+          });
+          let plan = validateStoryboard({
+            scenes: design.scenes.map((item, i) => ({ ...item, start: windows[i]!.start })),
+          }, seconds);
+
+          stage = "reviewing scene previews";
+          for (let pass = 0; pass < 3; pass++) {
+            progress(pass ? "Checking revised scenes" : "Reviewing the illustrated storyboard", 4 + pass);
+            await files.write(remote + "story.json", JSON.stringify(plan));
+            await run("preview");
+            const preview = await files.read("/workspace/out/preview.png", { format: "bytes" });
+            if (preview.length < 100 || preview.length > 4_000_000 || Buffer.from(preview.subarray(1, 4)).toString() !== "PNG") {
+              throw new Error("Invalid scene preview.");
+            }
+            const verdict = await decide({
+              stage: "review",
+              task: info + ". Inspect the contact sheet in reading order against the transcript and plan. " +
+                "Approve with empty changes if ready. Otherwise return only the corrected visuals in changes, " +
+                "each with a unique scene number (1 to " + count + "). Give brief feedback up to 500 characters." +
+                limits + " Current plan " + JSON.stringify(plan),
+              schema: reviewSchema(count), preview,
+            });
+            if (verdict.approved) break;
+            if (pass === 2) throw new DecisionError("The storyboard still failed visual review after two revisions.");
+            for (const { number, ...item } of verdict.changes) {
+              const index = number - 1;
+              plan.scenes[index] = { ...item, start: plan.scenes[index]!.start };
+            }
+            plan = validateStoryboard(plan, seconds);
+          }
+          stage = "rendering the video";
+          progress("Rendering the approved storyboard with the original voice", 7);
+          await run("render");
+          stage = "checking the rendered picture and audio";
+          progress("Verifying the video, audio and timing", 8);
+          const report = z.object({
+            duration: z.number().positive(), video: z.literal("h264"), audio: z.literal("aac"),
+            width: z.literal(1280), height: z.literal(720), bytes: z.number().int().positive().max(32 * 1024 * 1024),
+          }).parse(JSON.parse(await run("verify")));
+          if (Math.abs(report.duration - seconds) > 0.2) throw new Error("Narration timing mismatch.");
+          verified = { duration: report.duration, scenes: plan.scenes.length, bytes: report.bytes };
+          stage = "retrieving the finished video";
         } catch (error) {
           ctx.abortSignal?.throwIfAborted();
-          if (!(error instanceof z.ZodError) && !(error instanceof Error && /^(Scene |Start the first)/.test(error.message))) throw error;
-          plan = await makePlan("Correct the sequence and cover the exact duration. " + error.message.slice(0, 300));
+          if (error instanceof DecisionError) decisionFailure = error;
+          const reason = error instanceof z.ZodError ? "invalid_" + error.issues[0]?.code :
+            error instanceof DecisionError ? error.message :
+            error instanceof SyntaxError ? "invalid_renderer_json" : "renderer_error";
+          console.warn("[NarratedAnimation]", { recordId: ctx.recordId, stage, reason });
+          throw error;
         }
-        stage = "reviewing scene previews";
-        for (let pass = 0; pass < 2; pass++) {
-          progress(pass ? "Checking revised scenes" : "Reviewing the illustrated storyboard", 3 + pass);
-          await files.write(remote + "story.json", JSON.stringify(plan));
-          await run("preview");
-          const preview = await files.read("/workspace/out/preview.png", { format: "bytes" });
-          if (preview.length < 100 || preview.length > 4_000_000 || Buffer.from(preview.subarray(1, 4)).toString() !== "PNG") {
-            throw new Error("Invalid scene preview.");
-          }
-          const verdict = review.parse(await decide({
-            task: info + ". Inspect this contact sheet against the narration and storyboard. Return approved=true and an empty replacement only if ready. Otherwise give feedback and all corrected scenes. " + JSON.stringify(plan),
-            schema: schemaFor(review), preview,
-          }));
-          if (verdict.approved && !verdict.replacement.length) break;
-          if (pass) throw new Error("Revised storyboard did not pass review.");
-          plan = validateStoryboard({ scenes: verdict.replacement }, seconds);
-        }
-        stage = "rendering the video";
-        progress("Rendering the approved storyboard with the original voice", 5);
-        await run("render");
-        stage = "checking the rendered picture and audio";
-        progress("Verifying the video, audio and timing", 6);
-        const report = z.object({
-          duration: z.number().positive(), video: z.literal("h264"), audio: z.literal("aac"),
-          width: z.literal(1280), height: z.literal(720), bytes: z.number().int().positive().max(32 * 1024 * 1024),
-        }).parse(JSON.parse(await run("verify")));
-        if (Math.abs(report.duration - seconds) > 0.2) throw new Error("Narration timing mismatch.");
-        verified = { duration: report.duration, scenes: plan.scenes.length, bytes: report.bytes };
-        stage = "retrieving the finished video";
       },
     });
+    if (decisionFailure) throw decisionFailure;
     if (result.errorCode === "missing_api_key") throw new Error("The animation service is not configured on this server.");
     if (!result.success && /certificate/i.test(result.error ?? "")) {
       throw new Error("Animation stopped because the rendering service certificate could not be verified.");

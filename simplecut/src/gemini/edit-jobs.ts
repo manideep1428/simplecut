@@ -40,6 +40,53 @@ export interface BackgroundEditToolCallRecord {
 	result: Record<string, unknown>;
 }
 
+/** Deliver the first fragment synchronously. Coalesce bursts before Zustand
+ * serializes the project. Control events always see the complete prefix. */
+export function batchLiveText(
+	deliver: (event: LiveEditJobStreamEvent) => void,
+	signal: AbortSignal,
+) {
+	type Delta = Extract<LiveEditJobStreamEvent, { type: "text" | "thought" }>;
+	let pending: Delta | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let channel: Delta["type"] | undefined;
+	let nextFrame = 0;
+
+	function flush() {
+		clearTimeout(timer);
+		timer = undefined;
+		const event = pending;
+		pending = undefined;
+		if (event && !signal.aborted) {
+			nextFrame = performance.now() + 32;
+			deliver(event);
+		}
+	}
+
+	function push(event: LiveEditJobStreamEvent) {
+		if (signal.aborted) return;
+		if (event.type !== "text" && event.type !== "thought") {
+			flush();
+			channel = undefined;
+			deliver(event);
+			return;
+		}
+		if (!event.text) return;
+		const now = performance.now();
+		if (channel !== event.type || (!pending && now >= nextFrame)) {
+			flush();
+			channel = event.type;
+			nextFrame = now + 32;
+			deliver(event);
+			return;
+		}
+		if (pending) pending.text += event.text;
+		else pending = { ...event };
+		timer ??= setTimeout(flush, Math.max(0, nextFrame - now));
+	}
+	return { push, flush };
+}
+
 export interface BackgroundEditJobRecord {
 	jobId: string;
 	ownerId: string;
@@ -72,6 +119,25 @@ export function isBackgroundEditJobActive(
 	job: Pick<BackgroundEditJobRecord, "status"> | null | undefined,
 ): boolean {
 	return job?.status === "queued" || job?.status === "running";
+}
+
+// Retry keeps the user's message and allocates a fresh reply and job.
+// Convex still returns the failed attempt alongside the replacement.
+export function supersededReplyIds(
+	jobs: readonly Pick<BackgroundEditJobRecord,
+		"userMessageId" | "modelMessageId" | "status" | "createdAt" | "toolCalls" | "toolCallsJson"
+	>[],
+) {
+	const latest = new Map<string, number>();
+	for (const job of jobs) {
+		latest.set(job.userMessageId, Math.max(job.createdAt, latest.get(job.userMessageId) ?? 0));
+	}
+	return new Set(jobs.filter((job) =>
+		(job.status === "failed" || job.status === "stopped") &&
+		job.createdAt < latest.get(job.userMessageId)! &&
+		// Partial edits still need normal timeline reconciliation.
+		parseEditJobToolCalls(job).length === 0
+	).map((job) => job.modelMessageId));
 }
 
 export function parseEditJobToolCalls(
@@ -239,6 +305,7 @@ export async function startAndStreamBackgroundEditJob({
 	let jobStarted = false;
 	let streamedToTerminal = false;
 	let latestJob: BackgroundEditJobRecord | undefined;
+	const deltas = batchLiveText(onEvent, signal);
 
 	try {
 		await readEventStream({
@@ -257,7 +324,7 @@ export async function startAndStreamBackgroundEditJob({
 					streamedToTerminal = true;
 					if ("job" in event && event.job) latestJob = event.job;
 				}
-				onEvent(event);
+				deltas.push(event);
 			},
 		});
 	} catch (streamErr) {
@@ -265,6 +332,8 @@ export async function startAndStreamBackgroundEditJob({
 		if (!jobStarted || signal.aborted) {
 			throw streamErr;
 		}
+	} finally {
+		deltas.flush();
 	}
 
 	return { jobStarted, streamedToTerminal, job: latestJob };

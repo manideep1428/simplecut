@@ -8,6 +8,7 @@ import {
 	CursorMagicSelection02Icon,
 	GoogleGeminiIcon,
 	Loading03Icon,
+	MusicNote03Icon,
 	RepeatIcon,
 	Tick02Icon,
 	Video01Icon,
@@ -48,11 +49,13 @@ import {
 	TraceTitle,
 } from "@/components/ui/trace";
 import { retryLastTurn, stopGenerating } from "@/gemini/chat-actions";
+import { analysisSubject, turnOutput } from "@/gemini/chat-turn";
 import { stopEditJobByUser } from "@/gemini/generation";
 import { startPicking } from "@/gemini/edit/run-edit";
 import {
 	useGeminiChatStore,
 	type GeminiModelMessage,
+	type GeminiProgressState,
 	type GeminiUserMessage,
 } from "@/gemini/chat-store";
 import { useWorkspaceStore } from "@/editor/workspace-store";
@@ -98,7 +101,7 @@ export function GeminiChatThread({
 							: "gap-5 px-3 py-4"
 					}
 				>
-					{messages.map((message) =>
+					{messages.map((message, index) =>
 						message.role === "user" ? (
 							<MessageScrollerItem
 								key={message.id}
@@ -111,6 +114,7 @@ export function GeminiChatThread({
 							<MessageScrollerItem key={message.id} messageId={message.id}>
 								<ModelTurn
 									message={message}
+									subject={analysisSubject(messages[index - 1])}
 									isLast={message === lastMessage}
 									isFullpage={isFullpage}
 								/>
@@ -218,17 +222,72 @@ const UserTurn = memo(function UserTurn({
 	);
 });
 
+const TurnProgress = memo(function TurnProgress({
+	progress,
+	jobId,
+}: {
+	progress: GeminiProgressState;
+	jobId?: string;
+}) {
+	const { step, detail, updates, current, total } = progress;
+	const percent = typeof current === "number" && total && total > 0
+		? Math.min(100, Math.max(0, Math.round(current / total * 100)))
+		: undefined;
+	const history = updates.slice(0, -1);
+	return (
+		<div className="min-w-0 rounded-xl border border-border bg-card p-3 text-xs">
+			<div className="flex items-center gap-2.5">
+				<HugeiconsIcon
+					icon={Loading03Icon}
+					className="size-4 shrink-0 text-primary motion-safe:animate-spin"
+				/>
+				<div role="status" aria-live="polite" className="min-w-0 flex-1">
+					<div className="font-medium leading-snug text-foreground">{step}</div>
+					{detail && <div className="mt-0.5 text-[11px] text-muted-foreground">{detail}</div>}
+				</div>
+				{percent !== undefined && (
+					<span className="text-[11px] text-muted-foreground tabular-nums">{percent}%</span>
+				)}
+				<Button type="button" variant="outline" size="sm"
+					onClick={() => jobId ? void stopEditJobByUser(jobId) : stopGenerating()}
+					className="h-6 shrink-0 px-2 text-[11px]">
+					Stop
+				</Button>
+			</div>
+			{percent !== undefined && (
+				<div role="progressbar" aria-label={step} aria-valuenow={percent}
+					className="mt-2.5 h-1 overflow-hidden rounded-full bg-muted">
+					<div className="h-full rounded-full bg-primary motion-safe:transition-[width] motion-safe:duration-150"
+						style={{ width: percent + "%" }} />
+				</div>
+			)}
+			{history.length > 0 && (
+				<details className="mt-2 text-[11px] text-muted-foreground">
+					<summary className="cursor-pointer hover:text-foreground">Activity</summary>
+					<ol className="mt-1.5 space-y-1 border-l border-border pl-3">
+						{history.map((entry, i) => <li key={i}>{entry}</li>)}
+					</ol>
+				</details>
+			)}
+		</div>
+	);
+});
+
 const ModelTurn = memo(function ModelTurn({
 	message,
+	subject,
 	isLast,
 	isFullpage = false,
 }: {
 	message: GeminiModelMessage;
+	subject: ReturnType<typeof analysisSubject>;
 	isLast: boolean;
 	isFullpage?: boolean;
 }) {
 	const isActive = message.status === "pending" || message.status === "streaming";
-	const isThinking = isActive && message.text.length === 0 && !message.edit;
+	const output = turnOutput(message);
+	const isThinking = isActive && !message.text && !message.processingSteps && !message.edit;
+	const tools = message.toolLabels ?? [];
 	const canRetry =
 		isLast && (message.status === "error" || message.status === "stopped");
 
@@ -245,112 +304,37 @@ const ModelTurn = memo(function ModelTurn({
 				)}
 				{message.edit && <GeminiEditCard message={message} />}
 				{isActive && message.liveProgress && (
-					<div className="rounded-xl border border-border bg-card p-3.5 text-xs">
-						<div className="flex items-center justify-between gap-2">
-							<div className="flex min-w-0 items-center gap-2 font-medium text-foreground">
-								<HugeiconsIcon
-									icon={Loading03Icon}
-									className="size-3.5 shrink-0 animate-spin text-foreground/75"
-								/>
-								<span className="truncate tracking-tight">{message.liveProgress.step}</span>
-							</div>
-							{typeof message.liveProgress.current === "number" &&
-								typeof message.liveProgress.total === "number" &&
-								message.liveProgress.total > 0 && (
-									<span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
-										{Math.min(
-											100,
-											Math.round(
-												(message.liveProgress.current / message.liveProgress.total) * 100,
-											),
-										)}
-										%
-									</span>
-								)}
-						</div>
-						{message.liveProgress.detail && (
-							<p className="mt-1 text-[11px] text-muted-foreground">
-								{message.liveProgress.detail}
-							</p>
-						)}
-						{typeof message.liveProgress.current === "number" &&
-							typeof message.liveProgress.total === "number" &&
-							message.liveProgress.total > 0 && (
-								<div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-muted">
-									<div
-										className="h-full rounded-full bg-foreground/85 transition-all duration-300"
-										style={{
-											width: `${Math.min(
-												100,
-												Math.max(
-													8,
-													Math.round(
-														(message.liveProgress.current /
-															message.liveProgress.total) *
-															100,
-													),
-												),
-											)}%`,
-										}}
-									/>
-								</div>
-							)}
-						{message.liveProgress.updates.length > 1 && (
-							<div className="mt-2.5 space-y-1 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
-								{message.liveProgress.updates.slice(0, -1).map((item, idx) => (
-									<div key={idx} className="flex items-center gap-1.5">
-										<HugeiconsIcon
-											icon={Tick02Icon}
-											className="size-3 shrink-0 text-foreground/70"
-										/>
-										<span className="truncate">{item}</span>
-									</div>
-								))}
-							</div>
-						)}
-						<div className="mt-2.5 flex items-center justify-between gap-2 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
-							<span>
-								Live · continues in background if you disconnect
-							</span>
-							<Button
-								type="button"
-								variant="outline"
-								size="sm"
-								onClick={() => {
-									if (message.editJobId) {
-										void stopEditJobByUser(message.editJobId);
-									} else {
-										stopGenerating();
-									}
-								}}
-								className="h-6 shrink-0 border-border/80 px-2.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
-							>
-								Stop
-							</Button>
-						</div>
-					</div>
+					<TurnProgress progress={message.liveProgress} jobId={message.editJobId} />
 				)}
-				{message.transform && <GeminiTransformCard transform={message.transform} />}
+				{output.showTransform && message.transform && (
+					<GeminiTransformCard key={message.transform.videoUrl} transform={message.transform} />
+				)}
 
-				{(isThinking || message.thoughts || message.processingSteps > 0) && (
+				{(message.thoughts || (!isActive && message.processingSteps > 0)) && (
 					<div className="rounded-xl border border-border/80 bg-muted/35 p-2.5">
 						<Trace className="gap-2">
-							<ReasoningLine
-								text={message.thoughts}
-								isRunning={isThinking}
-								seconds={message.thoughtSeconds}
-							/>
-							{message.processingSteps > 0 && (
-								<TraceLine status={isThinking ? "running" : undefined} className="px-0.5 text-[11px]">
+							{message.thoughts && (
+								<ReasoningLine
+									text={message.thoughts}
+									isRunning={isThinking}
+									seconds={message.thoughtSeconds}
+								/>
+							)}
+							{!isActive && tools.length > 0 && tools.map((label, index) => (
+								<TraceLine key={index} className="px-0.5 text-[11px]">
+									<TraceIcon><HugeiconsIcon icon={Tick02Icon} /></TraceIcon>
+									<TraceTitle>{label}</TraceTitle>
+									{tools.length > 1 && <TraceDescription>{index + 1} of {tools.length}</TraceDescription>}
+								</TraceLine>
+							))}
+							{!isActive && !tools.length && message.processingSteps > 0 && (
+								<TraceLine className="px-0.5 text-[11px]">
 									<TraceIcon>
-										<HugeiconsIcon icon={Video01Icon} />
+										<HugeiconsIcon icon={subject === "audio" ? MusicNote03Icon : subject === "video" ? Video01Icon : BrainIcon} />
 									</TraceIcon>
-									<TraceTitle>
-										{isThinking ? "Analyzing video" : "Analyzed video"}
-									</TraceTitle>
+									<TraceTitle>Analyzed {subject}</TraceTitle>
 									<TraceDescription className="font-mono text-[10px]">
-										{message.processingSteps}{" "}
-										{message.processingSteps === 1 ? "step" : "steps"}
+										{message.processingSteps} {message.processingSteps === 1 ? "step" : "steps"}
 									</TraceDescription>
 								</TraceLine>
 							)}
@@ -358,7 +342,7 @@ const ModelTurn = memo(function ModelTurn({
 					</div>
 				)}
 
-				{message.text && !message.edit && (
+				{output.showText && (
 					<GeminiMarkdown text={message.text} isStreaming={isActive} />
 				)}
 
@@ -380,7 +364,7 @@ const ModelTurn = memo(function ModelTurn({
 					</Marker>
 				)}
 
-				{!isActive && (message.text || canRetry) && (
+				{!isActive && (message.text || canRetry || output.showWorkspace) && (
 					<MessageFooter className="gap-1.5 px-0">
 						{message.text && <CopyAction text={message.text} />}
 						{canRetry && (
@@ -388,7 +372,7 @@ const ModelTurn = memo(function ModelTurn({
 								<HugeiconsIcon icon={RepeatIcon} />
 							</GeminiIconAction>
 						)}
-						<ChatTurnWorkspaceActions />
+						{output.showWorkspace && <ChatTurnWorkspaceActions showPreview={output.showTimelinePreview} />}
 					</MessageFooter>
 				)}
 			</MessageContent>
@@ -396,7 +380,7 @@ const ModelTurn = memo(function ModelTurn({
 	);
 });
 
-function ChatTurnWorkspaceActions() {
+function ChatTurnWorkspaceActions({ showPreview }: { showPreview: boolean }) {
 	const workspaceMode = useWorkspaceStore((state) => state.workspaceMode);
 	const isChatPreviewOpen = useWorkspaceStore((state) => state.isChatPreviewOpen);
 	const openChatPreview = useWorkspaceStore((state) => state.openChatPreview);
@@ -406,7 +390,7 @@ function ChatTurnWorkspaceActions() {
 
 	return (
 		<div className="ml-auto flex items-center gap-1.5">
-			{!isChatPreviewOpen && (
+			{showPreview && !isChatPreviewOpen && (
 				<Button
 					type="button"
 					variant="outline"
@@ -432,7 +416,7 @@ function ChatTurnWorkspaceActions() {
 
 /**
  * "Thinking" while the model reasons, then "Thought" with the duration. It
- * opens while thought summaries stream unless the person toggles it.
+ * stays collapsed while the reply or a tool is streaming.
  */
 function ReasoningLine({
 	text,
@@ -469,17 +453,17 @@ function ReasoningLine({
 	if (!text) return line;
 
 	return (
-		<TraceCollapsible open={open ?? isRunning} onOpenChange={setOpen}>
+		<TraceCollapsible open={open ?? false} onOpenChange={setOpen}>
 			<TraceCollapsibleTrigger className="w-full justify-between px-0.5 py-0.5">
 				{line}
 			</TraceCollapsibleTrigger>
 			<TraceCollapsibleContent>
 				<div className="max-h-60 overflow-y-auto scrollbar-thin pr-1">
-					<GeminiMarkdown
+					{open && <GeminiMarkdown
 						text={text}
 						isStreaming={isRunning}
 						className="text-xs/relaxed text-muted-foreground"
-					/>
+					/>}
 				</div>
 			</TraceCollapsibleContent>
 		</TraceCollapsible>

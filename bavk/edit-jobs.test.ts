@@ -826,8 +826,8 @@ Body text`;
     });
 
     const mainText = events.filter((e) => e.type === "text").map((e) => e.text).join("");
-    expect(mainText).toContain("### Edit Summary");
-    expect(mainText).toContain("list_available_effects");
+    expect(mainText).toContain("Available effects include");
+    expect(mainText).not.toContain("list_available_effects");
     expect(mainText).not.toContain("Still only reasoning");
   });
 

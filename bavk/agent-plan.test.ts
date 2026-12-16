@@ -31,6 +31,7 @@ function run(rounds: Part[][]) {
   };
   const requests: Request[] = [];
   const results: string[] = [];
+  const progress: { step: string; detail?: string; current?: number; total?: number }[] = [];
   const text: string[] = [];
   const client = { models: {
     async *generateContentStream({ config, contents }: Request) {
@@ -48,13 +49,53 @@ function run(rounds: Part[][]) {
     promptText, interactionId: crypto.randomUUID(), signal: new AbortController().signal,
     send(event) {
       if (event.type === "tool_result") results.push(event.toolName);
+      if (event.type === "progress") progress.push(event);
       if (event.type === "text") text.push(event.text);
     },
   });
-  return { job, requests, results, text };
+  return { job, requests, results, text, progress };
 }
 
 describe("Gemini edit planning", () => {
+  it("answers an informational question in one constrained round", async () => {
+    const answer = "A crossfade blends the end of one clip into the next.";
+    const { job, text, requests, results } = run([[call("reply_without_edit", { reason: "question", message: answer })]]);
+    await job;
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.config).toMatchObject({ toolConfig: { functionCallingConfig: { mode: "ANY" } } });
+    expect(text).toEqual([answer]);
+    expect(results).toHaveLength(0);
+  });
+
+  it("does not execute an incomplete function stream or claim success", async () => {
+    const { job, results, text } = run([[plan(zoom)], [
+      { functionCall: { name: zoom.tool, args: { motion: "push_in" }, willContinue: true } },
+    ]]);
+    await expect(job).rejects.toThrow("Incomplete tool arguments");
+    expect(results).toEqual([]);
+    expect(text).toEqual([]);
+  });
+
+  it("reports a saved video immediately without a final model request", async () => {
+    const output = "verified-output-" + crypto.randomUUID() + ".mp4";
+    const path = join(process.cwd(), "uploads", "video", output);
+    const execute = spyOn(getTool("remove_audio")!, "execute").mockImplementation(async () => {
+      writeFileSync(path, "fixture video");
+      return { success: true, videoFilename: output, message: "Removed the audio track." };
+    });
+    try {
+      const { job, results, text, requests } = run([[plan({ tool: "remove_audio" })], [call("remove_audio", {})]]);
+      await job;
+      expect(requests).toHaveLength(2);
+      expect(requests[1]!.config).toMatchObject({ thinkingConfig: { thinkingLevel: "LOW" } });
+      expect(results).toEqual(["remove_audio"]);
+      expect(text).toEqual(["Removed the audio track."]);
+    } finally {
+      execute.mockRestore();
+      if (existsSync(path)) unlinkSync(path);
+    }
+  });
+
   it("discards false completion and recovers with one real edit", async () => {
     const { job, text, results, requests } = run([
       [{ text: "Done, saved the entire video." }],
@@ -89,7 +130,7 @@ describe("Gemini edit planning", () => {
 
   it("routes a paraphrase by description and supplies only each step's instructions and tool", async () => {
     expect(matchSkillsByTrigger(promptText)).toHaveLength(0);
-    const { job, requests, results } = run([
+    const { job, requests, results, progress } = run([
       [plan(zoom, fade)],
       [call(zoom.tool, { motion: "push_in" }, "z1")],
       [call(fade.tool, { operation: "fade_out", source: "video" })],
@@ -97,6 +138,8 @@ describe("Gemini edit planning", () => {
     ]);
     await job;
     expect(results).toEqual([zoom.tool, fade.tool]);
+    expect(progress.some(event => event.detail === "Step 2 of 2" && event.current === 1 && event.total === 2)).toBe(true);
+    expect(progress.map(event => event.step + (event.detail ?? "")).join(" ")).not.toContain("animate_clip_zoom");
     expect(requests[0]!.config.systemInstruction).toContain("slow-zoom");
     expect(requests[0]!.config.systemInstruction).not.toContain("<skill_content");
     expect(requests[1]!.config.systemInstruction).toContain('<skill_content name="slow-zoom">');
@@ -106,6 +149,7 @@ describe("Gemini edit planning", () => {
     expect(requests[2]!.contents.at(-2)!.parts![0]!.thoughtSignature).toBe("signature-z1");
     expect(requests[2]!.contents.at(-1)!.parts![0]!.functionResponse?.id).toBe("z1");
     expect(requests[3]!.config.tools).toBeUndefined();
+    expect(requests[3]!.config).toMatchObject({ thinkingConfig: { thinkingLevel: "LOW" } });
   });
 
   it("validates the entire plan, plugin requirements, and allowed tools before running edits", () => {

@@ -1,6 +1,7 @@
 """SimpleCut narrated scenes. Only fixed commands and data files cross the workspace boundary."""
 import json
 import math
+import re
 import subprocess
 import sys
 from functools import lru_cache
@@ -30,6 +31,20 @@ def duration():
     data = probe(VOICE)
     stream = next(s for s in data["streams"] if s["codec_type"] == "audio")
     return float(stream.get("duration") or data["format"]["duration"])
+
+
+def inspect():
+    length = duration()
+    pauses = []
+    if 1 <= length <= 180:
+        # A scene can cut on the onset after a natural pause. Audio without
+        # pauses still gets bounded windows spanning the full recording.
+        result = subprocess.run([
+            "ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-i", str(VOICE),
+            "-vn", "-af", "silencedetect=noise=-35dB:d=0.21", "-f", "null", "-"
+        ], capture_output=True, check=True, text=True)
+        pauses = [round(float(t), 3) for t in re.findall(r"silence_end: ([0-9.]+)", result.stderr)]
+    print(json.dumps({"duration": length, "pauses": pauses}))
 
 
 @lru_cache(maxsize=80)
@@ -202,7 +217,7 @@ def verify():
 if __name__ == "__main__":
     action = sys.argv[1]
     if action == "inspect":
-        print(duration())
+        inspect()
     else:
         STORY = json.loads((ROOT / "story.json").read_text(encoding="utf8"))["scenes"]
         {"preview": preview, "render": render, "verify": verify}[action]()
