@@ -1,6 +1,13 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 
+export const editActivitySteps = v.array(v.object({
+  at: v.number(),
+  after: v.number(),
+  step: v.string(),
+  detail: v.optional(v.string()),
+}));
+
 // Projects are split in two tables so the projects list only reads the small
 // metadata rows, and the full timeline is loaded only when a project opens.
 export default defineSchema({
@@ -233,6 +240,7 @@ export default defineSchema({
     thoughts: v.optional(v.string()),
     text: v.optional(v.string()),
     processingSteps: v.optional(v.number()),
+    activitySteps: v.optional(editActivitySteps),
     toolCallsJson: v.optional(v.string()),
     interactionId: v.optional(v.string()),
     usageJson: v.optional(v.string()),

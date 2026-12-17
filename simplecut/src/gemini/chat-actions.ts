@@ -49,6 +49,7 @@ import {
 	type GeminiModelMessage,
 	type GeminiUserMessage,
 } from "./chat-store";
+import { recordStep, recordTools, restoreActivity, startActivity } from "./turn-activity";
 import { buildChatTurnContext } from "./chat-context";
 import { attachedFileObjects } from "./attachment-preview";
 import {
@@ -234,12 +235,12 @@ export function syncEditJobToChatAndTimeline({
 	if (!fromLiveStream && isActiveJob && existingModel && liveStreamingJobIds.has(job.jobId)) {
 		return;
 	}
+	// A delayed running snapshot must not restart a finished turn's timer.
+	if (isActiveJob && existingModel?.status === "done" && existingModel.editJobId === job.jobId) return;
 	const modelId = existingModel?.id ?? job.modelMessageId;
 
 	const parsedUsage = parseEditJobUsage(job);
-	const toolLabels = parseEditJobToolCalls(job).flatMap(({ result }) =>
-		typeof result.toolLabel === "string" && result.success ? [result.toolLabel] : [],
-	);
+	const calls = parseEditJobToolCalls(job);
 	const isTerminal =
 		job.status === "completed" ||
 		job.status === "failed" ||
@@ -295,15 +296,13 @@ export function syncEditJobToChatAndTimeline({
 		getState().updateModelMessage({ id: modelId, update: change });
 
 	update((message) => {
-		const prevUpdates = message.liveProgress?.updates ?? [];
-		const entry = job.detail ? `${job.step} (${job.detail})` : job.step;
-		const nextUpdates =
-			!isTerminal && entry
-				? prevUpdates.at(-1) === entry
-					? prevUpdates
-					: [...prevUpdates.slice(-7), entry]
-				: prevUpdates;
-
+		const previous = message.activity ?? startActivity(job.createdAt);
+		const next = recordTools({ ...previous, startedAt: job.createdAt, endedAt: undefined }, calls);
+		// A Worker snapshot includes intermediate stages that may have passed between polls.
+		// Replace the prefix instead of appending it again after a reconnect.
+		const activity = job.activitySteps?.length
+			? restoreActivity({ ...next, steps: job.activitySteps }) ?? next
+			: next;
 		const textSync = resolveSyncedEditJobText({
 			existingText: message.text,
 			incomingServerText,
@@ -321,7 +320,9 @@ export function syncEditJobToChatAndTimeline({
 		return {
 			...message,
 			editJobId: job.jobId,
-			toolLabels,
+			activity: isTerminal
+				? { ...activity, endedAt: job.updatedAt }
+				: job.activitySteps ? activity : recordStep(activity, job.step || "", job.detail, job.updatedAt),
 			...(typeof job.thoughts === "string" ? { thoughts: job.thoughts } : {}),
 			...(textSync.shouldUpdate ? { text: textSync.nextText } : {}),
 			...(computedThoughtSeconds !== undefined
@@ -345,7 +346,6 @@ export function syncEditJobToChatAndTimeline({
 						detail: job.detail,
 						current: job.progress,
 						total: 100,
-						updates: nextUpdates,
 					},
 			...(job.status === "failed"
 				? {
@@ -415,13 +415,38 @@ export function createLiveEditJobSync() {
 			}
 			return;
 		}
-		if (event.type !== "tool_result" || !job || getState().projectId !== job.projectId) return;
+		if (!job || getState().projectId !== job.projectId) return;
+		const { modelMessageId: id, createdAt } = job;
+		if (event.type === "stage" || event.type === "progress") {
+			getState().updateModelMessage({ id, update: message => {
+				if (message.activity?.endedAt !== undefined) return message;
+				const current = event.type === "stage" ? event.progress
+					: typeof event.current === "number" && event.total && event.total > 0
+						? Math.round(25 + 65 * Math.min(1, Math.max(0, event.current / event.total)))
+						: undefined;
+				return {
+					...message,
+					status: "streaming",
+					activity: recordStep(message.activity ?? startActivity(createdAt), event.step, event.detail, event.at),
+					liveProgress: {
+						step: event.step, detail: event.detail,
+						current: Math.max(message.liveProgress?.current ?? 0, current ?? 0), total: 100,
+					},
+				};
+			} });
+			return;
+		}
+		if (event.type !== "tool_result") return;
 		const calls = job.toolCalls ?? [];
 		// A duplicate is already covered. A missing prefix is reconciled by the next snapshot.
 		if (event.toolIndex !== calls.length) return;
-		const { toolName, result } = event;
-		job = { ...job, toolCalls: [...calls, { toolName, result }] };
-		const id = job.modelMessageId;
+		const { toolName, result, startedAt, completedAt } = event;
+		const toolCalls = [...calls, { toolName, result, startedAt, completedAt }];
+		job = { ...job, toolCalls };
+		getState().updateModelMessage({ id, update: message => ({
+			...message,
+			activity: recordTools(message.activity ?? startActivity(createdAt), toolCalls),
+		}) });
 		syncEditJobTools(job, true, (update) => getState().updateModelMessage({ id, update }));
 	};
 }
@@ -1565,6 +1590,7 @@ function createModelMessage(): GeminiModelMessage {
 		text: "",
 		thoughts: "",
 		processingSteps: 0,
+		activity: startActivity(Date.now()),
 		status: "pending",
 	};
 }
@@ -1974,7 +2000,6 @@ async function runTurn({
 			step: "Reading your request",
 			current: 4,
 			total: 100,
-			updates: ["Reading your request"],
 		},
 	}));
 
@@ -2008,16 +2033,6 @@ async function runTurn({
 		// the server prefix so the final reply never inherits that fallback.
 		let reply = "";
 
-		const appendLiveStep = (
-			prev: string[] | undefined,
-			step: string,
-			detail?: string,
-		) => {
-			const entry = detail ? `${step} (${detail})` : step;
-			const list = prev ?? [];
-			return list.at(-1) === entry ? list : [...list.slice(-7), entry];
-		};
-
 		liveStreamingJobIds.add(jobId);
 
 		const streamResult = await startAndStreamBackgroundEditJob({
@@ -2046,23 +2061,6 @@ async function runTurn({
 					case "job_started":
 					case "snapshot":
 						reply = event.job.text ?? "";
-						break;
-					case "stage":
-						update((message) => ({
-							...message,
-							status: "streaming",
-							liveProgress: {
-								step: event.step,
-								detail: event.detail,
-								current: event.progress ?? message.liveProgress?.current,
-								total: 100,
-								updates: appendLiveStep(
-									message.liveProgress?.updates,
-									event.step,
-									event.detail,
-								),
-							},
-						}));
 						break;
 					case "interaction":
 						getState().finishTurn({ interactionId: event.id, usage: null });
@@ -2097,37 +2095,6 @@ async function runTurn({
 								: undefined),
 						}));
 						break;
-					case "progress": {
-						const currentProgress =
-							typeof event.current === "number" &&
-							typeof event.total === "number" &&
-							event.total > 0
-								? Math.round(
-										25 +
-											Math.min(1, Math.max(0, event.current / event.total)) *
-												65,
-									)
-								: undefined;
-						update((message) => ({
-							...message,
-							status: "streaming",
-							liveProgress: {
-								step: event.step,
-								detail: event.detail,
-								current: Math.max(
-									message.liveProgress?.current ?? 20,
-									currentProgress ?? message.liveProgress?.current ?? 20,
-								),
-								total: 100,
-								updates: appendLiveStep(
-									message.liveProgress?.updates,
-									event.step,
-									event.detail,
-								),
-							},
-						}));
-						break;
-					}
 					case "error":
 						liveStreamingJobIds.delete(jobId);
 						if (!event.job) {
@@ -2158,10 +2125,6 @@ async function runTurn({
 							liveProgress: {
 								...message.liveProgress,
 								step: "Continuing live sync from background job...",
-								updates: appendLiveStep(
-									message.liveProgress.updates,
-									"Continuing live sync from background job...",
-								),
 							},
 						}
 					: message,

@@ -289,6 +289,10 @@ it("reconnects SSE after tool one and saves both timeline edits exactly once acr
     const firstEditor = f.reload(f.project)
     const firstSplit = spyOn(firstEditor.timeline, "splitElements")
     const firstSync = createLiveEditJobSync()
+    const displayedTools = () => {
+      const message = useGeminiChatStore.getState().messages.find(m => m.id === f.body.modelMessageId)
+      return message?.role === "model" ? message.activity?.tools.map(tool => tool.label) : undefined
+    }
     const seen: number[] = []
     const stream = { body: f.body, signal: new AbortController().signal }
     try {
@@ -301,6 +305,7 @@ it("reconnects SSE after tool one and saves both timeline edits exactly once acr
       } })
       expect(first.streamedToTerminal).toBe(false)
       expect(seen).toEqual([0])
+      expect(displayedTools()).toEqual(["Clip timing"])
       expect(firstSplit).toHaveBeenCalledTimes(1)
       await firstEditor.project.saveCurrentProject()
       expect(f.saved().appliedEditTools?.[f.body.jobId!]).toBe(1)
@@ -321,8 +326,16 @@ it("reconnects SSE after tool one and saves both timeline edits exactly once acr
       } })
       expect(second.streamedToTerminal).toBe(true)
       expect(second.job?.status).toBe("completed")
+      const progress = second.job?.activitySteps ?? []
+      expect(progress.some(s => s.step === "Reading your request" && s.at > 0)).toBe(true)
+      expect(progress.some(s => s.after === 1)).toBe(true)
+      for (const call of parseEditJobToolCalls(second.job!)) {
+        expect(call.startedAt!).toBeGreaterThan(0)
+        expect(call.completedAt!).toBeGreaterThanOrEqual(call.startedAt!)
+      }
       expect(prefixLength).toBe(1)
       expect(seen).toEqual([0, 1])
+      expect(displayedTools()).toEqual(["Clip timing", "Clip timing"])
       expect(f.counters()).toEqual([2, 1])
       expect(secondSplit).toHaveBeenCalledTimes(1)
       await nextEditor.project.saveCurrentProject()
@@ -333,6 +346,7 @@ it("reconnects SSE after tool one and saves both timeline edits exactly once acr
       const replay = spyOn(afterReload.timeline, "splitElements")
       try {
         syncEditJobToChatAndTimeline({ job: second.job! })
+        expect(displayedTools()).toEqual(["Clip timing", "Clip timing"])
         await afterReload.project.saveCurrentProject()
         expect(replay).not.toHaveBeenCalled()
         expect(f.saved().scenes[0]!.tracks.main.elements).toEqual(saved.scenes[0]!.tracks.main.elements)

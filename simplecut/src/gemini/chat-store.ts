@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
+import { restoreActivity, type TurnActivity } from "./turn-activity";
 import {
 	DEFAULT_GEMINI_MODEL,
 	DEFAULT_GEMINI_ROUTE_MODE,
@@ -110,7 +111,7 @@ export interface GeminiProgressState {
 	detail?: string;
 	current?: number;
 	total?: number;
-	updates: string[];
+	updates?: string[];
 }
 
 export interface GeminiModelMessage {
@@ -124,8 +125,9 @@ export interface GeminiModelMessage {
 	thoughtSeconds?: number;
 	/** Video segments loaded by agentic video understanding. */
 	processingSteps: number;
-	/** Display labels of tools with confirmed results, in execution order. */
+	/** Older conversations saved only the labels of successful tools. */
 	toolLabels?: string[];
+	activity?: TurnActivity;
 	status: GeminiModelMessageStatus;
 	error?: string;
 	/** Shown under a finished reply, such as hitting the output limit. */
@@ -213,6 +215,7 @@ function sanitizeMessageForPersistence(
 			? { thoughtSeconds: message.thoughtSeconds }
 			: {}),
 		processingSteps: message.processingSteps,
+		...(message.activity ? { activity: message.activity } : {}),
 		...(message.toolLabels?.length ? { toolLabels: message.toolLabels } : {}),
 		status: message.status,
 		...(message.error ? { error: message.error } : {}),
@@ -289,6 +292,7 @@ export function normalizeHydratedMessages(
 					: {}),
 				text: typeof candidate.text === "string" ? candidate.text : "",
 				thoughts: typeof candidate.thoughts === "string" ? candidate.thoughts : "",
+				...(candidate.activity ? { activity: restoreActivity(candidate.activity) } : {}),
 				...(Array.isArray(candidate.toolLabels)
 					? { toolLabels: candidate.toolLabels.filter((name) => typeof name === "string") }
 					: {}),
@@ -702,6 +706,11 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 						if (message.id === id && message.role === "model") {
 							const updated = update(message);
 							if (updated !== message) changed = true;
+							if (updated.activity && updated.activity.endedAt === undefined &&
+								isTerminalModelStatus(updated.status) && !isTerminalModelStatus(message.status)) {
+								// A local cancellation or network error can finish before the server snapshot.
+								return { ...updated, activity: { ...updated.activity, endedAt: Date.now() } };
+							}
 							return updated;
 						}
 						return message;

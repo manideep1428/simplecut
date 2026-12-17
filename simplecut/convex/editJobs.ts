@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { internalMutation, mutation, query } from "./_generated/server";
 import { getAuthenticatedIdentity, requireAuthenticatedUser } from "./auth";
+import { editActivitySteps } from "./schema";
 
 const editJobStatusValidator = v.union(
   v.literal("queued"),
@@ -101,6 +102,7 @@ export const updateEditJob = mutation({
     thoughts: v.optional(v.string()),
     text: v.optional(v.string()),
     processingSteps: v.optional(v.number()),
+    activitySteps: v.optional(editActivitySteps),
     toolCallsJson: v.optional(v.string()),
     interactionId: v.optional(v.string()),
     usageJson: v.optional(v.string()),
@@ -129,6 +131,12 @@ export const updateEditJob = mutation({
       ...(typeof args.processingSteps === "number"
         ? { processingSteps: args.processingSteps }
         : {}),
+      ...(args.activitySteps ? {
+        activitySteps: args.activitySteps.slice(-24).map(entry => ({
+          at: entry.at, after: entry.after, step: entry.step.slice(0, 180),
+          ...(entry.detail ? { detail: entry.detail.slice(0, 180) } : {}),
+        })),
+      } : {}),
       ...(args.toolCallsJson !== undefined
         ? { toolCallsJson: args.toolCallsJson }
         : {}),

@@ -13,6 +13,7 @@ export type LiveEditJobStreamEvent =
 	| { type: "job_started" | "snapshot"; job: BackgroundEditJobRecord }
 	| {
 			type: "stage";
+			at?: number;
 			stage: string;
 			step: string;
 			detail?: string;
@@ -24,13 +25,14 @@ export type LiveEditJobStreamEvent =
 	| { type: "processing" }
 	| {
 			type: "progress";
+			at?: number;
 			toolName?: string;
 			step: string;
 			detail?: string;
 			current?: number;
 			total?: number;
 	  }
-	| { type: "tool_result"; toolIndex: number; toolName: string; result: Record<string, unknown> }
+	| ({ type: "tool_result"; toolIndex: number } & BackgroundEditToolCallRecord)
 	| { type: "done"; job: BackgroundEditJobRecord; usage?: GeminiUsage }
 	| { type: "stopped"; job: BackgroundEditJobRecord }
 	| { type: "error"; message: string; job?: BackgroundEditJobRecord };
@@ -38,6 +40,8 @@ export type LiveEditJobStreamEvent =
 export interface BackgroundEditToolCallRecord {
 	toolName: string;
 	result: Record<string, unknown>;
+	startedAt?: number;
+	completedAt?: number;
 }
 
 /** Deliver the first fragment synchronously. Coalesce bursts before Zustand
@@ -103,6 +107,7 @@ export interface BackgroundEditJobRecord {
 	thoughts?: string;
 	text?: string;
 	processingSteps?: number;
+	activitySteps?: Array<{ at: number; after: number; step: string; detail?: string }>;
 	toolCalls?: BackgroundEditToolCallRecord[];
 	toolCallsJson?: string;
 	interactionId?: string;

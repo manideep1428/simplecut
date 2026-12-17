@@ -83,7 +83,7 @@ export function GeminiChatThread({
 					aria-busy={isGenerating}
 					className={
 						isFullpage
-							? "mx-auto w-full max-w-3xl gap-6 px-4 pt-6 pb-8"
+							? "mx-auto w-full max-w-3xl gap-9 px-4 pt-6 pb-8"
 							: "gap-5 px-3 py-4"
 					}
 				>
@@ -94,7 +94,7 @@ export function GeminiChatThread({
 								messageId={message.id}
 								scrollAnchor
 							>
-								<UserTurn message={message} />
+								<UserTurn message={message} isFullpage={isFullpage} />
 							</MessageScrollerItem>
 						) : (
 							<MessageScrollerItem key={message.id} messageId={message.id}>
@@ -180,8 +180,10 @@ function GeminiEmptyState() {
 
 const UserTurn = memo(function UserTurn({
 	message,
+	isFullpage,
 }: {
 	message: GeminiUserMessage;
+	isFullpage: boolean;
 }) {
 	return (
 		<Message align="end">
@@ -197,8 +199,10 @@ const UserTurn = memo(function UserTurn({
 					</div>
 				)}
 				{message.text && (
-					<Bubble align="end" variant="secondary" className="max-w-[82%]">
-						<BubbleContent className="rounded-2xl border border-border/60 bg-secondary px-3.5 py-2 text-sm/relaxed text-secondary-foreground whitespace-pre-wrap">
+					<Bubble align="end" variant="secondary" className={isFullpage ? "max-w-[85%] sm:max-w-[72%]" : "max-w-[82%]"}>
+						<BubbleContent className={isFullpage
+							? "rounded-[1.35rem] border-0 px-4 py-2.5 text-[0.96rem]/relaxed text-foreground whitespace-pre-wrap"
+							: "rounded-2xl border-0 px-3.5 py-2 text-sm/relaxed text-secondary-foreground whitespace-pre-wrap"}>
 							{message.text}
 						</BubbleContent>
 					</Bubble>
@@ -226,15 +230,7 @@ const ModelTurn = memo(function ModelTurn({
 
 	return (
 		<Message>
-			<MessageContent className={isFullpage ? "gap-3 text-[0.94rem]/relaxed" : "gap-2.5 text-sm/relaxed"}>
-				{isFullpage && (
-					<div className="flex items-center gap-2 text-xs font-medium text-foreground/85">
-						<span className="flex size-6 items-center justify-center rounded-full border border-border bg-muted text-foreground">
-							<HugeiconsIcon icon={GoogleGeminiIcon} className="size-3.5" />
-						</span>
-						<span>Simple Cut</span>
-					</div>
-				)}
+			<MessageContent className={isFullpage ? "gap-4 text-[0.96rem]/relaxed" : "gap-2.5 text-sm/relaxed"}>
 				{message.edit && <GeminiEditCard message={message} />}
 				<GeminiTurnStatus
 					message={message}
@@ -246,7 +242,8 @@ const ModelTurn = memo(function ModelTurn({
 				)}
 
 				{output.showText && (
-					<GeminiMarkdown text={message.text} isStreaming={isActive} />
+					<GeminiMarkdown text={message.text} isStreaming={isActive}
+						className={isFullpage ? "text-[0.96rem]/relaxed" : undefined} />
 				)}
 
 				{message.status === "error" && (

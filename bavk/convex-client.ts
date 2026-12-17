@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import type { EditActivityStep } from "./edit-activity";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ConvexHttpClient } from "convex/browser";
@@ -263,6 +264,7 @@ const updateEditJobRef = makeFunctionReference<
     thoughts?: string;
     text?: string;
     processingSteps?: number;
+    activitySteps?: EditActivityStep[];
     toolCallsJson?: string;
     interactionId?: string;
     usageJson?: string;
@@ -861,6 +863,7 @@ export async function convexUpdateEditJob(
     thoughts?: string;
     text?: string;
     processingSteps?: number;
+    activitySteps?: EditActivityStep[];
     toolCallsJson?: string;
     interactionId?: string;
     usageJson?: string;

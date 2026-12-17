@@ -100,6 +100,7 @@ import { getWorkerObjectStore } from "./storage/worker-uploads";
 import { toHumanStyleError } from "./style-onboarding";
 import { getUploadRoot, isWorkersRuntime, scheduleBackgroundTask, writeFileData } from "./runtime-io";
 import { CHAT_SYSTEM_INSTRUCTION } from "./prompt";
+import { appendEditActivity, type EditActivityStep } from "./edit-activity";
 
 const UPLOAD_ROOT = getUploadRoot();
 const VIDEO_UPLOAD_DIR = join(UPLOAD_ROOT, "video");
@@ -125,7 +126,8 @@ export interface BackgroundEditJobRecord {
   thoughts: string;
   text: string;
   processingSteps: number;
-  toolCalls: Array<{ toolName: string; result: Record<string, unknown> }>;
+  activitySteps?: EditActivityStep[];
+  toolCalls: Array<{ toolName: string; result: Record<string, unknown>; startedAt?: number; completedAt?: number }>;
   interactionId: string;
   usage?: GeminiUsage;
   error?: string;
@@ -1961,6 +1963,12 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
   const serverTimeout = AbortSignal.timeout(BACKGROUND_EDIT_TIMEOUT_MS);
   const workerSignal = AbortSignal.any([jobController.signal, serverTimeout]);
   let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let toolStartedAt: number | undefined;
+  const recordActivity = () => {
+    record.activitySteps = appendEditActivity(record.activitySteps ?? [], {
+      at: record.updatedAt, after: record.toolCalls.length, step: record.step, detail: record.detail,
+    });
+  };
 
   let writes = Promise.resolve();
   const pushSyncToConvex = (terminal = false) => {
@@ -1969,6 +1977,7 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
     const snapshot = {
       jobId, workerKey, status: record.status, stage: record.stage, step: record.step,
       detail: record.detail, progress: record.progress, thoughts: record.thoughts,
+      activitySteps: record.activitySteps,
       text: record.text, processingSteps: record.processingSteps,
       toolCallsJson: JSON.stringify(record.toolCalls), interactionId: record.interactionId,
       usageJson: record.usage && JSON.stringify(record.usage), error: record.error,
@@ -2021,8 +2030,10 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
     record.step = "Checking project media";
     record.progress = 10;
     record.updatedAt = Date.now();
+    recordActivity();
     emitEditJobEvent(jobId, {
       type: "stage",
+      at: record.updatedAt,
       stage: record.stage,
       step: record.step,
       progress: record.progress,
@@ -2057,8 +2068,10 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
     record.step = "Reading your request";
     record.progress = 18;
     record.updatedAt = Date.now();
+    recordActivity();
     emitEditJobEvent(jobId, {
       type: "stage",
+      at: record.updatedAt,
       stage: record.stage,
       step: record.step,
       progress: record.progress,
@@ -2105,6 +2118,7 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
             record.text += event.text;
             break;
           case "processing":
+            toolStartedAt = record.updatedAt;
             record.processingSteps++;
             record.stage = "tool";
             record.step = "Executing AI editing tool...";
@@ -2114,6 +2128,7 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
             record.stage = "tool";
             record.step = event.step;
             record.detail = event.detail;
+            recordActivity();
             if (typeof event.current === "number" && typeof event.total === "number" && event.total > 0) {
               record.progress = Math.max(record.progress, Math.round(25 + 65 * Math.min(1, event.current / event.total)));
             }
@@ -2123,16 +2138,18 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
             if (JSON.stringify([...record.toolCalls, event]).length > 200_000) {
               throw new Error("Edit output exceeds the saved job size limit. Retry with a shorter clip.");
             }
-            record.toolCalls.push({ toolName: event.toolName, result: event.result });
+            const timing = { startedAt: toolStartedAt, completedAt: record.updatedAt };
+            record.toolCalls.push({ toolName: event.toolName, result: event.result, ...timing });
+            toolStartedAt = undefined;
             record.detail = undefined;
             record.step = toolLabel(event.toolName) + " ready";
-            emitEditJobEvent(jobId, { ...event, toolIndex });
+            emitEditJobEvent(jobId, { ...event, toolIndex, ...timing });
             void pushSyncToConvex();
             return;
           }
           default: return;
         }
-        emitEditJobEvent(jobId, event);
+        emitEditJobEvent(jobId, event.type === "progress" ? { ...event, at: record.updatedAt } : event);
         if (immediate) void pushSyncToConvex();
         else scheduleConvexFlush();
       },
