@@ -124,7 +124,7 @@ function AuthenticatedDashboard() {
 										Background Job: Learning your style ({latestJob.progress}%)
 									</span>
 									<span className="text-muted-foreground text-[11px]">
-										{latestJob.videoCount} clips · Running in background
+										{latestJob.videoCount} clip{latestJob.videoCount === 1 ? "" : "s"} · Running in background
 									</span>
 								</div>
 								<p className="text-muted-foreground truncate text-xs">
@@ -147,19 +147,19 @@ function AuthenticatedDashboard() {
 									<Sparkles className="size-4" />
 								</div>
 								<div className="min-w-0">
-									{onboardingState.activeSkill ? (
+									{onboardingState.skillsCount > 0 ? (
 										<>
 											<div className="flex flex-wrap items-center gap-2">
 												<span className="text-xs font-semibold">
-													Personal AI Style: {onboardingState.activeSkill.name}
+													{onboardingState.skillsCount} saved style{onboardingState.skillsCount === 1 ? "" : "s"}
 												</span>
 												<span className="text-muted-foreground inline-flex items-center gap-1 text-[11px]">
 													<Lock className="size-3" />
-													Active only in your chats
+													Private
 												</span>
 											</div>
 											<p className="text-muted-foreground truncate text-xs">
-												{onboardingState.activeSkill.description}
+												Type @ in chat to choose a style for this edit.
 											</p>
 										</>
 									) : (
@@ -168,7 +168,7 @@ function AuthenticatedDashboard() {
 												Bring your editing style to SimpleCut AI
 											</p>
 											<p className="text-muted-foreground text-xs">
-												Upload 3–10 reference clips (&lt; 100 MB each) so Gemini learns your personal editing skill in the background.
+												Add 1–10 reference videos up to 100 MB each to learn a private editing style.
 											</p>
 										</>
 									)}

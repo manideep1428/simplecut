@@ -182,11 +182,11 @@ export interface ConvexUserSkill {
   updatedAt: number;
 }
 
-const getActiveUserSkillRef = makeFunctionReference<
+const listUserSkillsRef = makeFunctionReference<
   "query",
   Record<string, never>,
-  ConvexUserSkill | null
->("userSkills:getActiveForUser");
+  ConvexUserSkill[]
+>("userSkills:listMine");
 
 const updateStyleLearningJobRef = makeFunctionReference<
   "mutation",
@@ -768,21 +768,15 @@ export async function syncTransformJobToConvex(job: {
   }
 }
 
-export async function convexGetActiveUserSkill(
-  authToken?: string,
+export async function convexGetUserSkill(
+  authToken: string,
+  skillId: string,
 ): Promise<ConvexUserSkill | null> {
-  if (isConvexSyncDisabled()) return null;
-  if (!authToken?.trim()) return null;
+  if (!authToken.trim()) return null;
   const client = getBavkConvexClientForUser(authToken);
-  if (!client) return null;
-
-  try {
-    const skill = await client.query(getActiveUserSkillRef, {});
-    return skill ?? null;
-  } catch (err) {
-    console.warn("[convex-sync] userSkills:getActiveForUser failed:", err);
-    return null;
-  }
+  if (!client) throw new Error("Convex is not configured.");
+  const skills = await client.query(listUserSkillsRef, {});
+  return skills.find(skill => skill.skillId === skillId) ?? null;
 }
 
 export async function convexUpdateStyleLearningJob(

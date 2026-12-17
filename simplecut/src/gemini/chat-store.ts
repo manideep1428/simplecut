@@ -15,7 +15,7 @@ import {
 	type GeminiThinkingLevel,
 } from "./constants";
 import type { GeminiMediaKind, GeminiMediaMimeType } from "./media";
-import type { GeminiUsage } from "./protocol";
+import type { GeminiUsage, GeminiUserSkillPayload, OneTimeStyle } from "./protocol";
 import type {
 	GeminiEditProgress,
 	GeminiEditTarget,
@@ -95,6 +95,8 @@ export interface GeminiUserMessage {
 	role: "user";
 	text: string;
 	attachments: GeminiAttachment[];
+	/** Retry the same request without inheriting a different style on the next turn. */
+	style?: GeminiUserSkillPayload;
 	/** Set when the message asked Gemini to edit a picked element. */
 	editTarget?: GeminiEditTargetSummary;
 }
@@ -186,6 +188,7 @@ function sanitizeMessageForPersistence(
 			id: message.id,
 			role: "user",
 			text: message.text,
+			...(message.style ? { style: message.style } : {}),
 			attachments: (message.attachments ?? []).map((att) => ({
 				id: att.id,
 				sourceKey: att.sourceKey,
@@ -274,6 +277,7 @@ export function normalizeHydratedMessages(
 				id: candidate.id,
 				role: "user",
 				text: typeof candidate.text === "string" ? candidate.text : "",
+				...(candidate.style ? { style: candidate.style } : {}),
 				attachments: Array.isArray(candidate.attachments)
 					? candidate.attachments
 					: [],
@@ -433,6 +437,7 @@ export function mergeConversationMessages({
 		if (item.role === "user" && other.role === "user") {
 			merged.push({
 				...item,
+				...(item.style || other.style ? { style: item.style ?? other.style } : {}),
 				attachments:
 					item.attachments.length > 0 ? item.attachments : other.attachments,
 				...(item.editTarget
@@ -557,6 +562,7 @@ interface GeminiChatState {
 	projectId: string | null;
 	draftText: string;
 	draftAttachments: GeminiAttachment[];
+	draftStyle: OneTimeStyle | null;
 	messages: GeminiChatMessage[];
 	/** The last finished turn. The next turn continues from it. */
 	previousInteractionId: string | null;
@@ -588,6 +594,7 @@ interface GeminiChatState {
 	setThinkingLevel: (thinkingLevel: GeminiThinkingLevel) => void;
 	setRouteMode: (routeMode: GeminiRouteMode) => void;
 	setDraftText: (draftText: string) => void;
+	setDraftStyle: (style: OneTimeStyle | null) => void;
 	setPicking: (isPicking: boolean) => void;
 	setCursorAgentMode: (cursorAgentMode: boolean) => void;
 	setCapturingTarget: (isCapturingTarget: boolean) => void;
@@ -642,6 +649,7 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 			projectId: null,
 			draftText: "",
 			draftAttachments: [],
+			draftStyle: null,
 			messages: [],
 			previousInteractionId: null,
 			usage: null,
@@ -662,6 +670,7 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 			setThinkingLevel: (thinkingLevel) => set({ thinkingLevel }),
 			setRouteMode: (routeMode) => set({ routeMode }),
 			setDraftText: (draftText) => set({ draftText }),
+			setDraftStyle: (draftStyle) => set({ draftStyle }),
 			setPicking: (isPicking) => set({ isPicking }),
 			setCursorAgentMode: (cursorAgentMode) => set({ cursorAgentMode }),
 			setCapturingTarget: (isCapturingTarget) => set({ isCapturingTarget }),
@@ -692,7 +701,7 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 					const { [sourceKey]: _removed, ...uploads } = state.uploads;
 					return { uploads };
 				}),
-			clearDraft: () => set({ draftText: "", draftAttachments: [] }),
+			clearDraft: () => set({ draftText: "", draftAttachments: [], draftStyle: null }),
 			addMessages: (messages) =>
 				set((state) =>
 					withActiveProjectSnapshot(state, {
@@ -767,6 +776,7 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 						projectId,
 						draftText: "",
 						draftAttachments: [],
+						draftStyle: null,
 						messages: target ? normalizeHydratedMessages(target.messages) : [],
 						previousInteractionId: target?.previousInteractionId ?? null,
 						usage: target?.usage ?? null,
@@ -912,6 +922,7 @@ export const useGeminiChatStore = create<GeminiChatState>()(
 						projectId,
 						draftText: "",
 						draftAttachments: [],
+						draftStyle: null,
 						messages: [],
 						previousInteractionId: null,
 						usage: null,

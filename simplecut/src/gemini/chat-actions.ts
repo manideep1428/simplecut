@@ -38,11 +38,8 @@ import { getActiveStudioSkill, type StudioLayer } from "@/studio-layers/types";
 import { useWorkspaceStore } from "@/editor/workspace-store";
 import { syncConvexHttpAuth } from "@/lib/convex";
 import { toClientBackendUrl } from "@/lib/env-config";
-import {
-	extractUserSkillForChat,
-	isTransientClientError,
-	type ChatPersonalSkillPayload,
-} from "@/lib/style-onboarding";
+import { isTransientClientError } from "@/lib/style-onboarding";
+import { hasLearnStyleMention, mentionedStyles, type StyleMention } from "./plugin-mentions";
 import { api } from "@convex/_generated/api";
 import {
 	useGeminiChatStore,
@@ -1734,7 +1731,7 @@ export async function runTransformTurn({
 }
 
 /** Sends the draft as the next turn of the conversation. */
-export async function sendDraft() {
+export async function sendDraft({ styles = [] }: { styles?: StyleMention[] } = {}) {
 	let activeProjectId: string | null = null;
 	try {
 		activeProjectId =
@@ -1749,7 +1746,15 @@ export async function sendDraft() {
 	const state = getState();
 	if (!isDraftSendable(state)) return;
 	const draftPrompt = state.draftText.trim();
-	const hasPluginMention = /(?:^|\s)@[\w-]/.test(draftPrompt);
+	// Learning runs inside the composer. It must never start a timeline edit.
+	if (hasLearnStyleMention(draftPrompt)) return;
+	const selected = mentionedStyles(draftPrompt, styles);
+	if (selected.length + Number(Boolean(state.draftStyle)) > 1) {
+		toast.error("Choose one style per edit.");
+		return;
+	}
+	const style = selected.length ? { skillId: selected[0].skillId } : state.draftStyle;
+	const hasPluginMention = Boolean(style) || /(?:^|\s)@[\w-]/.test(draftPrompt);
 	const wantsTimelinePlugin = isTimelinePluginPrompt(draftPrompt);
 	const editorForSkill = EditorCore.getInstance();
 	const wantsStudioLayers = Boolean(getActiveStudioSkill(editorForSkill.project.getActiveOrNull()?.settings)) ||
@@ -1793,6 +1798,7 @@ export async function sendDraft() {
 		role: "user",
 		text: draftPrompt,
 		attachments: state.draftAttachments,
+		...(style ? { style } : {}),
 	};
 	const modelMessage = createModelMessage();
 
@@ -1800,7 +1806,7 @@ export async function sendDraft() {
 	state.setEditTarget(null);
 	state.addMessages([userMessage, modelMessage]);
 
-	if (userMessage.attachments.length === 0) {
+	if (!style && userMessage.attachments.length === 0) {
 		const previewOpenMatch =
 			/^\s*(?:show|open|play|watch|toggle)\s+(?:the\s+|me\s+(?:the\s+)?)?(?:live\s+)?(?:video\s+)?preview(?:\s+(?:panel|drawer|window|pane|please))?\s*[.!?]*$/i.test(
 				userMessage.text,
@@ -1960,7 +1966,7 @@ async function runTurn({
 	const controller = beginGeneration();
 	const editor = EditorCore.getInstance();
 	const project = editor.project.getActiveOrNull();
-	const projectSkill = getActiveStudioSkill(project?.settings);
+	const projectSkill = userMessage.style ? undefined : getActiveStudioSkill(project?.settings);
 	const timeline = captureEditTimeline(editor, picked);
 	const { attachments, historyTurns } = buildChatTurnContext(
 		state.messages,
@@ -1970,26 +1976,6 @@ async function runTurn({
 	const jobId = `edit-job-${Date.now()}-${generateUUID().slice(0, 8)}`;
 
 	setActiveServerEditJobId(jobId);
-
-	let userSkill: ChatPersonalSkillPayload | undefined;
-	let usePersonalStyle = true;
-	try {
-		const convexClient = await syncConvexHttpAuth();
-		const activeUserSkill = await convexClient.query(
-			api.userSkills.getActiveForUser,
-			{},
-		);
-		if (activeUserSkill && activeUserSkill.isActive) {
-			userSkill = extractUserSkillForChat(
-				activeUserSkill as Parameters<typeof extractUserSkillForChat>[0],
-			);
-			usePersonalStyle = true;
-		} else {
-			usePersonalStyle = false;
-		}
-	} catch {
-		usePersonalStyle = true;
-	}
 
 	const update = (change: (message: GeminiModelMessage) => GeminiModelMessage) =>
 		getState().updateModelMessage({ id: modelMessageId, update: change });
@@ -2048,8 +2034,8 @@ async function runTurn({
 			projectId: resolvedProjectId,
 			timeline,
 			projectSkill,
-			userSkill,
-			usePersonalStyle,
+			userSkill: userMessage.style,
+			usePersonalStyle: Boolean(userMessage.style),
 		};
 		// Starting again with the same job ID re-attaches to that job. Each
 		// connection begins with the server's complete prefix.

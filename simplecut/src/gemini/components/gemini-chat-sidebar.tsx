@@ -103,7 +103,8 @@ export function GeminiChatSidebar({ projectId }: { projectId: string }) {
 
 function GeminiChatHeader({ projectId }: { projectId: string }) {
 	const hasConversation = useGeminiChatStore(
-		(state) => state.messages.length > 0 || state.draftAttachments.length > 0,
+		(state) => state.messages.length > 0 || state.draftAttachments.length > 0 ||
+			Boolean(state.draftText || state.draftStyle),
 	);
 	const { isMobile, setOpen, setOpenMobile } = useSidebar();
 

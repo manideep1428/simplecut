@@ -67,7 +67,7 @@ describe("style-onboarding backend pipeline", () => {
     ).toBe(false);
   });
 
-  it("enforces 3 to 10 videos, under 100 MB each, owned by the caller", () => {
+  it("enforces 1 to 10 videos, up to 100 MB each, owned by the caller", () => {
     const mkSample = (i: number, sizeBytes = 12 * 1024 * 1024) => ({
       storageKey: buildUserStyleSampleKey({
         userId: "user_1",
@@ -79,7 +79,11 @@ describe("style-onboarding backend pipeline", () => {
       sizeBytes,
     });
 
-    expect(validateOnboardingVideos([mkSample(1), mkSample(2)], "user_1").ok).toBe(false);
+    expect(validateOnboardingVideos([], "user_1").ok).toBe(false);
+    expect(validateOnboardingVideos([mkSample(1, MAX_ONBOARDING_VIDEO_BYTES)], "user_1").ok).toBe(true);
+    expect(validateOnboardingVideos([mkSample(1), mkSample(2)], "user_1").ok).toBe(true);
+    expect(validateOnboardingVideos([{ ...mkSample(1), mimeType: "audio/mp4" }], "user_1").ok).toBe(false);
+    expect(validateOnboardingVideos([mkSample(1, Number.NaN)], "user_1").ok).toBe(false);
     expect(
       validateOnboardingVideos(
         [mkSample(1), mkSample(2), mkSample(3)],
@@ -139,6 +143,8 @@ describe("style-onboarding backend pipeline", () => {
     }
     expect(prompt).toContain("Keep fast 1.5s cuts and punchy captions.");
     expect(prompt).toContain("sample_1.mp4");
+    expect(prompt).toContain("1 reference video ");
+    expect(prompt).not.toContain("automatically applies");
   });
 
   it("parses structured JSON from Gemini output and attaches clip breakdowns", () => {
@@ -249,13 +255,20 @@ describe("style-onboarding backend pipeline", () => {
     });
     expect(oversizedRes.status).toBe(400);
 
+    for (const [filename, mimeType] of [["audio.mp4", "audio/mp4"], ["sample.pdf", undefined]]) {
+      const invalid = await onboardingRoutes.request("/onboarding/upload-init", {
+        method: "POST", headers: authHeaders, body: JSON.stringify({ filename, mimeType, fileSize: 1024 }),
+      });
+      expect(invalid.status).toBe(400);
+    }
+
     const validInitRes = await onboardingRoutes.request("/onboarding/upload-init", {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({
         filename: "cut-sample.mp4",
         mimeType: "video/mp4",
-        fileSize: 22 * 1024 * 1024,
+        fileSize: MAX_ONBOARDING_VIDEO_BYTES,
       }),
     });
     expect(validInitRes.status).toBe(200);
@@ -273,7 +286,7 @@ describe("style-onboarding backend pipeline", () => {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify({
-          videos: [1, 2, 3].map((i) => ({
+          videos: [1].map((i) => ({
             storageKey: `users/user_bob/onboarding/style-samples/s${i}/clip${i}.mp4`,
             fileName: `clip${i}.mp4`,
             mimeType: "video/mp4",
@@ -301,7 +314,7 @@ describe("style-onboarding backend pipeline", () => {
         method: "POST",
         headers: authHeaders,
         body: JSON.stringify({
-          videos: [1, 2, 3].map((i) => ({
+          videos: [1].map((i) => ({
             storageKey: `users/user_bob/onboarding/style-samples/s${i}/clip${i}.mp4`,
             fileName: `clip${i}.mp4`,
             mimeType: "video/mp4",

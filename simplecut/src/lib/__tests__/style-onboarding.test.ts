@@ -17,8 +17,8 @@ import {
 import { getErrorMessage } from "../../gemini/generation";
 
 describe("style-onboarding client helpers", () => {
-	it("enforces the 3 to 10 videos and 100 MB per-file limits", () => {
-		expect(MIN_ONBOARDING_VIDEOS).toBe(3);
+	it("enforces the 1 to 10 videos and 100 MB per-file limits", () => {
+		expect(MIN_ONBOARDING_VIDEOS).toBe(1);
 		expect(MAX_ONBOARDING_VIDEOS).toBe(10);
 		expect(MAX_ONBOARDING_VIDEO_BYTES).toBe(100 * 1024 * 1024);
 
@@ -57,11 +57,27 @@ describe("style-onboarding client helpers", () => {
 
 	it("checks minimum and maximum uploaded clip counts before style analysis", () => {
 		expect(canStartStyleAnalysis(0)).toBe(false);
-		expect(canStartStyleAnalysis(2)).toBe(false);
+		expect(canStartStyleAnalysis(1)).toBe(true);
+		expect(canStartStyleAnalysis(2)).toBe(true);
 		expect(canStartStyleAnalysis(3)).toBe(true);
 		expect(canStartStyleAnalysis(6)).toBe(true);
 		expect(canStartStyleAnalysis(10)).toBe(true);
 		expect(canStartStyleAnalysis(11)).toBe(false);
+	});
+
+	it("accepts exactly 100 MB and rejects renamed audio, oversized and empty files", () => {
+		const video = { name: "reference.mp4", size: MAX_ONBOARDING_VIDEO_BYTES, type: "video/mp4" };
+		const { accepted, rejected } = validateCandidateVideoFiles([
+			video,
+			{ ...video, type: "audio/mp4" },
+			{ ...video, type: "image/png" },
+			{ ...video, size: MAX_ONBOARDING_VIDEO_BYTES + 1 },
+			{ ...video, size: 0 },
+			{ ...video, size: Number.NaN },
+		]);
+		expect(accepted).toEqual([video]);
+		expect(rejected).toHaveLength(5);
+		expect(validateCandidateVideoFiles([video, video], 9).accepted).toHaveLength(1);
 	});
 
 	it("validates video extensions and formats byte labels", () => {
@@ -74,7 +90,7 @@ describe("style-onboarding client helpers", () => {
 		expect(formatBytes(10 * 1024 * 1024)).toBe("10.0 MB");
 	});
 
-	it("only exports active personal user skills into chat payloads", () => {
+	it("exports an explicitly selected style without source files or an activation requirement", () => {
 		const inactiveSkill = {
 			skillId: "user-style-1",
 			ownerId: "user_abc",
@@ -99,7 +115,10 @@ describe("style-onboarding client helpers", () => {
 			updatedAt: 2,
 		};
 
-		expect(extractUserSkillForChat(inactiveSkill)).toBeUndefined();
+		expect(extractUserSkillForChat(null)).toBeUndefined();
+		expect(extractUserSkillForChat(inactiveSkill)).toEqual(
+			extractUserSkillForChat({ ...inactiveSkill, isActive: true }),
+		);
 		expect(
 			extractUserSkillForChat({ ...inactiveSkill, isActive: true }),
 		).toEqual({
@@ -205,10 +224,10 @@ describe("style-onboarding client helpers", () => {
 						ownerId: "user_1",
 						status: "queued",
 						stage: "queued",
-						message: "Queued 3 clips...",
+						message: "Queued 1 clip...",
 						progress: 8,
-						videoCount: 3,
-						videoNames: ["a.mp4", "b.mp4", "c.mp4"],
+						videoCount: 1,
+						videoNames: ["a.mp4"],
 						createdAt: 1,
 						updatedAt: 2,
 					},
@@ -222,7 +241,7 @@ describe("style-onboarding client helpers", () => {
 				retryJobMutation: async () => ({
 					jobId: "job-1",
 					attemptCount: 2,
-					sourceVideos: [1, 2, 3].map((i) => ({
+					sourceVideos: [1].map((i) => ({
 						storageKey: `users/user_1/onboarding/style-samples/s${i}/clip${i}.mp4`,
 						fileName: `clip${i}.mp4`,
 						mimeType: "video/mp4",

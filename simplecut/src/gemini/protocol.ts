@@ -23,15 +23,16 @@ export interface GeminiChatAttachment {
 	agentic?: boolean;
 }
 
-/** Personal editing style skill generated during onboarding for this user only. */
-export interface GeminiUserSkillPayload {
-	skillId?: string;
+/** Inline guidance belongs to one turn. Never send the reference files as footage. */
+export interface OneTimeStyle {
 	name: string;
 	description?: string;
 	instructions: string;
-	triggers?: string[];
 	styleProfile?: object;
 }
+
+/** Saved styles are resolved server-side for the authenticated owner. */
+export type GeminiUserSkillPayload = { skillId: string } | OneTimeStyle;
 
 /** Body of `POST /api/gemini/chat`. */
 export interface GeminiChatRequest {

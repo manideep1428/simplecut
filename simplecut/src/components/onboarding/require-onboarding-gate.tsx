@@ -113,8 +113,7 @@ export function RequireOnboardingGate({
 						Complete style onboarding first
 					</h2>
 					<p className="text-muted-foreground text-xs leading-relaxed">
-						Upload 3–10 reference clips so SimpleCut learns your editing style
-						(or choose Skip inside onboarding) before entering your workspace.
+						Add a reference video to learn your editing style, or skip this step and add one in chat later.
 					</p>
 					<Button asChild size="sm" className="gap-1.5">
 						<Link href="/onboarding">

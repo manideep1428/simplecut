@@ -36,8 +36,8 @@ export function BackgroundStyleJobSync() {
 			if (Date.now() - latestJob.updatedAt < 90_000) {
 				toast.success(
 					latestJob.resultSkillName
-						? `Learned your personal style: "${latestJob.resultSkillName}"`
-						: "Your personal editing style skill is ready!",
+						? `Saved "${latestJob.resultSkillName}". Type @ in chat to use it.`
+						: "Your style is ready. Type @ in chat to use it.",
 					{
 						action: {
 							label: "View in Settings",
@@ -100,7 +100,7 @@ export function BackgroundStyleJobSync() {
 						styleProfile: remote.skill.styleProfile,
 						sourceVideos: remote.skill.sourceVideos,
 						userNotes: remote.skill.userNotes,
-						activate: true,
+						activate: false,
 					});
 					return;
 				}

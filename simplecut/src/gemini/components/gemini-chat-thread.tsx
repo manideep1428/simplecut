@@ -191,6 +191,11 @@ const UserTurn = memo(function UserTurn({
 				{message.editTarget && (
 					<GeminiEditTargetSummaryChip summary={message.editTarget} />
 				)}
+				{message.style && "name" in message.style && (
+					<Badge variant="secondary" className="max-w-full self-end">
+						<span className="truncate">Reference style · {message.style.name}</span>
+					</Badge>
+				)}
 				{message.attachments.length > 0 && (
 					<div className="flex max-w-[85%] flex-wrap justify-end gap-1.5 self-end">
 						{message.attachments.map((attachment) => (

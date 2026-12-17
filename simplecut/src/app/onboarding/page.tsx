@@ -5,7 +5,7 @@ export default function OnboardingPage() {
 	return (
 		<RequireAuthGate
 			title="Personalize your editing AI"
-			description="Sign in with WorkOS to upload 3–10 reference videos and let SimpleCut learn your private editing personality."
+			description="Sign in to save a private editing style from 1–10 reference videos."
 		>
 			<StyleOnboardingStudio />
 		</RequireAuthGate>

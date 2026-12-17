@@ -3,7 +3,7 @@ import { mutation, query } from "./_generated/server";
 import { getAuthenticatedIdentity, requireAuthenticatedUser } from "./auth";
 
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB per reference clip
-const MIN_SOURCE_VIDEOS = 3;
+const MIN_SOURCE_VIDEOS = 1;
 const MAX_SOURCE_VIDEOS = 10;
 
 const styleProfileValidator = v.object({
@@ -27,6 +27,31 @@ const sourceVideoValidator = v.object({
   cdnUrl: v.optional(v.string()),
   videoSummary: v.optional(v.string()),
 });
+
+function validateSourceVideos(
+  videos: Array<{ storageKey: string; fileName: string; mimeType: string; sizeBytes: number }>,
+  ownerId: string,
+) {
+  if (videos.length < MIN_SOURCE_VIDEOS || videos.length > MAX_SOURCE_VIDEOS) {
+    throw new Error(`Please provide between ${MIN_SOURCE_VIDEOS} and ${MAX_SOURCE_VIDEOS} reference videos.`);
+  }
+  const prefix = "users/" + ownerId.replace(/[^a-zA-Z0-9_-]/g, "_") + "/onboarding/style-samples/";
+  for (const video of videos) {
+    if (!Number.isSafeInteger(video.sizeBytes) || video.sizeBytes <= 0 || video.sizeBytes > MAX_VIDEO_BYTES) {
+      throw new Error("Reference videos must be nonempty and no larger than 100 MB.");
+    }
+    const mime = video.mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
+    // Older browsers sometimes stored an opaque MIME type for a valid video.
+    const hasVideoExtension = /\.(mp4|mov|webm|m4v|mpeg|mpg|avi|flv|wmv|mkv|3gp)$/i.test(video.fileName);
+    if (!video.fileName.trim() || (!/^video\/.+/.test(mime) &&
+        !((!mime || mime === "application/octet-stream") && hasVideoExtension))) {
+      throw new Error("Only videos can be used as style references.");
+    }
+    if (!video.storageKey.startsWith(prefix) || video.storageKey.includes("..") || video.storageKey.includes("\\")) {
+      throw new Error("This reference video does not belong to your account.");
+    }
+  }
+}
 
 function createUserSkillId(): string {
   return `user-style-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -123,6 +148,7 @@ export const saveGeneratedSkill = mutation({
     sourceVideos: v.array(sourceVideoValidator),
     userNotes: v.optional(v.string()),
     activate: v.optional(v.boolean()),
+    expectedUpdatedAt: v.optional(v.number()),
   },
   handler: async (ctx, args) => {
     const user = await requireAuthenticatedUser(ctx);
@@ -131,28 +157,10 @@ export const saveGeneratedSkill = mutation({
     const description = clampString(args.description, "Description", 1, 500);
     const instructions = clampString(args.instructions, "Instructions", 1, 12000);
 
-    if (
-      args.sourceVideos.length < MIN_SOURCE_VIDEOS ||
-      args.sourceVideos.length > MAX_SOURCE_VIDEOS
-    ) {
-      throw new Error(
-        `Please provide between ${MIN_SOURCE_VIDEOS} and ${MAX_SOURCE_VIDEOS} reference videos.`,
-      );
-    }
-
-    for (const video of args.sourceVideos) {
-      if (video.sizeBytes <= 0 || video.sizeBytes > MAX_VIDEO_BYTES) {
-        throw new Error(
-          `Video "${video.fileName}" exceeds the 100 MB size limit.`,
-        );
-      }
-      if (!video.storageKey.trim()) {
-        throw new Error(`Video "${video.fileName}" is missing a storage key.`);
-      }
-    }
+    validateSourceVideos(args.sourceVideos, user.userId);
 
     const now = Date.now();
-    const shouldActivate = args.activate !== false;
+    const shouldActivate = args.activate === true;
     const requestedSkillId = args.skillId?.trim();
     const existing = requestedSkillId
       ? await ctx.db
@@ -163,6 +171,10 @@ export const saveGeneratedSkill = mutation({
 
     if (existing && existing.ownerId !== user.userId) {
       throw new Error("Skill not found.");
+    }
+
+    if (args.expectedUpdatedAt !== undefined && existing?.updatedAt !== args.expectedUpdatedAt) {
+      throw new Error("This style changed during analysis. Please reload and try again.");
     }
 
     if (shouldActivate) {
@@ -225,7 +237,9 @@ export const saveGeneratedSkill = mutation({
     if (onboarding) {
       await ctx.db.patch(onboarding._id, {
         status: "completed",
-        activeSkillId: shouldActivate ? resolvedSkillId : onboarding.activeSkillId,
+        activeSkillId: shouldActivate
+          ? resolvedSkillId
+          : onboarding.activeSkillId === resolvedSkillId ? undefined : onboarding.activeSkillId,
         updatedAt: now,
       });
     } else {
@@ -246,7 +260,7 @@ export const saveGeneratedSkill = mutation({
         await ctx.db.patch(targetJob._id, {
           status: "completed",
           stage: "completed",
-          message: `Personal skill "${name}" saved and active in your chats.`,
+          message: `Personal skill "${name}" saved. Type @ to use it in chat.`,
           progress: 100,
           resultSkillId: resolvedSkillId,
           resultSkillName: name,
@@ -507,21 +521,7 @@ export const startStyleLearningJob = mutation({
   },
   handler: async (ctx, args) => {
     const user = await requireAuthenticatedUser(ctx);
-    if (
-      args.sourceVideos.length < MIN_SOURCE_VIDEOS ||
-      args.sourceVideos.length > MAX_SOURCE_VIDEOS
-    ) {
-      throw new Error(
-        `Please provide between ${MIN_SOURCE_VIDEOS} and ${MAX_SOURCE_VIDEOS} reference videos.`,
-      );
-    }
-    for (const video of args.sourceVideos) {
-      if (video.sizeBytes <= 0 || video.sizeBytes > MAX_VIDEO_BYTES) {
-        throw new Error(
-          `Video "${video.fileName}" exceeds the 100 MB size limit.`,
-        );
-      }
-    }
+    validateSourceVideos(args.sourceVideos, user.userId);
 
     const now = Date.now();
     const resolvedJobId =
@@ -533,7 +533,7 @@ export const startStyleLearningJob = mutation({
       ownerId: user.userId,
       status: "queued",
       stage: "queued",
-      message: `Preparing ${args.sourceVideos.length} clips to learn your editing style...`,
+      message: `Preparing ${args.sourceVideos.length} reference video${args.sourceVideos.length === 1 ? "" : "s"}...`,
       progress: 5,
       videoCount: args.sourceVideos.length,
       videoNames: args.sourceVideos.map((v) => v.fileName),
@@ -650,6 +650,7 @@ export const retryStyleLearningJob = mutation({
     }
 
     const now = Date.now();
+    validateSourceVideos(existing.sourceVideos, user.userId);
     const nextAttempt = (existing.attemptCount ?? 1) + 1;
     await ctx.db.patch(existing._id, {
       status: "queued",

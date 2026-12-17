@@ -84,8 +84,8 @@ export function UserAccountMenu() {
 		) ?? null;
 	const hasAnyRunningJob = isLearning || Boolean(activeEditJob);
 	const isFailedJob =
-		latestJob?.status === "failed" && !onboardingState?.activeSkill;
-	const activeSkillName = onboardingState?.activeSkill?.name ?? null;
+		latestJob?.status === "failed" && !onboardingState?.skillsCount;
+	const hasSavedStyles = Boolean(onboardingState?.skillsCount);
 
 	return (
 		<div className="flex items-center gap-1.5">
@@ -187,9 +187,9 @@ export function UserAccountMenu() {
 									{user.email}
 								</p>
 							</div>
-							{activeSkillName && !isLearning && (
+							{hasSavedStyles && !isLearning && (
 								<Badge variant="secondary" className="h-5 text-[10px] shrink-0">
-									Style On
+									Style saved
 								</Badge>
 							)}
 						</div>
@@ -299,7 +299,7 @@ export function UserAccountMenu() {
 								<Badge className="h-4 px-1.5 text-[9px] tabular-nums">
 									{latestJob.progress}%
 								</Badge>
-							) : activeSkillName ? (
+							) : hasSavedStyles ? (
 								<CheckCircle2 className="size-3.5 text-emerald-500" />
 							) : null}
 						</Link>
@@ -313,7 +313,7 @@ export function UserAccountMenu() {
 					<DropdownMenuItem asChild>
 						<Link href="/onboarding" className="flex items-center gap-2 cursor-pointer">
 							<Sparkles className="size-3.5 text-primary" />
-							<span>Teach new style (3–10 clips)</span>
+							<span>Learn a new style</span>
 						</Link>
 					</DropdownMenuItem>
 					<DropdownMenuItem disabled className="flex items-center gap-2 text-xs">

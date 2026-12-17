@@ -2,7 +2,7 @@ import { bavkFetch } from "@/lib/bavk-client";
 import { sanitizeUserFacingError } from "./human-error";
 
 export const MAX_ONBOARDING_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MB
-export const MIN_ONBOARDING_VIDEOS = 3;
+export const MIN_ONBOARDING_VIDEOS = 1;
 export const MAX_ONBOARDING_VIDEOS = 10;
 
 export const ALLOWED_ONBOARDING_VIDEO_EXTENSIONS = [
@@ -13,6 +13,8 @@ export const ALLOWED_ONBOARDING_VIDEO_EXTENSIONS = [
 	".mpeg",
 	".mpg",
 	".avi",
+	".flv",
+	".wmv",
 	".mkv",
 	".3gp",
 ] as const;
@@ -118,8 +120,8 @@ export function isSupportedOnboardingVideoFile(file: {
 	name: string;
 	type?: string;
 }): boolean {
-	const mime = (file.type || "").toLowerCase();
-	if (mime.startsWith("video/")) return true;
+	const mime = file.type?.split(";")[0]?.trim().toLowerCase();
+	if (mime && mime !== "application/octet-stream") return /^video\/.+/.test(mime);
 	const lower = file.name.toLowerCase();
 	return ALLOWED_ONBOARDING_VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
@@ -144,7 +146,7 @@ export function validateCandidateVideoFiles<
 			});
 			continue;
 		}
-		if (file.size <= 0) {
+		if (!Number.isSafeInteger(file.size) || file.size <= 0) {
 			rejected.push({
 				name: file.name,
 				reason: "Video file is empty.",
@@ -200,7 +202,7 @@ export function hasSatisfiedOnboardingGate(
 export function extractUserSkillForChat(
 	skill: UserStyleSkillRecord | null | undefined,
 ): ChatPersonalSkillPayload | undefined {
-	if (!skill || !skill.isActive) return undefined;
+	if (!skill) return undefined;
 	return {
 		skillId: skill.skillId,
 		name: skill.name,
@@ -393,9 +395,9 @@ export async function uploadOnboardingVideo({
 	if (!isSupportedOnboardingVideoFile(file)) {
 		throw new Error(`${file.name} is not a supported video file.`);
 	}
-	if (file.size <= 0 || file.size > MAX_ONBOARDING_VIDEO_BYTES) {
+	if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_ONBOARDING_VIDEO_BYTES) {
 		throw new Error(
-			`${file.name} must be under 100 MB (got ${formatBytes(file.size)}).`,
+			`${file.name} must be a nonempty video up to 100 MB (got ${formatBytes(file.size)}).`,
 		);
 	}
 
@@ -420,7 +422,7 @@ export async function uploadOnboardingVideo({
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify({
 				filename: file.name,
-				mimeType: file.type || "video/mp4",
+				mimeType: file.type || "application/octet-stream",
 				fileSize: file.size,
 			}),
 		},
@@ -663,7 +665,7 @@ export async function triggerRetryForStyleJob({
 
 	if (!canStartStyleAnalysis(sourceVideos.length)) {
 		const missingMsg =
-			"This earlier job does not have its saved clips available. Upload 3–10 clips once to run it again.";
+			"This earlier job does not have its saved clips available. Upload at least one reference video to run it again.";
 		await markFailedMutation?.({
 			jobId: reset.jobId,
 			status: "failed",

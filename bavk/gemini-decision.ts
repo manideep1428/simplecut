@@ -65,6 +65,7 @@ function backoff(ms: number, signal: AbortSignal) {
 export function createDecisionRunner(options: {
   client: GoogleGenAI; model: string; fallbackModel?: string; recordId: string;
   signal: AbortSignal; instructions: string; audio: () => Promise<Part>;
+  personalStyle?: string;
   creativeThinking?: ThinkingLevel;
   onRetry?: (stage: string, attempt: number) => void;
   onModelChange?: (stage: string) => void;
@@ -78,6 +79,7 @@ export function createDecisionRunner(options: {
     // The subsequent decisions work from the timed transcript. No need to
     // retransmit the whole recording, unrelated uploads or conversation.
     if (stage === "transcript") parts.push(await options.audio());
+    else if (options.personalStyle) parts.push({ text: options.personalStyle });
     if (preview) parts.push({ inlineData: { mimeType: "image/png", data: Buffer.from(preview).toString("base64") } });
     const contract = shape(z.toJSONSchema(schema, { target: "draft-7" }));
     let correction = "";

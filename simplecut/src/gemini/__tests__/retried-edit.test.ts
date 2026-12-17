@@ -147,7 +147,6 @@ async function withEditWorker(mode: "json" | "sse" | "plugins", exercise: (f: Fi
       spyOn(convex, "getBavkConvexClientForUser").mockReturnValue({
         query: async () => ({ authId: "owner", email: "owner@example.com" }),
       }),
-      spyOn(convex, "convexGetActiveUserSkill").mockResolvedValue(null),
       spyOn(convex, "convexGetProjectOwner").mockResolvedValue("owner"),
       spyOn(convex, "convexListMediaRecords").mockResolvedValue([]),
       spyOn(convex, "convexListProjectMediaJobs").mockResolvedValue([]),

@@ -1,9 +1,9 @@
 "use client";
 
-import { StudioTools } from "@/studio-layers/studio-tools";
-import { PersonalStylePill } from "@/components/onboarding/personal-style-pill";
-
 import { useMemo, useRef } from "react";
+import { useConvexAuth, useQuery } from "convex/react";
+import { Film, Sparkles, X } from "lucide-react";
+import { api } from "@convex/_generated/api";
 import {
 	ArrowDown01Icon,
 	ArrowUp02Icon,
@@ -56,14 +56,17 @@ import {
 	type GeminiThinkingLevel,
 } from "@/gemini/constants";
 import {
-	toggleCursorAgentMode,
-} from "@/gemini/edit/run-edit";
+	hasLearnStyleMention,
+	mentionedStyles,
+	savedStyleMentions,
+} from "@/gemini/plugin-mentions";
 import type { GeminiEditTarget } from "@/gemini/edit/types";
 import { formatClock, GEMINI_LIMITS_LABEL } from "@/gemini/media";
 import { focusGeminiPrompt, GEMINI_PROMPT_INPUT_ID } from "@/gemini/focus";
 import { cn } from "@/utils/ui";
 import { GeminiAttachmentChip } from "./gemini-attachment-chip";
 import { usePluginPicker } from "./plugin-picker";
+import { StyleReferencePanel } from "./style-reference-panel";
 import { GeminiEditTargetChip } from "./gemini-edit-target-chip";
 
 const PROMPT_INPUT_ID = GEMINI_PROMPT_INPUT_ID;
@@ -107,10 +110,21 @@ export function GeminiPromptInput({
 		isEditLockedByUpload(s.tasks, activeProjectId),
 	);
 	const setDraftText = useGeminiChatStore((state) => state.setDraftText);
-	const plugins = usePluginPicker(draftText, setDraftText);
+	const draftStyle = useGeminiChatStore((state) => state.draftStyle);
+	const setDraftStyle = useGeminiChatStore((state) => state.setDraftStyle);
+	const { isAuthenticated, isLoading } = useConvexAuth();
+	const skills = useQuery(api.userSkills.listMine, isAuthenticated ? {} : "skip");
+	const styles = useMemo(() => savedStyleMentions(skills ?? []), [skills]);
+	const plugins = usePluginPicker(draftText, setDraftText, styles);
+	const learning = hasLearnStyleMention(draftText);
+	const styleAction = useRef<HTMLButtonElement>(null);
+	const selected = mentionedStyles(draftText, styles);
+	const stylesLoading = isLoading || (isAuthenticated && !skills);
+	const styleConflict = selected.length + Number(Boolean(draftStyle)) > 1;
 	const formRef = useRef<HTMLFormElement>(null);
 
 	const canSend =
+		!learning && !styleConflict && !(stylesLoading && draftText.includes("@")) &&
 		!isVideoUploadLocked &&
 		isDraftSendable({
 			isGenerating,
@@ -144,21 +158,35 @@ export function GeminiPromptInput({
 			className="w-full min-w-0"
 			onSubmit={(event) => {
 				event.preventDefault();
-				if (canSend) void sendDraft();
+				if (learning) styleAction.current?.click();
+				else if (canSend) void sendDraft({ styles });
 			}}
 		>
 			<div
 				className={cn(
-					"border border-border bg-card shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20",
-					isFullpage ? "rounded-[28px] p-2 sm:p-3" : "rounded-[22px] p-1.5",
+					"border-border bg-card text-card-foreground min-w-0 border shadow-sm transition-colors focus-within:border-primary-strong/60 focus-within:ring-2 focus-within:ring-primary/15",
+					isFullpage ? "rounded-3xl" : "rounded-2xl",
 				)}
 			>
-				<InputGroup
-					className={cn(
-						"border-0 bg-muted/80 ring-0! dark:bg-muted/40",
-						isFullpage ? "rounded-[20px]! sm:rounded-[16px]!" : "rounded-[16px]!",
-					)}
-				>
+				{learning && (
+					<StyleReferencePanel
+						key={activeProjectId}
+						styles={styles}
+						authenticated={isAuthenticated}
+						loading={stylesLoading}
+						actionRef={styleAction}
+					/>
+				)}
+				{draftStyle && (
+					<div className="mx-3 mt-3 flex w-fit max-w-[calc(100%-1.5rem)] items-center gap-1.5 rounded-lg bg-primary/10 py-1 pr-1 pl-2.5 text-xs">
+						<Sparkles className="text-primary-strong size-3.5 shrink-0" />
+						<span className="truncate">Use once · {draftStyle.name}</span>
+						<InputGroupButton size="icon-xs" aria-label="Remove reference style" onClick={() => setDraftStyle(null)}>
+							<X />
+						</InputGroupButton>
+					</div>
+				)}
+				<InputGroup className="rounded-[inherit]! border-0 bg-transparent ring-0! dark:bg-transparent">
 					{editTarget ? (
 						<InputGroupAddon align="block-start" className="min-w-0 max-w-full px-3.5 pt-3 pb-1">
 							<GeminiEditTargetChip target={editTarget} />
@@ -184,15 +212,15 @@ export function GeminiPromptInput({
 						placeholder={
 							editTarget
 								? "Describe the change, e.g. “make the sky a sunset”"
-								: "Describe your edit or type @ to choose a plugin"
+								: "Describe your edit or type @ for styles and plugins"
 						}
 						aria-label={editTarget ? "Describe the edit" : "Message Gemini"}
 						maxLength={GEMINI_MAX_PROMPT_CHARS}
 						className={cn(
-							"w-full min-w-0 leading-relaxed placeholder:text-muted-foreground/60 focus:outline-none",
+							"w-full min-w-0 bg-transparent text-foreground leading-relaxed placeholder:text-muted-foreground focus:outline-none dark:bg-transparent",
 							isFullpage
-								? "min-h-24 sm:min-h-28 max-h-72 px-5 pt-4 pb-2 text-[0.95rem]"
-								: "min-h-24 sm:min-h-28 max-h-64 px-4 pt-3.5 pb-2 text-sm",
+								? "min-h-24 max-h-72 px-5 pt-4 pb-2 text-[0.95rem] md:text-[0.95rem]"
+								: "min-h-20 max-h-52 px-3.5 pt-3.5 pb-2 text-sm md:text-sm",
 						)}
 						onKeyDown={(event) => {
 							if (plugins.keyDown(event)) return;
@@ -206,41 +234,27 @@ export function GeminiPromptInput({
 							}
 						}}
 					/>
-					<InputGroupAddon align="block-end" className={cn("flex w-full min-w-0 flex-wrap items-center gap-1.5", isFullpage ? "px-4 pt-1 pb-3" : "px-3 pt-1 pb-2.5")}>
-						<AttachMenu onUploadFromComputer={onUploadFromComputer} />
-						{isFullpage ? (
+					<InputGroupAddon align="block-end" className={cn("flex w-full min-w-0 flex-wrap items-center gap-1.5", isFullpage ? "px-3 pt-1 pb-3" : "px-2.5 pt-1 pb-2.5")}>
+						<AttachMenu
+							onUploadFromComputer={onUploadFromComputer}
+							onAddReference={() => {
+								if (!learning) setDraftText(`@learn-style ${draftText}`);
+								focusGeminiPrompt();
+							}}
+						/>
+						{isFullpage && (
 							<InputGroupButton
 								type="button"
 								size="sm"
 								variant="outline"
 								onClick={onUploadFromComputer}
-								className="h-8 shrink-0 gap-1.5 rounded-lg border border-border/50 px-3 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+								className="h-8 shrink-0 gap-1.5 rounded-full border-border bg-transparent px-3 text-xs font-medium text-foreground hover:bg-accent dark:bg-transparent"
 							>
 								<HugeiconsIcon icon={Upload04Icon} className="size-3.5" />
 								<span>Upload</span>
 							</InputGroupButton>
-						) : (
-							<InputGroupButton
-								type="button"
-								size="sm"
-								variant="outline"
-								aria-disabled="true"
-								aria-label="Cursor Agent Mode (A) - Under Construction"
-								title="Cursor Agent Mode (A) is currently under construction"
-								className="h-8 max-w-full shrink-0 gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
-								onClick={toggleCursorAgentMode}
-							>
-								<span className="text-[0.75rem] font-black tracking-tight leading-none font-mono">
-									A
-								</span>
-								<span className="truncate text-[0.65rem] font-medium">
-									Under construction
-								</span>
-							</InputGroupButton>
 						)}
 						{!editTarget && <ThinkingLevelMenu />}
-						{!editTarget && <StudioTools />}
-						{!editTarget && <PersonalStylePill />}
 						{isGenerating ? (
 							<InputGroupButton
 								type="button"
@@ -267,6 +281,7 @@ export function GeminiPromptInput({
 					</InputGroupAddon>
 				</InputGroup>
 			</div>
+			{styleConflict && <p role="alert" className="mt-1.5 px-1 text-xs text-destructive">Choose one style per edit. Remove the extra style to send.</p>}
 			{(!isFullpage || isVideoUploadLocked || isCapturingTarget || editTarget || hasFailedUpload || isUploading) && (
 				<p
 					className="text-muted-foreground mt-1.5 px-1 text-[0.65rem]/snug break-words"
@@ -295,8 +310,10 @@ function getEditHint({
 
 function AttachMenu({
 	onUploadFromComputer,
+	onAddReference,
 }: {
 	onUploadFromComputer: () => void;
+	onAddReference: () => void;
 }) {
 	const assets = useEditor((editor) => editor.media.getAssets());
 	const mediaAssets = useMemo(
@@ -315,14 +332,26 @@ function AttachMenu({
 					<InputGroupButton
 						size="icon-sm"
 						variant="outline"
-						className="size-8 shrink-0 rounded-full border border-border/50 hover:bg-accent"
-						aria-label="Attach video, audio or photo"
+						className="size-8 shrink-0 rounded-full border-border bg-transparent hover:bg-accent dark:bg-transparent"
+						aria-label="Attach media or add a reference video"
 					/>
 				}
 			>
 				<HugeiconsIcon icon={PlusSignIcon} />
 			</DropdownMenuTrigger>
 			<DropdownMenuContent side="top" align="start" className="w-64">
+				<DropdownMenuItem onClick={onAddReference} className="cursor-pointer gap-2.5 py-2">
+					<Film className="text-primary-strong" />
+					<span className="flex flex-col">
+						<span className="font-medium">Add reference</span>
+						<span className="text-muted-foreground text-[0.7rem]">Video only · 100 MB max per file</span>
+					</span>
+				</DropdownMenuItem>
+				<DropdownMenuItem onClick={onUploadFromComputer}>
+					<HugeiconsIcon icon={Upload04Icon} />
+					Upload from computer…
+				</DropdownMenuItem>
+				<DropdownMenuSeparator />
 				<DropdownMenuGroup>
 					<DropdownMenuLabel>Project media</DropdownMenuLabel>
 					{mediaAssets.length === 0 ? (
@@ -348,11 +377,6 @@ function AttachMenu({
 						))
 					)}
 				</DropdownMenuGroup>
-				<DropdownMenuSeparator />
-				<DropdownMenuItem onClick={onUploadFromComputer}>
-					<HugeiconsIcon icon={Upload04Icon} />
-					Upload from computer…
-				</DropdownMenuItem>
 			</DropdownMenuContent>
 		</DropdownMenu>
 	);
@@ -373,7 +397,7 @@ function ThinkingLevelMenu() {
 						size="sm"
 						variant="outline"
 						aria-label={`Thinking level: ${current.label}`}
-						className="h-8 shrink-0 gap-1.5 rounded-full border border-border/50 px-2.5 text-xs font-medium hover:bg-accent"
+						className="h-8 shrink-0 gap-1.5 rounded-full border-border bg-transparent px-2.5 text-xs font-medium text-foreground hover:bg-accent dark:bg-transparent"
 					/>
 				}
 			>

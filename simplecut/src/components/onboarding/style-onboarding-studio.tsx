@@ -46,6 +46,7 @@ import {
 	validateCandidateVideoFiles,
 } from "@/lib/style-onboarding";
 import { cn } from "@/utils/ui";
+import { savedStyleMentions } from "@/gemini/plugin-mentions";
 
 interface UploadItem {
 	id: string;
@@ -70,7 +71,7 @@ function TopStepper({
 }) {
 	const steps: Array<{ id: OnboardingStage; num: number; label: string }> = [
 		{ id: "welcome", num: 1, label: "Welcome" },
-		{ id: "upload", num: 2, label: "Upload 3–10 Clips" },
+		{ id: "upload", num: 2, label: "Add references" },
 		{ id: "journey", num: 3, label: "Start Journey" },
 	];
 
@@ -470,14 +471,13 @@ export function StyleOnboardingStudio() {
 	};
 
 	const canLeaveToProjects = hasSatisfiedOnboardingGate(onboardingState);
-	const activeSkill = onboardingState?.activeSkill as
-		| UserStyleSkillRecord
-		| null
-		| undefined;
+	const skills = (onboardingState?.skills ?? []) as UserStyleSkillRecord[];
 	const activeJob =
 		latestJob && (!startedJobId || latestJob.jobId === startedJobId)
 			? latestJob
 			: null;
+	const learnedSkill = skills.find((skill) => skill.skillId === activeJob?.resultSkillId);
+	const mention = savedStyleMentions(skills).find((item) => item.skillId === learnedSkill?.skillId);
 	const isJobRunning =
 		activeJob?.status === "queued" || activeJob?.status === "running";
 
@@ -575,10 +575,9 @@ export function StyleOnboardingStudio() {
 										Video Editor
 									</h1>
 									<p className="text-muted-foreground text-sm leading-relaxed sm:text-base">
-										Edit timelines, captions, color, sound effects, and motion
-										layers naturally with AI. Next, bring 3–10 sample clips so
-										SimpleCut learns <em>your</em> signature editing style in
-										the background.
+										Add a reference video to learn your cuts, captions, color,
+										and pacing. Save your style privately and type @ in chat
+										whenever you want to use it.
 									</p>
 								</div>
 
@@ -592,9 +591,8 @@ export function StyleOnboardingStudio() {
 												Teaches AI Your Cuts, Look & Pacing
 											</p>
 											<p className="text-muted-foreground mt-0.5">
-												Gemini watches your 3–10 videos alongside our full skill
-												catalog and creates a private skill strictly for your
-												account.
+												Start with one clip. You can add more references later
+												from Settings → Personality.
 											</p>
 										</div>
 									</div>
@@ -621,7 +619,7 @@ export function StyleOnboardingStudio() {
 										onClick={() => setStage("upload")}
 										className="gap-2 rounded-full px-6"
 									>
-										<span>Bring Your Style</span>
+										<span>Add reference videos</span>
 										<ArrowRight className="size-4" />
 									</Button>
 									<Button
@@ -709,7 +707,7 @@ export function StyleOnboardingStudio() {
 						</motion.section>
 					)}
 
-					{/* STEP 2: UPLOAD 3–10 REFERENCE VIDEOS (< 100 MB EACH) */}
+					{/* STEP 2: ADD REFERENCE VIDEOS */}
 					{stage === "upload" && (
 						<motion.section
 							key="stage-upload"
@@ -723,15 +721,13 @@ export function StyleOnboardingStudio() {
 								<div className="space-y-1.5">
 									<div className="inline-flex items-center gap-1.5 text-xs font-medium text-primary">
 										<Film className="size-3.5" />
-										<span>Step 2 of 3 · Bring Your Reference Clips</span>
+										<span>Step 2 of 3 · Add Reference Videos</span>
 									</div>
 									<h2 className="text-2xl font-semibold tracking-tight">
-										Upload 3–10 reference videos (under 100 MB each)
+										Upload 1–10 reference videos
 									</h2>
 									<p className="text-muted-foreground text-xs leading-relaxed sm:text-sm">
-										Gemini AI will inspect all uploaded clips from storage in a
-										background job, match them with SimpleCut’s skills, and save
-										a personal skill only for your chats.
+										Up to 100 MB per video. SimpleCut learns a private style you can mention in any project.
 									</p>
 								</div>
 								<Badge
@@ -801,10 +797,10 @@ export function StyleOnboardingStudio() {
 								<p className="text-sm font-medium">
 									{items.length >= MAX_ONBOARDING_VIDEOS
 										? "Maximum 10 clips selected"
-										: "Drop 3 to 10 reference videos here, or click to browse"}
+										: "Drop videos here or click to browse"}
 								</p>
 								<p className="text-muted-foreground mt-1 text-xs">
-									MP4, MOV, WebM, MKV or AVI · Each file strictly under 100 MB
+									MP4, MOV, WebM, MKV or AVI · Up to 100 MB each
 								</p>
 							</div>
 
@@ -994,9 +990,9 @@ export function StyleOnboardingStudio() {
 										</h2>
 										<p className="text-muted-foreground text-sm leading-relaxed">
 											{isJobRunning
-												? `SimpleCut is watching your ${activeJob?.videoCount ?? readyVideos.length} clips in a background job and crafting your private editing skill. Track it anytime from your profile icon or Settings → Personality.`
+												? `SimpleCut is learning your style in the background. Track progress in Settings → Personality.`
 												: activeJob?.status === "completed"
-													? `Gemini finished analyzing your ${activeJob.videoCount} clips and saved "${activeJob.resultSkillName ?? "your personal skill"}" strictly for your AI chats.`
+													? `Your private style is ready. Type ${mention ? "@" + mention.name : "@"} in chat to apply it to an edit.`
 													: activeJob?.status === "failed"
 														? toHumanOnboardingError(
 																activeJob.error || activeJob.message,
@@ -1107,7 +1103,7 @@ export function StyleOnboardingStudio() {
 												Agent Chat + Studio Timeline
 											</p>
 											<p className="text-[11px] text-white/75">
-												Your personal skill auto-applies in every chat
+												Type @ to choose a style for an edit
 											</p>
 										</div>
 									</div>
@@ -1122,7 +1118,7 @@ export function StyleOnboardingStudio() {
 												Live Status in Profile & Settings
 											</p>
 											<p className="text-[11px] text-white/75">
-												Inspect Style DNA or toggle anytime in Personality
+												Edit saved styles and add more references in Settings
 											</p>
 										</div>
 									</div>
@@ -1130,16 +1126,16 @@ export function StyleOnboardingStudio() {
 							</div>
 
 							{/* If job completed while user stayed on screen, show learned DNA cleanly */}
-							{activeJob?.status === "completed" && activeSkill && (
+							{activeJob?.status === "completed" && learnedSkill && mention && (
 								<div className="border-border/70 bg-card/70 rounded-3xl border p-6">
 									<div className="mb-4 flex items-center justify-between gap-2">
 										<div className="flex items-center gap-2">
 											<Badge className="gap-1">
 												<Lock className="size-3" />
-												Active in Your AI Chats
+												@{mention.name}
 											</Badge>
 											<h3 className="text-sm font-semibold">
-												{activeSkill.name}
+												{learnedSkill.name}
 											</h3>
 										</div>
 										<Button asChild size="sm" variant="outline">
@@ -1148,7 +1144,7 @@ export function StyleOnboardingStudio() {
 											</Link>
 										</Button>
 									</div>
-									<StyleProfileSummary styleProfile={activeSkill.styleProfile} />
+									<StyleProfileSummary styleProfile={learnedSkill.styleProfile} />
 								</div>
 							)}
 						</motion.section>
