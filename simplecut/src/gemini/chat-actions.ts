@@ -50,6 +50,7 @@ import {
 	type GeminiModelMessage,
 	type GeminiUserMessage,
 } from "./chat-store";
+import { attachedFileObjects } from "./attachment-preview";
 import {
 	deleteGeminiFile,
 	uploadGeminiFile,
@@ -108,7 +109,6 @@ const UPLOAD_REUSE_MARGIN_MS = 60 * 60 * 1000;
 const PROBE_TIMEOUT_MS = 10_000;
 
 const uploadControllers = new Map<string, AbortController>();
-const attachedFileObjects = new Map<string, File>();
 const uploadedBackendVideos = new Map<string, string>();
 const displayedJobTools = new Set<string>();
 const syncedServerTextByJob = new Map<string, string>();
@@ -444,9 +444,7 @@ async function resolveActiveVideoFilename({
 
 	// A named attachment is already available to the model and its server-side tools.
 	// Re-uploading to /api/upload would supply a temporary filename from a different request.
-	if (userMessage.attachments.some(att =>
-		(att.kind === "video" || att.kind === "audio") && att.fileName,
-	)) {
+	if (userMessage.attachments.some(att => att.fileName)) {
 		return { projectId: EditorCore.getInstance().project.getActiveOrNull()?.metadata.id };
 	}
 
@@ -1279,11 +1277,12 @@ function applyBackendToolResult({
 		...toolFallbackPatch({ message, fallbackText, preserveStreamedText, failed }),
 		transform: {
 			backend: "hono",
-			mode: toolName === "render_narrated_animation"
+			mode: toolName === "render_narrated_animation" || toolName === "render_2d_short"
 				? "narrated_animation"
 				: toolName === "video_effects" || result.tool === "video_effects"
 					? "video_effects"
 					: "hono_direct",
+			...(toolName === "render_2d_short" && { pipeline: toolName }),
 			decision: "hono_direct",
 			reasoning: undefined,
 			veoStarted: false,
@@ -1353,17 +1352,21 @@ async function describeSource({
 			file: asset.file,
 			name: asset.name,
 			sourceKey: `asset:${asset.id}`,
-			kind: asset.type === "image" ? undefined : asset.type,
-			durationSeconds: asset.duration,
+			kind: asset.type,
+			durationSeconds: asset.type === "image" ? undefined : asset.duration,
 		};
 	}
 
 	const { file } = source;
+	const sourceKey = `file:${file.name}:${file.size}:${file.lastModified}`;
+	if (resolveGeminiMediaType({ mimeType: file.type, fileName: file.name })?.kind === "image") {
+		return { file, name: file.name, sourceKey, kind: "image" };
+	}
 	const probe = await probeMedia({ file });
 	return {
 		file,
 		name: file.name,
-		sourceKey: `file:${file.name}:${file.size}:${file.lastModified}`,
+		sourceKey,
 		kind:
 			probe.hasVideo === undefined
 				? undefined
@@ -1384,11 +1387,6 @@ export async function attachMedia({
 	sources: GeminiAttachmentSource[];
 }) {
 	for (const source of sources) {
-		if (source.type === "asset" && source.asset.type === "image") {
-			toast.error(`${source.asset.name} is an image. Attach video or audio.`);
-			continue;
-		}
-
 		const described = await describeSource({ source });
 		const { file, name, sourceKey, durationSeconds } = described;
 		const state = getState();
@@ -1432,7 +1430,7 @@ export async function attachMedia({
 		const attachedSeconds = state.draftAttachments
 			.filter((item) => item.kind === media.kind)
 			.reduce((total, item) => total + (item.durationSeconds ?? 0), 0);
-		if (attachedSeconds + (durationSeconds ?? 0) > maxSeconds) {
+		if (media.kind !== "image" && attachedSeconds + (durationSeconds ?? 0) > maxSeconds) {
 			toast.error(`Too much ${media.kind} for one message`, {
 				description: `Gemini accepts up to ${maxSeconds / 3600} hours of ${media.kind} per message.`,
 			});
@@ -1456,8 +1454,8 @@ export async function attachMedia({
 			progress: canReuse ? 1 : 0,
 			fileName: canReuse ? previous.fileName : undefined,
 		};
-		state.addDraftAttachment(attachment);
 		attachedFileObjects.set(attachment.id, file);
+		state.addDraftAttachment(attachment);
 
 		if (!canReuse) void uploadAttachment({ attachment, file });
 	}
@@ -1730,6 +1728,7 @@ export async function sendDraft() {
 	const state = getState();
 	if (!isDraftSendable(state)) return;
 	const draftPrompt = state.draftText.trim();
+	const hasPluginMention = /(?:^|\s)@[\w-]/.test(draftPrompt);
 	const wantsTimelinePlugin = isTimelinePluginPrompt(draftPrompt);
 	const editorForSkill = EditorCore.getInstance();
 	const wantsStudioLayers = Boolean(getActiveStudioSkill(editorForSkill.project.getActiveOrNull()?.settings)) ||
@@ -1762,7 +1761,7 @@ export async function sendDraft() {
 					isSoundEffectPrompt(draftPrompt) ||
 					isRemoveAudioPrompt(draftPrompt) ||
 					isFaceswapPrompt(draftPrompt)));
-		if (!isToolOrCaptionStyleOnVideo && !state.draftAttachments.length) {
+		if (!hasPluginMention && !isToolOrCaptionStyleOnVideo && !state.draftAttachments.length) {
 			await sendEdit();
 			return;
 		}
@@ -1844,6 +1843,7 @@ export async function sendDraft() {
 	}
 
 	const wantsAgentEffectTools =
+		hasPluginMention ||
 		wantsTimelinePlugin ||
 		wantsStudioLayers ||
 		userMessage.attachments.length > 0 ||
@@ -1875,7 +1875,7 @@ export async function sendDraft() {
 		}
 	}
 
-	if (!wantsTimelinePlugin && !wantsStudioLayers && isCaptionStylePrompt(userMessage.text) && hasExistingCaptions && !isSoundEffectPrompt(userMessage.text)) {
+	if (!hasPluginMention && !wantsTimelinePlugin && !wantsStudioLayers && isCaptionStylePrompt(userMessage.text) && hasExistingCaptions && !isSoundEffectPrompt(userMessage.text)) {
 		try {
 			const editor = EditorCore.getInstance();
 			const { summary, applied } = await runCaptionAiEditTurn({
@@ -2293,6 +2293,7 @@ export function syncChatProject({ projectId }: { projectId: string }) {
 	for (const attachment of state.draftAttachments) {
 		removeAttachment({ id: attachment.id });
 	}
+	attachedFileObjects.clear();
 	forgetEdits();
 	state.switchProjectConversation({ projectId });
 }

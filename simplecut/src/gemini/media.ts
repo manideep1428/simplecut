@@ -4,7 +4,7 @@ import {
 	GEMINI_MAX_VIDEO_SECONDS,
 } from "./constants";
 
-export type GeminiMediaKind = "video" | "audio";
+export type GeminiMediaKind = "video" | "audio" | "image";
 
 /** Video MIME types listed in the video understanding docs. */
 export const GEMINI_VIDEO_MIME_TYPES = [
@@ -38,7 +38,7 @@ export const GEMINI_AUDIO_MIME_TYPES = [
 
 export type GeminiVideoMimeType = (typeof GEMINI_VIDEO_MIME_TYPES)[number];
 export type GeminiAudioMimeType = (typeof GEMINI_AUDIO_MIME_TYPES)[number];
-export type GeminiMediaMimeType = GeminiVideoMimeType | GeminiAudioMimeType;
+export type GeminiMediaMimeType = GeminiVideoMimeType | GeminiAudioMimeType | GeminiImageMimeType;
 
 /** Image MIME types Gemini reads, from the image understanding docs. */
 export const GEMINI_IMAGE_MIME_TYPES = [
@@ -50,11 +50,10 @@ export const GEMINI_IMAGE_MIME_TYPES = [
 ] as const;
 
 export type GeminiImageMimeType = (typeof GEMINI_IMAGE_MIME_TYPES)[number];
-/** Anything `/api/gemini/files` accepts: chat media plus images to edit. */
-export type GeminiUploadMimeType = GeminiMediaMimeType | GeminiImageMimeType;
+export type GeminiUploadMimeType = GeminiMediaMimeType;
 
 export const GEMINI_SUPPORTED_FORMATS_LABEL =
-	"MP4, MOV, WebM, AVI, MPEG, FLV, WMV or 3GP video, or MP3, WAV, M4A, AAC, FLAC, OGG, Opus or AIFF audio";
+	"MP4, MOV, WebM, AVI, MPEG, FLV, WMV or 3GP video, MP3, WAV, M4A, AAC, FLAC, OGG, Opus or AIFF audio, or PNG, JPEG, WebP, HEIC or HEIF photos";
 
 export const GEMINI_LIMITS_LABEL = `Video up to ${GEMINI_MAX_VIDEO_SECONDS / 3600} h, audio up to ${GEMINI_MAX_AUDIO_SECONDS / 3600} h, ${GEMINI_MAX_FILE_BYTES / 1_000_000_000} GB per file`;
 
@@ -83,6 +82,12 @@ const MIME_ALIASES: Readonly<Record<string, GeminiMediaMimeType>> = {
 
 // Files restored from project storage have no MIME type, only a name.
 const EXTENSION_MIME_TYPES: Readonly<Record<string, GeminiMediaMimeType>> = {
+	jpg: "image/jpeg",
+	jpeg: "image/jpeg",
+	png: "image/png",
+	webp: "image/webp",
+	heic: "image/heic",
+	heif: "image/heif",
 	mp4: "video/mp4",
 	m4v: "video/mp4",
 	mpeg: "video/mpeg",
@@ -116,7 +121,7 @@ const AUDIO_ONLY_TYPES: Readonly<Record<string, GeminiAudioMimeType>> = {
 export function isGeminiMediaMimeType(
 	value: string,
 ): value is GeminiMediaMimeType {
-	return VIDEO_MIME_TYPES.has(value) || AUDIO_MIME_TYPES.has(value);
+	return VIDEO_MIME_TYPES.has(value) || AUDIO_MIME_TYPES.has(value) || isGeminiImageMimeType(value);
 }
 
 export function isGeminiImageMimeType(
@@ -128,7 +133,7 @@ export function isGeminiImageMimeType(
 export function isGeminiUploadMimeType(
 	value: string,
 ): value is GeminiUploadMimeType {
-	return isGeminiMediaMimeType(value) || isGeminiImageMimeType(value);
+	return isGeminiMediaMimeType(value);
 }
 
 function getKind({
@@ -136,7 +141,7 @@ function getKind({
 }: {
 	mimeType: GeminiMediaMimeType;
 }): GeminiMediaKind {
-	return VIDEO_MIME_TYPES.has(mimeType) ? "video" : "audio";
+	return isGeminiImageMimeType(mimeType) ? "image" : VIDEO_MIME_TYPES.has(mimeType) ? "video" : "audio";
 }
 
 /**
@@ -186,6 +191,7 @@ export function getGeminiLimitError({
 		return `Files must be ${formatBytes({ bytes: GEMINI_MAX_FILE_BYTES })} or smaller (Files API limit).`;
 	}
 
+	if (kind === "image") return null;
 	const maxSeconds =
 		kind === "video" ? GEMINI_MAX_VIDEO_SECONDS : GEMINI_MAX_AUDIO_SECONDS;
 	if (durationSeconds !== undefined && durationSeconds > maxSeconds) {

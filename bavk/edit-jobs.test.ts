@@ -644,6 +644,7 @@ Body text`;
       "video-captions-and-sfx",
     ]);
     expect(Object.keys(BUNDLED_PLUGIN_SKILLS)).toEqual([
+      "2d-animations",
       "audio-mix",
       "clip-motion",
       "html-motion",

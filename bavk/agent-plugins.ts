@@ -21,6 +21,8 @@ import type { BundledSkillSource } from "./bundled-assets";
 export interface AgentPlugin {
   /** Unique kebab-case id, e.g. "social-video". */
   name: string;
+  /** Human-readable @ mention. The registry ID stays stable across renames. */
+  displayName?: string;
   version: string;
   description: string;
   /** Trusted instructions applied when a skill from this plugin is selected. */
@@ -35,6 +37,7 @@ export interface AgentPlugin {
 
 export interface LoadedPlugin {
   name: string;
+  displayName: string;
   version: string;
   description: string;
   tools: string[];
@@ -95,6 +98,8 @@ export function loadPlugin(plugin: AgentPlugin): LoadedPlugin | null {
   }
   const loaded: LoadedPlugin = {
     name: plugin.name,
+    displayName: plugin.displayName ?? plugin.name.split("-").map(word =>
+      word === "html" ? "HTML" : word.charAt(0).toUpperCase() + word.slice(1)).join(" "),
     version: plugin.version,
     description: plugin.description,
     tools,
@@ -106,6 +111,15 @@ export function loadPlugin(plugin: AgentPlugin): LoadedPlugin | null {
 
 export function listPlugins(): LoadedPlugin[] {
   return Array.from(PLUGIN_REGISTRY.values());
+}
+
+// Match only the current user's message. Media, previous turns and file
+// names are never parsed for plugin choices.
+export function mentionedPlugins(text: string) {
+  return listPlugins().filter(plugin => [plugin.displayName, plugin.name].some(name => {
+    const literal = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp("(?:^|\\s)@" + literal + "(?=$|[\\s,.:;!?])", "i").test(text);
+  }));
 }
 
 /**

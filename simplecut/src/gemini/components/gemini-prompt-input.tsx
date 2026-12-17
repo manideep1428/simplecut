@@ -8,7 +8,7 @@ import {
 	ArrowDown01Icon,
 	ArrowUp02Icon,
 	BrainIcon,
-	CursorMagicSelection02Icon,
+	Image02Icon,
 	MusicNote03Icon,
 	PlusSignIcon,
 	StopIcon,
@@ -63,6 +63,7 @@ import { formatClock, GEMINI_LIMITS_LABEL } from "@/gemini/media";
 import { focusGeminiPrompt, GEMINI_PROMPT_INPUT_ID } from "@/gemini/focus";
 import { cn } from "@/utils/ui";
 import { GeminiAttachmentChip } from "./gemini-attachment-chip";
+import { usePluginPicker } from "./plugin-picker";
 import { GeminiEditTargetChip } from "./gemini-edit-target-chip";
 
 const PROMPT_INPUT_ID = GEMINI_PROMPT_INPUT_ID;
@@ -106,6 +107,7 @@ export function GeminiPromptInput({
 		isEditLockedByUpload(s.tasks, activeProjectId),
 	);
 	const setDraftText = useGeminiChatStore((state) => state.setDraftText);
+	const plugins = usePluginPicker(draftText, setDraftText);
 	const formRef = useRef<HTMLFormElement>(null);
 
 	const canSend =
@@ -142,122 +144,129 @@ export function GeminiPromptInput({
 			className="w-full min-w-0"
 			onSubmit={(event) => {
 				event.preventDefault();
-				void sendDraft();
+				if (canSend) void sendDraft();
 			}}
 		>
-			<InputGroup
+			<div
 				className={cn(
-					"!rounded-2xl border border-input/60 bg-muted/20 dark:bg-muted/15 shadow-sm transition-all focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20",
-					isFullpage && "border-border/80 bg-card/90 backdrop-blur-md shadow-md",
+					"border border-border bg-card shadow-sm transition-colors focus-within:border-primary/50 focus-within:ring-2 focus-within:ring-primary/20",
+					isFullpage ? "rounded-[28px] p-2 sm:p-3" : "rounded-[22px] p-1.5",
 				)}
 			>
-				{editTarget ? (
-					<InputGroupAddon align="block-start" className="min-w-0 max-w-full px-3.5 pt-3 pb-1">
-						<GeminiEditTargetChip target={editTarget} />
-					</InputGroupAddon>
-				) : (
-					draftAttachments.length > 0 && (
-						<InputGroupAddon align="block-start" className="min-w-0 max-w-full flex-wrap gap-1.5 px-3.5 pt-3 pb-1">
-							{draftAttachments.map((attachment) => (
-								<GeminiAttachmentChip
-									key={attachment.id}
-									attachment={attachment}
-									onRemove={() => removeAttachment({ id: attachment.id })}
-								/>
-							))}
-						</InputGroupAddon>
-					)
-				)}
-				<InputGroupTextarea
-					id={PROMPT_INPUT_ID}
-					value={draftText}
-					onChange={(event) => setDraftText(event.target.value)}
-					placeholder={
-						editTarget
-							? "Describe the change, e.g. “make the sky a sunset”"
-							: isFullpage
-								? "How can I help you today?"
-								: "Ask Gemini 4 Neon to chat, edit, caption, transform, score, or swap faces..."
-					}
-					aria-label={editTarget ? "Describe the edit" : "Message Gemini"}
-					maxLength={GEMINI_MAX_PROMPT_CHARS}
+				<InputGroup
 					className={cn(
-						"w-full min-w-0 leading-relaxed placeholder:text-muted-foreground/60 focus:outline-none",
-						isFullpage
-							? "min-h-24 sm:min-h-28 max-h-72 px-5 pt-4 pb-2 text-[0.95rem]"
-							: "min-h-24 sm:min-h-28 max-h-64 px-4 pt-3.5 pb-2 text-sm",
+						"border-0 bg-muted/80 ring-0! dark:bg-muted/40",
+						isFullpage ? "rounded-[20px]! sm:rounded-[16px]!" : "rounded-[16px]!",
 					)}
-					onKeyDown={(event) => {
-						if (
-							event.key === "Enter" &&
-							!event.shiftKey &&
-							!event.nativeEvent.isComposing
-						) {
-							event.preventDefault();
-							formRef.current?.requestSubmit();
+				>
+					{editTarget ? (
+						<InputGroupAddon align="block-start" className="min-w-0 max-w-full px-3.5 pt-3 pb-1">
+							<GeminiEditTargetChip target={editTarget} />
+						</InputGroupAddon>
+					) : (
+						draftAttachments.length > 0 && (
+							<InputGroupAddon align="block-start" className="mx-2.5 w-auto max-h-40 min-w-0 flex-wrap gap-2 overflow-y-auto border-b border-border/70 px-1.5 pt-3 pb-2">
+								{draftAttachments.map((attachment) => (
+									<GeminiAttachmentChip
+										key={attachment.id}
+										attachment={attachment}
+										onRemove={() => removeAttachment({ id: attachment.id })}
+									/>
+								))}
+							</InputGroupAddon>
+						)
+					)}
+					{plugins.picker}
+					<InputGroupTextarea
+						{...plugins.inputProps}
+						id={PROMPT_INPUT_ID}
+						value={draftText}
+						placeholder={
+							editTarget
+								? "Describe the change, e.g. “make the sky a sunset”"
+								: "Describe your edit or type @ to choose a plugin"
 						}
-					}}
-				/>
-				<InputGroupAddon align="block-end" className={cn("flex w-full min-w-0 flex-wrap items-center gap-1.5", isFullpage ? "px-4 pt-1 pb-3" : "px-3 pt-1 pb-2.5")}>
-					<AttachMenu onUploadFromComputer={onUploadFromComputer} />
-					{isFullpage ? (
-						<InputGroupButton
-							type="button"
-							size="sm"
-							variant="outline"
-							onClick={onUploadFromComputer}
-							className="h-8 shrink-0 gap-1.5 rounded-lg border border-border/50 px-3 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
-						>
-							<HugeiconsIcon icon={Upload04Icon} className="size-3.5" />
-							<span>Upload</span>
-						</InputGroupButton>
-					) : (
-						<InputGroupButton
-							type="button"
-							size="sm"
-							variant="outline"
-							aria-disabled="true"
-							aria-label="Cursor Agent Mode (A) - Under Construction"
-							title="Cursor Agent Mode (A) is currently under construction"
-							className="h-8 max-w-full shrink-0 gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
-							onClick={toggleCursorAgentMode}
-						>
-							<span className="text-[0.75rem] font-black tracking-tight leading-none font-mono">
-								A
-							</span>
-							<span className="truncate text-[0.65rem] font-medium">
-								Under construction
-							</span>
-						</InputGroupButton>
-					)}
-					{!editTarget && <ThinkingLevelMenu />}
-					{!editTarget && <StudioTools />}
-					{!editTarget && <PersonalStylePill />}
-					{isGenerating ? (
-						<InputGroupButton
-							type="button"
-							size="icon-sm"
-							variant="default"
-							className="size-8 ml-auto shrink-0 rounded-full bg-destructive text-destructive-foreground hover:bg-destructive/90 shadow-sm"
-							aria-label="Stop"
-							onClick={stopGenerating}
-						>
-							<HugeiconsIcon icon={StopIcon} className="size-4" />
-						</InputGroupButton>
-					) : (
-						<InputGroupButton
-							type="submit"
-							size="icon-sm"
-							variant="default"
-							className="size-8 ml-auto shrink-0 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm disabled:opacity-30"
-							aria-label="Send"
-							disabled={!canSend}
-						>
-							<HugeiconsIcon icon={ArrowUp02Icon} className="size-4" />
-						</InputGroupButton>
-					)}
-				</InputGroupAddon>
-			</InputGroup>
+						aria-label={editTarget ? "Describe the edit" : "Message Gemini"}
+						maxLength={GEMINI_MAX_PROMPT_CHARS}
+						className={cn(
+							"w-full min-w-0 leading-relaxed placeholder:text-muted-foreground/60 focus:outline-none",
+							isFullpage
+								? "min-h-24 sm:min-h-28 max-h-72 px-5 pt-4 pb-2 text-[0.95rem]"
+								: "min-h-24 sm:min-h-28 max-h-64 px-4 pt-3.5 pb-2 text-sm",
+						)}
+						onKeyDown={(event) => {
+							if (plugins.keyDown(event)) return;
+							if (
+								event.key === "Enter" &&
+								!event.shiftKey &&
+								!event.nativeEvent.isComposing
+							) {
+								event.preventDefault();
+								formRef.current?.requestSubmit();
+							}
+						}}
+					/>
+					<InputGroupAddon align="block-end" className={cn("flex w-full min-w-0 flex-wrap items-center gap-1.5", isFullpage ? "px-4 pt-1 pb-3" : "px-3 pt-1 pb-2.5")}>
+						<AttachMenu onUploadFromComputer={onUploadFromComputer} />
+						{isFullpage ? (
+							<InputGroupButton
+								type="button"
+								size="sm"
+								variant="outline"
+								onClick={onUploadFromComputer}
+								className="h-8 shrink-0 gap-1.5 rounded-lg border border-border/50 px-3 text-xs font-medium text-muted-foreground hover:bg-accent hover:text-foreground"
+							>
+								<HugeiconsIcon icon={Upload04Icon} className="size-3.5" />
+								<span>Upload</span>
+							</InputGroupButton>
+						) : (
+							<InputGroupButton
+								type="button"
+								size="sm"
+								variant="outline"
+								aria-disabled="true"
+								aria-label="Cursor Agent Mode (A) - Under Construction"
+								title="Cursor Agent Mode (A) is currently under construction"
+								className="h-8 max-w-full shrink-0 gap-1.5 rounded-full border border-border bg-muted/40 px-2.5 text-xs font-medium text-muted-foreground hover:bg-muted/70 hover:text-foreground"
+								onClick={toggleCursorAgentMode}
+							>
+								<span className="text-[0.75rem] font-black tracking-tight leading-none font-mono">
+									A
+								</span>
+								<span className="truncate text-[0.65rem] font-medium">
+									Under construction
+								</span>
+							</InputGroupButton>
+						)}
+						{!editTarget && <ThinkingLevelMenu />}
+						{!editTarget && <StudioTools />}
+						{!editTarget && <PersonalStylePill />}
+						{isGenerating ? (
+							<InputGroupButton
+								type="button"
+								size="icon-sm"
+								variant="default"
+								className="size-8 ml-auto shrink-0 rounded-full bg-destructive text-destructive-foreground hover:bg-destructive/90 shadow-sm"
+								aria-label="Stop"
+								onClick={stopGenerating}
+							>
+								<HugeiconsIcon icon={StopIcon} className="size-4" />
+							</InputGroupButton>
+						) : (
+							<InputGroupButton
+								type="submit"
+								size="icon-sm"
+								variant="default"
+								className="size-8 ml-auto shrink-0 rounded-full bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm disabled:opacity-30"
+								aria-label="Send"
+								disabled={!canSend}
+							>
+								<HugeiconsIcon icon={ArrowUp02Icon} className="size-4" />
+							</InputGroupButton>
+						)}
+					</InputGroupAddon>
+				</InputGroup>
+			</div>
 			{(!isFullpage || isVideoUploadLocked || isCapturingTarget || editTarget || hasFailedUpload || isUploading) && (
 				<p
 					className="text-muted-foreground mt-1.5 px-1 text-[0.65rem]/snug break-words"
@@ -294,7 +303,7 @@ function AttachMenu({
 		() =>
 			assets.filter(
 				(asset) =>
-					!asset.ephemeral && (asset.type === "video" || asset.type === "audio"),
+					!asset.ephemeral && (asset.type === "video" || asset.type === "audio" || asset.type === "image"),
 			),
 		[assets],
 	);
@@ -307,7 +316,7 @@ function AttachMenu({
 						size="icon-sm"
 						variant="outline"
 						className="size-8 shrink-0 rounded-full border border-border/50 hover:bg-accent"
-						aria-label="Attach video or audio"
+						aria-label="Attach video, audio or photo"
 					/>
 				}
 			>
@@ -317,7 +326,7 @@ function AttachMenu({
 				<DropdownMenuGroup>
 					<DropdownMenuLabel>Project media</DropdownMenuLabel>
 					{mediaAssets.length === 0 ? (
-						<DropdownMenuItem disabled>No video or audio yet</DropdownMenuItem>
+						<DropdownMenuItem disabled>No project media yet</DropdownMenuItem>
 					) : (
 						mediaAssets.map((asset) => (
 							<DropdownMenuItem
@@ -327,10 +336,10 @@ function AttachMenu({
 								}
 							>
 								<HugeiconsIcon
-									icon={asset.type === "video" ? Video01Icon : MusicNote03Icon}
+									icon={asset.type === "image" ? Image02Icon : asset.type === "video" ? Video01Icon : MusicNote03Icon}
 								/>
 								<span className="min-w-0 flex-1 truncate">{asset.name}</span>
-								{asset.duration !== undefined && (
+								{asset.type !== "image" && asset.duration !== undefined && (
 									<DropdownMenuShortcut className="tracking-normal tabular-nums">
 										{formatClock({ seconds: asset.duration })}
 									</DropdownMenuShortcut>

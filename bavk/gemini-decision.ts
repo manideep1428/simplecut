@@ -38,13 +38,29 @@ function failure(error: unknown) {
   const parameter = message.match(/\b(response_?json_?schema|response_?schema|response_?mime_?type|additionalProperties|minLength|maxLength|inline_?data|mime_?type|system_?instruction|max_?output_?tokens|thinking_?config)\b/i)?.[0];
   const code = message.match(/\b(INVALID_ARGUMENT|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|UNAVAILABLE|DEADLINE_EXCEEDED|NOT_FOUND)\b/i)?.[0];
   const http = code?.toUpperCase() === "INVALID_ARGUMENT" ? 400 : status;
+  if (http === 429 || code?.toUpperCase() === "RESOURCE_EXHAUSTED") {
+    return { reason: "rate_limit", detail: "429", retry: true };
+  }
   return { reason: "provider", detail: [http, code, parameter].filter(Boolean).join(" "), retry: http === 400 || http === 503 };
+}
+
+function backoff(ms: number, signal: AbortSignal) {
+  signal.throwIfAborted();
+  return new Promise<void>((resolve, reject) => {
+    const stop = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", stop, { once: true });
+  });
 }
 
 export function createDecisionRunner(options: {
   client: GoogleGenAI; model: string; fallbackModel?: string; recordId: string;
   signal: AbortSignal; instructions: string; audio: () => Promise<Part>;
   creativeThinking?: ThinkingLevel;
+  onRetry?: (stage: string, attempt: number) => void;
 }): Decide {
   const { client, signal, recordId, instructions } = options;
   let model = options.model;
@@ -58,6 +74,7 @@ export function createDecisionRunner(options: {
     if (preview) parts.push({ inlineData: { mimeType: "image/png", data: Buffer.from(preview).toString("base64") } });
     const contract = shape(z.toJSONSchema(schema, { target: "draft-7" }));
     let correction = "";
+    let throttleRetries = 0;
     for (let attempt = 1; ; attempt++) {
       signal.throwIfAborted();
       try {
@@ -84,8 +101,17 @@ export function createDecisionRunner(options: {
       } catch (error) {
         signal.throwIfAborted();
         const { reason, detail, retry } = failure(error);
-        const retrying = attempt === 1 && retry;
+        const throttled = reason === "rate_limit";
+        const retrying = retry && (throttled ? throttleRetries < 2 : attempt - throttleRetries === 1);
         console.warn("[GeminiDecision]", { recordId, stage, model, attempt, useSchema, reason, detail, retrying });
+        if (throttled) {
+          if (!retrying) throw new DecisionError("Gemini is rate limited during " + stage + ". Please retry in a minute.");
+          // Retry just this decision. Do not re-run the plugin, discard its
+          // validated JSON schema or switch the rest of the edit to Flash.
+          options.onRetry?.(stage, ++throttleRetries);
+          await backoff(1000 * 2 ** (throttleRetries - 1) + Math.random() * 400, signal);
+          continue;
+        }
         if (!retrying) {
           const message = reason === "provider" ? "Gemini could not process the " + stage + " request (" + detail + ")."
             : "Gemini returned an invalid " + stage + " twice. Please retry the edit.";

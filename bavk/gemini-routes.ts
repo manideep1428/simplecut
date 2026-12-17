@@ -4,6 +4,7 @@
  */
 import { Hono } from "hono";
 import { createDecisionRunner } from "./gemini-decision";
+import { mentionedPlugins } from "./agent-plugins";
 import { PLAN_EDIT, REPLY, parseEditPlan, parseReply, planDeclaration, planningBrief, replyDeclaration, toolArguments, type EditStep } from "./agent-plan";
 import { createHmac, randomUUID } from "node:crypto";
 import { copyFile, open, readFile, rm, stat } from "node:fs/promises";
@@ -152,6 +153,7 @@ function emitEditJobEvent(jobId: string, event: Record<string, unknown>) {
 
 const TOOL_LABELS: Record<string, string> = {
   render_narrated_animation: "Narrated animation",
+  render_2d_short: "2D Animations",
   veo_video_generate: "Video generation",
   hono_media_transform: "Media conversion",
   caption: "Transcription and captions",
@@ -179,7 +181,7 @@ function toolLabel(name: string) {
 // These steps delegate creative work to a separate model or perform a
 // well-defined action. Keep the selected reasoning level for creative decisions.
 const ROUTINE_TOOLS = new Set([
-  "render_narrated_animation", "open_live_preview", "open_studio_editor",
+  "render_narrated_animation", "render_2d_short", "open_live_preview", "open_studio_editor",
   "undo_last_edit", "remove_audio", "list_available_effects",
 ]);
 const QUICK_THINKING = { thinkingLevel: ThinkingLevel.LOW, includeThoughts: false };
@@ -249,6 +251,8 @@ function getMimeFromFilename(filename: string): string {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
   };
   return map[ext] || "application/octet-stream";
 }
@@ -1105,7 +1109,15 @@ export async function executeGeminiChatLoop({
   let usage: GeminiUsage | undefined;
   let emittedMainText = false;
   const suggestedSkills = matchSkillsByTrigger(promptText);
-  const activeSkills: typeof suggestedSkills = [];
+  const selected = mentionedPlugins(promptText);
+  const activeSkills: typeof suggestedSkills = selected.filter(plugin => plugin.skills.length === 1).flatMap(plugin =>
+    plugin.skills.flatMap(name => getSkill(name) ?? []));
+  if (selected.length) {
+    baseInstruction += "\nExplicit user plugin choices override default routing. For an edit, include a compatible tool " +
+      "from each selected plugin in plan_edit. Use reply_without_edit for questions or missing input. " +
+      JSON.stringify(selected.map(({ displayName, tools, skills }) => ({ displayName, tools, skills })));
+    send({ type: "progress", step: "Using " + selected.map(p => p.displayName).join(", ") });
+  }
   const brief = planningBrief() + "\nOptional keyword hints: " + suggestedSkills.map(s => s.name).join(", ");
   let plan: EditStep[] | undefined;
   let stepIndex = 0;
@@ -1250,7 +1262,11 @@ export async function executeGeminiChatLoop({
       }
       if (call.name === PLAN_EDIT) {
         try {
-          plan = parseEditPlan(call.args, activeSkills);
+          const proposed = parseEditPlan(call.args, activeSkills);
+          const omitted = selected.find(plugin => plugin.tools.length &&
+            !proposed.some(step => plugin.tools.includes(step.tool)));
+          if (omitted) throw new Error("Use " + omitted.displayName + " for this edit. Choose " + omitted.tools.join(" or ") + ".");
+          plan = proposed;
         } catch (error) {
           reject(error instanceof Error ? error.message : "Invalid edit plan.");
           continue;
@@ -1297,7 +1313,7 @@ export async function executeGeminiChatLoop({
       if (tool.requiresMedia === "audio" && (!lastAudio || !existsSync(lastAudio))) {
         throw new Error("Attach a voice recording before requesting this animation.");
       }
-      if (tool.name === "render_narrated_animation" && isWorkersRuntime() && (!projectId || !ownerId || !getWorkerObjectStore())) {
+      if (["render_narrated_animation", "render_2d_short"].includes(tool.name) && isWorkersRuntime() && (!projectId || !ownerId || !getWorkerObjectStore())) {
         throw new Error("Open a project with media storage before rendering a narrated video.");
       }
       if (tool.requiresMedia === "audio-or-video" && !lastVideo && !lastAudio) {
@@ -1316,6 +1332,10 @@ export async function executeGeminiChatLoop({
         decide: createDecisionRunner({
           client: roundResult.client, model: roundResult.model, fallbackModel: GEMINI_AGENT_FALLBACK_MODELS[0],
           recordId, signal, instructions: step?.skills.map(renderSkillContent).join("\n") ?? "",
+          onRetry: (stage, attempt) => send({
+            type: "progress", toolName: call.name, step: "Gemini is busy",
+            detail: "Retrying " + stage + " (" + attempt + " of 2)",
+          }),
           creativeThinking: (baseGenerationConfig.thinkingConfig as { thinkingLevel?: ThinkingLevel } | undefined)?.thinkingLevel,
           audio: async () => {
             if (!lastAudio || statSyncOrZero(lastAudio) > MAX_INLINE_MEDIA_BYTES) {
@@ -1371,7 +1391,7 @@ export async function executeGeminiChatLoop({
       }
       if (toolResult.musicFilename) toolResult.audioFilename = toolResult.musicFilename;
       if (toolResult.maskedVideoFilename) toolResult.videoFilename = toolResult.maskedVideoFilename;
-      if (["remove_audio", "video_effects", "render_narrated_animation", "veo_video_generate"].includes(call.name)
+      if (["remove_audio", "video_effects", "render_narrated_animation", "render_2d_short", "veo_video_generate"].includes(call.name)
         && !toolResult.videoFilename) throw new Error(call.name + " did not produce a video.");
       if (call.name === "hono_media_transform" && !toolResult.videoFilename && !toolResult.audioFilename) {
         throw new Error("The transformation did not produce any media.");
@@ -1449,7 +1469,7 @@ export async function executeGeminiChatLoop({
   // multimodal round just to rephrase it or list internal filenames.
   const directResult = executedTools.length === 1 && executedTools[0]!.result;
   if ((directResult && directResult.videoFilename && directResult.message) ||
-    executedTools.some(item => item.toolName === "render_narrated_animation" || item.toolName === "compose_studio_layers")) {
+    executedTools.some(item => ["render_narrated_animation", "render_2d_short", "compose_studio_layers"].includes(item.toolName))) {
     const text = buildMainOutputFallbackFromTools(executedTools);
     send({ type: "text", text });
     contents.push({ role: "model", parts: [{ text }] });
@@ -3217,18 +3237,22 @@ geminiRoutes.get("/files/content", async (c) => {
   }
 
   const local = resolveBavkFilePath(name);
+  const uploaded = c.req.query("source") === "upload";
+  const bucket = getWorkerObjectStore();
+  if (bucket && (uploaded || local)) {
+    const owner = getRequestUserContext(c).userId;
+    if (!owner) return jsonError({ status: 401, message: "Sign in to preview this attachment." });
+    const object = await bucket.get(attachmentStorageKey(owner, name));
+    if (!object) return jsonError({ status: 404, message: "Uploaded file not found." });
+    return new Response(object.body, {
+      headers: {
+        "Content-Type": object.httpMetadata?.contentType ?? local?.mimeType ?? "application/octet-stream",
+        "Content-Length": String(object.size), "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+      }
+    });
+  }
   if (local) {
-    const bucket = getWorkerObjectStore();
-    if (bucket) {
-      const object = await bucket.get(attachmentStorageKey(getRequestUserContext(c).userId, name));
-      if (!object) return jsonError({ status: 404, message: "Uploaded file not found." });
-      return new Response(object.body, {
-        headers: {
-          "Content-Type": object.httpMetadata?.contentType ?? local.mimeType,
-          "Content-Length": String(object.size), "Cache-Control": "no-store",
-        }
-      });
-    }
     if (!existsSync(local.filePath)) {
       return jsonError({ status: 404, message: "Uploaded file not found." });
     }
@@ -3243,6 +3267,7 @@ geminiRoutes.get("/files/content", async (c) => {
     });
   }
 
+  if (uploaded) return jsonError({ status: 404, message: "This attachment is no longer available." });
   const apiKey = getGeminiApiKey();
   if (!apiKey) return missingKeyResponse();
 

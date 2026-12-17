@@ -112,6 +112,7 @@ export function bavkApiUrl(raw: string): URL | null {
 
 export function isPublicBavkPath(path: string) {
 	return path === "/api/health" || path === "/api/convex/health" ||
+		path === "/api/workflow/plugins" ||
 		path === "/api/effects/registry" || path.startsWith("/api/audio/openverse/");
 }
 

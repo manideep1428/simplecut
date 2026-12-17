@@ -76,6 +76,7 @@ export function GeminiTransformCard({
 	const isVeo = transform.mode === "veo_generate" || transform.decision === "veo" || transform.veoStarted;
 	const isVideoEffects = transform.mode === "video_effects";
 	const isAnimation = transform.mode === "narrated_animation";
+	const isShort = isAnimation && transform.pipeline === "render_2d_short";
 
 	const [cues, setCues] = useState(transform.captions || []);
 	const [applied, setApplied] = useState(Boolean(transform.details?.trackId));
@@ -180,7 +181,7 @@ export function GeminiTransformCard({
 						? "Human-Depth Mask & Face Swap Pipeline"
 						: isVideoEffects
 							? "Face-Tracking Effects"
-							: isAnimation ? "Narrated 2D animation" : "Edited Video Output";
+							: isShort ? "2D Animations" : isAnimation ? "Narrated 2D animation" : "Edited Video Output";
 
 	const icon = isCaption
 		? MusicNote03Icon
@@ -208,7 +209,7 @@ export function GeminiTransformCard({
 						? "Face Swap"
 						: isVideoEffects
 							? "Effects"
-							: isAnimation ? "720p MP4" : "Rendered";
+							: isShort ? "1080 × 1920 MP4" : isAnimation ? "720p MP4" : "Rendered";
 
 	const details = transform.details as Record<string, any> | undefined;
 

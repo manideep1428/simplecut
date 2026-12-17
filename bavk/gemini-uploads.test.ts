@@ -36,6 +36,35 @@ function postAudio(body: Uint8Array, headers: Record<string, string> = {}) {
 }
 
 describe("Gemini uploads on Cloudflare", () => {
+  it("previews a saved Files API upload from the owner's storage without calling Google", async () => {
+    const owner = spyOn(auth, "getRequestUserContext").mockReturnValue({ userId: "owner" });
+    const network = spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network request"));
+    const bucket = {
+      async get(key: string) {
+        return key === "_attachments/owner/files/voice"
+          ? { body: new Response(audio).body, size: audio.length, httpMetadata: { contentType: "audio/mpeg" } }
+          : null;
+      },
+    };
+    const preview = () => runtime.withWorkerBindings({ MEDIA_BUCKET: bucket }, () =>
+      geminiRoutes.request("/files/content?source=upload&name=files%2Fvoice"));
+    try {
+      const result = await preview();
+      expect(result.status).toBe(200);
+      expect(result.headers.get("content-type")).toBe("audio/mpeg");
+      expect(result.headers.get("cache-control")).toContain("no-store");
+      expect(new Uint8Array(await result.arrayBuffer())).toEqual(audio);
+      owner.mockReturnValue({ userId: "other" });
+      expect((await preview()).status).toBe(404);
+      owner.mockReturnValue({});
+      expect((await preview()).status).toBe(401);
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      network.mockRestore();
+      owner.mockRestore();
+    }
+  });
+
   it("serves saved edit ranges via the local origin only for their owner", async () => {
     const provider = new storage.BunnyStorageProvider({
       storageZone: "fixture", accessKey: "test", cdnUrl: "https://example.invalid",

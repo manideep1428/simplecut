@@ -103,7 +103,7 @@ export function GeminiChatSurface({
 
 	const { isDragOver, dragProps, openFilePicker, fileInputProps } =
 		useFileUpload({
-			accept: "video/*,audio/*",
+			accept: "video/*,audio/*,image/png,image/jpeg,image/webp,image/heic,image/heif",
 			multiple: true,
 			onFilesSelected: handleFilesSelected,
 		});
@@ -161,7 +161,7 @@ export function GeminiChatSurface({
 						isDragOver && "opacity-100",
 					)}
 				>
-					Drop video or audio to attach &amp; edit
+					Drop videos, audio or photos to attach
 				</div>
 			</div>
 		</MessageScrollerProvider>

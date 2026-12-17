@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Sandbox } from "e2b";
 import type { GoogleGenAI } from "@google/genai";
-import { initAgentExtensions } from "../../agent-plugins";
+import { initAgentExtensions, mentionedPlugins } from "../../agent-plugins";
 import { BUNDLED_PLUGIN_SKILLS } from "../../bundled-assets";
 import { executeGeminiChatLoop } from "../../gemini-routes";
 import { INSTALLED_PLUGINS } from "../index";
@@ -15,17 +15,25 @@ initAgentExtensions({ plugins: INSTALLED_PLUGINS, skillsDir: join(import.meta.di
 const shot = { start: 0, motif: "city", title: "Welcome to Paris", caption: "A new beginning", palette: "paper" };
 const { start, ...visual } = shot;
 const scene = { ...shot, motif: "sunrise" };
-const name = "render_narrated_animation";
+const shortShot = {
+  setting: "city", sky: "night", pose: "point", emotion: "happy", outfitColor: "#094B84",
+  prop: "clock", cue: "Paris", shapes: [{ kind: "triangle", color: "#FACB27", x: 680, y: 410, width: 100, height: 90 }],
+};
 const audio = Buffer.from("synthetic narration");
 const stages = ["inspect", "preview", "preview", "render", "verify"];
-const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "local" | "fallback" | "malformed" | "forbidden" | "wrong_count") => {
-  const local = scenario === "local";
+const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "local" | "fallback" | "malformed" | "forbidden" | "wrong_count" | "short" | "local_short" | "throttled") => {
+  const local = scenario === "local" || scenario === "local_short";
+  const short = scenario === "short" || scenario === "local_short";
+  const name = short ? "render_2d_short" : "render_narrated_animation";
+  const reference = short ? "story-format.md" : "storyboard.md";
+  const revised = short ? { ...shortShot, emotion: "excited" } : { ...visual, motif: "sunrise" };
   const dir = mkdtempSync(join(tmpdir(), "story-test-"));
   const source = join(dir, "narration.mp3");
   const voice = local ? readFileSync(process.env.SIMPLECUT_TEST_MP3!) : audio;
   writeFileSync(source, voice);
   const sandboxPath = (path: string) => join(dir, path.replace("/workspace/", ""));
   mkdirSync(join(dir, "in/references"), { recursive: true });
+  for (const folder of ["fonts", "engine"]) mkdirSync(join(dir, "in", folder));
   mkdirSync(join(dir, "out"));
   const runs: string[] = [];
   const progress: string[] = [];
@@ -51,17 +59,18 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
     },
     commands: {
       async run(command: string) {
-        const action = command.match(/render\.py (inspect|preview|render|verify)$/)?.[1];
+        const action = command.match(/(?:render|short)\.py (inspect|preview|render|verify)$/)?.[1];
         let stdout = "";
         if (action) {
           runs.push(action);
           if (local) {
-            const run = Bun.spawnSync(["python", join(dir, "in", "render.py"), action]);
-            if (run.exitCode) throw new Error(run.stderr.toString());
+            const run = Bun.spawnSync([process.env.SIMPLECUT_TEST_PYTHON || "python",
+              join(dir, "in", short ? "short.py" : "render.py"), action]);
+            if (run.exitCode) { console.error(run.stderr.toString()); throw new Error("Render failed"); }
             stdout = run.stdout.toString();
           } else if (action === "inspect") stdout = JSON.stringify({ duration: 2, pauses: [] });
           else if (action === "verify") stdout = JSON.stringify({
-            duration: scenario === "invalid" ? 1 : 2, video: "h264", audio: "aac", width: 1280, height: 720, bytes: video.length,
+            duration: scenario === "invalid" ? 1 : 2, video: "h264", audio: "aac", width: short ? 1080 : 1280, height: short ? 1920 : 720, bytes: video.length,
           });
         }
         return { exitCode: 0, stdout, stderr: "" };
@@ -71,17 +80,28 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
   } as unknown as Sandbox));
   let round = 0;
   let decisions = 0;
+  let throttled = false;
   const model = { models: {
     async *generateContentStream({ config }: any) {
-      const call = ++round === 1
-        ? { name: "plan_edit", args: { steps: [{ tool: name, skills: ["narrated-animation"] }] } }
+      // Simulate an incorrect landscape plan first. It must never execute.
+      round++;
+      if (short && round === 1) {
+        expect(config.systemInstruction).toContain("2D Animations");
+        yield { candidates: [{ content: { parts: [{ functionCall: {
+          name: "plan_edit", args: { steps: [{ tool: "render_narrated_animation", skills: [] }] },
+        } }] } }] };
+        return;
+      }
+      const planning = round === (short ? 2 : 1);
+      const call = planning
+        ? { name: "plan_edit", args: { steps: [{ tool: name, skills: short ? [] : ["narrated-animation"] }] } }
         : { name, args: { brief: "Animate the voiceover." } };
-      if (round === 1) {
+      if (planning) {
         expect(config.systemInstruction).toContain("narrated-animation");
-        expect(config.systemInstruction).not.toContain("<reference path=");
+        if (!short) expect(config.systemInstruction).not.toContain("<reference path=");
       } else {
         expect(config.systemInstruction).toContain("<plugin_rules>");
-        expect(config.systemInstruction).toContain('path="references/storyboard.md"');
+        expect(config.systemInstruction).toContain('path="references/' + reference + '"');
         expect(config.tools[0].functionDeclarations.map((d: any) => d.name)).toEqual([name]);
       }
       yield { candidates: [{ content: { parts: [{ functionCall: call }] } }] };
@@ -100,9 +120,14 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
         expect(JSON.stringify(config.responseJsonSchema)).not.toMatch(/minLength|maxLength|additionalProperties|\$schema/);
         expect(config.responseMimeType).toBe("application/json");
       }
+      if (scenario === "throttled" && !throttled) {
+        throttled = true;
+        throw Object.assign(new Error("RESOURCE_EXHAUSTED"), { status: 429 });
+      }
       decisions++;
       if (decisions === 1) {
         expect(parts[0].inlineData.mimeType).toBe("audio/mpeg");
+        if (short) return { text: JSON.stringify({ captions: [{ start: 0, text: "Welcome to Paris" }] }) };
         return { text: JSON.stringify({ lines: ["Welcome to Paris"] }) };
       }
       expect(parts.some((p: any) => p.inlineData?.mimeType === "audio/mpeg")).toBe(false);
@@ -115,13 +140,13 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
       if (scenario === "malformed" && decisions === 2) return { text: "{" };
       if (scenario === "wrong_count" && decisions === 2) return { text: JSON.stringify({ scenes: [] }) };
       if (decisions === 2 || (fallback && decisions === 3)) {
-        return { text: JSON.stringify({ scenes: [visual] }) };
+        return { text: JSON.stringify({ scenes: [short ? shortShot : visual] }) };
       }
       expect(parts.at(-2).inlineData.mimeType).toBe("image/png");
       if (scenario === "cancel") controller.abort();
       const approved = decisions === (fallback ? 5 : 4) && scenario !== "denied";
       return { text: JSON.stringify({ approved, feedback: approved ? "Good" : "Revise",
-        changes: approved ? [] : [{ ...visual, motif: "sunrise", number: 1 }] }) };
+        changes: approved ? [] : [{ ...revised, number: 1 }] }) };
     },
   } } as unknown as GoogleGenAI;
   let output = "";
@@ -130,14 +155,14 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
       clientCandidates: [model], modelCandidates: ["story-fixture"], baseGenerationConfig: {},
       baseInstruction: "Use the selected plugin.", targetAudioPath: source,
       initialContents: [{ role: "user", parts: [{ inlineData: { mimeType: "audio/mpeg", data: voice.toString("base64") } }] }],
-      promptText: "Draw what I'm saying in this recording", interactionId: crypto.randomUUID(),
+      promptText: (short ? "@2D Animations " : "") + "Draw what I'm saying in this recording", interactionId: crypto.randomUUID(),
       signal: controller.signal, send(event) {
         if (event.type === "progress") progress.push(event.step);
         if (event.type === "tool_result") results.push(event.result);
         if (event.type === "text") text.push(event.text);
       },
     });
-    if (["success", "local", "malformed", "fallback", "wrong_count"].includes(scenario)) {
+    if (short || ["success", "local", "malformed", "fallback", "wrong_count", "throttled"].includes(scenario)) {
       await job;
       expect(results).toHaveLength(1);
       expect(results[0]).toMatchObject({ tool: name, success: true, sceneCount: 1 });
@@ -146,7 +171,9 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
       expect(text.join("")).toContain("Rendered and verified");
       expect(runs).toEqual(stages);
       expect(progress).toContain("Checking revised scenes");
-      expect(JSON.parse(readFileSync(join(dir, "in/story.json"), "utf8")).scenes).toEqual([scene]);
+      if (scenario === "throttled") expect(progress.filter(step => step === "Gemini is busy")).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(dir, "in/story.json"), "utf8")).scenes)
+        .toEqual([short ? { ...revised, start: 0 } : scene]);
     } else {
       if (scenario === "forbidden") {
         await expect(job).rejects.toThrow("Gemini could not process the storyboard request (403 responseJsonSchema).");
@@ -164,9 +191,9 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
     }
     expect(JSON.parse(readFileSync(join(dir, "in/transcript.json"), "utf8"))[0]).toMatchObject({ start: 0, text: "Welcome to Paris" });
     expect(readFileSync(join(dir, "in/voice"))).toEqual(voice);
-    expect(readFileSync(join(dir, "in/SKILL.md"), "utf8")).toContain("Narrated animation");
+    expect(readFileSync(join(dir, "in/SKILL.md"), "utf8")).toContain(short ? "2D Animations" : "Narrated animation");
     expect(readFileSync(join(dir, "in/rules.md"), "utf8")).toContain("actual narration");
-    expect(readFileSync(join(dir, "in/references/storyboard.md"), "utf8")).toContain("Storyboard format");
+    expect(readFileSync(join(dir, "in/references", reference), "utf8")).toContain(short ? "Story format" : "Storyboard format");
     expect(create).toHaveBeenCalledTimes(1);
     expect(kills).toBe(1);
   } finally {
@@ -200,3 +227,12 @@ for (const scenario of ["success", "denied", "invalid", "cancel", "fallback", "m
   test("one narration workspace with preview review and cleanup – " + scenario, () => harness(scenario));
 }
 test.if(Boolean(process.env.SIMPLECUT_TEST_MP3))("actual Python renderer and FFmpeg with synthetic MP3", () => harness("local"), 60000);
+test("@ mentions match registered names, never email addresses or prefixes", () => {
+  expect(mentionedPlugins("Make it with @2D Animations.")[0]?.tools).toEqual(["render_2d_short"]);
+  expect(mentionedPlugins("@2d-animations")[0]?.displayName).toBe("2D Animations");
+  expect(mentionedPlugins("person@2d-animations.com @2d animationsExtra")).toEqual([]);
+});
+test("2D Animations rejects the wrong plan and uses the selected engine exactly once", () => harness("short"), 20000);
+test("a 429 retries only the transcript with its schema and keeps the same workspace", () => harness("throttled"), 20000);
+test.if(Boolean(process.env.SIMPLECUT_TEST_MP3 && process.env.SIMPLECUT_TEST_PYTHON))(
+  "renders and verifies the bundled 9:16 engine with real FFmpeg", () => harness("local_short"), 90000);

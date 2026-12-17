@@ -7,6 +7,7 @@ import {
 	Copy01Icon,
 	CursorMagicSelection02Icon,
 	GoogleGeminiIcon,
+	Image02Icon,
 	Loading03Icon,
 	MusicNote03Icon,
 	RepeatIcon,
@@ -151,7 +152,7 @@ function GeminiEmptyState() {
 					</EmptyMedia>
 					<EmptyTitle>Ask Gemini 4 Neon about your footage</EmptyTitle>
 					<EmptyDescription>
-						Attach video or audio from this project or your computer.{" "}
+						Attach videos, audio or photos from this project or your computer.{" "}
 						{GEMINI_LIMITS_LABEL}. Neon automatically calls tools for captions, video transforms, face swap, music, effects, or generation.
 					</EmptyDescription>
 				</EmptyHeader>
@@ -330,7 +331,7 @@ const ModelTurn = memo(function ModelTurn({
 							{!isActive && !tools.length && message.processingSteps > 0 && (
 								<TraceLine className="px-0.5 text-[11px]">
 									<TraceIcon>
-										<HugeiconsIcon icon={subject === "audio" ? MusicNote03Icon : subject === "video" ? Video01Icon : BrainIcon} />
+										<HugeiconsIcon icon={subject === "audio" ? MusicNote03Icon : subject === "video" ? Video01Icon : subject === "image" ? Image02Icon : BrainIcon} />
 									</TraceIcon>
 									<TraceTitle>Analyzed {subject}</TraceTitle>
 									<TraceDescription className="font-mono text-[10px]">

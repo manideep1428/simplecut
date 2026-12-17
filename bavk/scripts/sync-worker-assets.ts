@@ -37,7 +37,17 @@ const pluginSkills = Object.fromEntries(subdirectories("plugins").flatMap(plugin
   return skills.length ? [[plugin, skills]] : [];
 }));
 
+const shortsAssets = Object.fromEntries([
+  "short.py", "engine/__init__.py", "engine/kit.py", "engine/env.py", "engine/fx.py", "engine/props.py",
+  "fonts/CaveatBrush-Regular.ttf", "fonts/Kalam-Bold.ttf", "fonts/PermanentMarker-Regular.ttf",
+  "fonts/LICENSE-Apache.txt", "fonts/OFL.txt", "CREDITS.md",
+].map(name => {
+  const path = "plugins/2d-animations/" + name;
+  return ["2d-animations/" + name, name.endsWith(".ttf")
+    ? readFileSync(join(root, path)).toString("base64") : readAsset(path)];
+}));
 const textAssets = {
+  ...shortsAssets,
   "story-animation/render.py": readAsset("plugins/story-animation/skills/narrated-animation/scripts/render.py"),
   "html-motion/templates/paris.html": readAsset("plugins/html-motion/templates/paris.html"),
   "html-motion/templates/brush-underline.html": readAsset("plugins/html-motion/templates/brush-underline.html"),

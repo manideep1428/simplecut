@@ -12,7 +12,7 @@ export function analysisSubject(previous?: GeminiChatMessage) {
 	if (previous?.role !== "user" || !previous.attachments.length) return "request";
 	const kinds = new Set(previous.attachments.map((item) => item.kind));
 	if (kinds.size > 1) return "media";
-	return kinds.has("audio") ? "audio" : "video";
+	return kinds.has("image") ? "image" : kinds.has("audio") ? "audio" : "video";
 }
 
 export function turnOutput(message: GeminiModelMessage) {
