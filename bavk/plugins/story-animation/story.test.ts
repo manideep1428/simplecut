@@ -21,9 +21,9 @@ const shortShot = {
 };
 const audio = Buffer.from("synthetic narration");
 const stages = ["inspect", "preview", "preview", "render", "verify"];
-const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "local" | "fallback" | "malformed" | "forbidden" | "wrong_count" | "short" | "local_short" | "throttled") => {
+const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "local" | "fallback" | "malformed" | "forbidden" | "wrong_count" | "short" | "local_short" | "throttled" | "review_access") => {
   const local = scenario === "local" || scenario === "local_short";
-  const short = scenario === "short" || scenario === "local_short";
+  const short = scenario === "short" || scenario === "local_short" || scenario === "review_access";
   const name = short ? "render_2d_short" : "render_narrated_animation";
   const reference = short ? "story-format.md" : "storyboard.md";
   const revised = short ? { ...shortShot, emotion: "excited" } : { ...visual, motif: "sunrise" };
@@ -81,6 +81,7 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
   let round = 0;
   let decisions = 0;
   let throttled = false;
+  let reviewDenied = false;
   const model = { models: {
     async *generateContentStream({ config }: any) {
       // Simulate an incorrect landscape plan first. It must never execute.
@@ -123,6 +124,14 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
       if (scenario === "throttled" && !throttled) {
         throttled = true;
         throw Object.assign(new Error("RESOURCE_EXHAUSTED"), { status: 429 });
+      }
+      if (scenario === "review_access" && decisions >= 2) {
+        expect(parts.at(-2).inlineData.mimeType).toBe("image/png");
+        if (!reviewDenied) {
+          reviewDenied = true;
+          throw Object.assign(new Error("Project does not have access to this model"), { status: 403 });
+        }
+        expect(model).toBe("gemini-3.8-flash");
       }
       decisions++;
       if (decisions === 1) {
@@ -172,11 +181,12 @@ const harness = async (scenario: "success" | "denied" | "invalid" | "cancel" | "
       expect(runs).toEqual(stages);
       expect(progress).toContain("Checking revised scenes");
       if (scenario === "throttled") expect(progress.filter(step => step === "Gemini is busy")).toHaveLength(1);
+      if (scenario === "review_access") expect(progress.filter(step => step === "Switching models for review")).toHaveLength(1);
       expect(JSON.parse(readFileSync(join(dir, "in/story.json"), "utf8")).scenes)
         .toEqual([short ? { ...revised, start: 0 } : scene]);
     } else {
       if (scenario === "forbidden") {
-        await expect(job).rejects.toThrow("Gemini could not process the storyboard request (403 responseJsonSchema).");
+        await expect(job).rejects.toThrow("Gemini denied access during storyboard (403).");
         expect(decisions).toBe(2);
       } else {
         await expect(job).rejects.toThrow();
@@ -234,5 +244,6 @@ test("@ mentions match registered names, never email addresses or prefixes", () 
 });
 test("2D Animations rejects the wrong plan and uses the selected engine exactly once", () => harness("short"), 20000);
 test("a 429 retries only the transcript with its schema and keeps the same workspace", () => harness("throttled"), 20000);
+test("a model-specific review denial keeps the preview and workspace and renders only once", () => harness("review_access"), 20000);
 test.if(Boolean(process.env.SIMPLECUT_TEST_MP3 && process.env.SIMPLECUT_TEST_PYTHON))(
   "renders and verifies the bundled 9:16 engine with real FFmpeg", () => harness("local_short"), 90000);

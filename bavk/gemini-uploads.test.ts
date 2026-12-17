@@ -2,7 +2,9 @@ import { describe, expect, it, spyOn } from "bun:test";
 import { Hono } from "hono";
 import { GoogleGenAI } from "@google/genai/web";
 import * as auth from "./auth-context";
-import { geminiRoutes } from "./gemini-routes";
+import { geminiRoutes, resolveChatSessionPriorHistory } from "./gemini-routes";
+import { initAgentExtensions } from "./agent-plugins";
+import { INSTALLED_PLUGINS } from "./plugins";
 import * as studio from "./gemini-studio";
 import * as vertex from "./gemini-veo-client";
 import * as runtime from "./runtime-io";
@@ -36,6 +38,89 @@ function postAudio(body: Uint8Array, headers: Record<string, string> = {}) {
 }
 
 describe("Gemini uploads on Cloudflare", () => {
+  it("uses the prior MP3 and reference exactly once for a plugin follow-up after a failed review", async () => {
+    initAgentExtensions({ plugins: INSTALLED_PLUGINS, skillsDir: join(import.meta.dir, "skills") });
+    const id = "interaction-" + crypto.randomUUID();
+    const video = Uint8Array.of(11, 12, 13, 14);
+    const uploads = new Map([
+      ["_attachments/owner/files/savedvoice", { bytes: audio, mime: "audio/mpeg" }],
+      ["_attachments/owner/files/savedstyle", { bytes: video, mime: "video/mp4" }],
+    ]);
+    const bucket = {
+      async get(key: string) {
+        const item = uploads.get(key);
+        return item && { body: new Response(item.bytes).body, size: item.bytes.length, httpMetadata: { contentType: item.mime } };
+      },
+      async put() { return {}; },
+    };
+    const historyTurns = [
+      { role: "user", text: "Use this audio and the reference video" },
+      { role: "model", text: "[Error: Gemini could not process the review request (403).]" },
+    ];
+    const text = "@2D Animations make into a 2d";
+    const attachments = [{ name: "files/savedvoice" }, { name: "files/savedstyle" }];
+    let calls = 0;
+    const model = {
+      files: { async get() { throw Object.assign(new Error("File expired"), { status: 404 }); } },
+      models: {
+        async *generateContentStream({ contents }: any) {
+          if (!calls) {
+            expect(contents).toHaveLength(3);
+            expect(contents[0].parts[0].text).toBe(historyTurns[0]!.text);
+            expect(contents[2].parts.map((part: any) => part.inlineData?.mimeType ?? part.text))
+              .toEqual(["audio/mpeg", "video/mp4", text]);
+          }
+          const functionCall = calls++ === 0
+            ? { name: "plan_edit", args: { steps: [{ tool: "render_2d_short", skills: [] }] } }
+            : { name: "render_2d_short", args: { brief: "Animate the narration" } };
+          yield { candidates: [{ content: { parts: [{ functionCall }] } }] };
+        },
+      },
+    } as unknown as ReturnType<typeof webClient>;
+    using identity = spyOn(auth, "getRequestUserContext").mockReturnValue({ userId: "owner" });
+    using api = spyOn(studio, "getGeminiClient").mockReturnValue(model);
+    using vertexClient = spyOn(vertex, "getGoogleGenAiClient").mockReturnValue(model);
+    using project = spyOn(convex, "convexGetProjectOwner").mockResolvedValue("owner");
+    using sync = spyOn(convex, "syncTransformJobToConvex").mockResolvedValue(undefined);
+    using cdn = spyOn(convex, "syncCdnMediaToConvex").mockResolvedValue({ ok: true });
+    using store = spyOn(storage, "getStorageProvider").mockReturnValue(new storage.LocalStorageProvider());
+    const paths: string[] = [];
+    using render = spyOn(getTool("render_2d_short")!, "execute").mockImplementation(async (_, ctx) => {
+      const videoFilename = ctx.recordId + ".mp4";
+      const output = join(ctx.videoDir, videoFilename);
+      paths.push(ctx.targetAudioPath!, ctx.targetVideoPath!, output);
+      expect(new Uint8Array(readFileSync(ctx.targetAudioPath!))).toEqual(audio);
+      expect(new Uint8Array(readFileSync(ctx.targetVideoPath!))).toEqual(video);
+      writeFileSync(output, video);
+      return { success: true, videoFilename, message: "Saved animation" };
+    });
+    const run = () => runtime.withWorkerBindings({ MEDIA_BUCKET: bucket }, async () => {
+      const response = await geminiRoutes.request("/chat", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ text, attachments, historyTurns, previousInteractionId: id, thinkingLevel: "low", projectId: "p1" }),
+      });
+      return { status: response.status, body: await response.text() };
+    });
+    try {
+      expect((await run()).body).toContain('"type":"done"');
+      expect(render).toHaveBeenCalledTimes(1);
+      const session = { previousInteractionId: id, projectId: "p1", ownerId: "owner" };
+      expect(JSON.stringify(resolveChatSessionPriorHistory(session))).toContain("Saved animation");
+      expect(JSON.stringify(resolveChatSessionPriorHistory(session))).not.toContain("inlineData");
+      expect(resolveChatSessionPriorHistory({ ...session, projectId: "p2" })).toEqual([]);
+      expect(resolveChatSessionPriorHistory({ ...session, ownerId: "other" })).toEqual([]);
+      expect(resolveChatSessionPriorHistory({ ...session, historyTurns: [] })).toEqual([]);
+      expect(resolveChatSessionPriorHistory({ ...session, historyTurns: [{ role: "user", text: "Updated" }] }))
+        .toEqual([{ role: "user", parts: [{ text: "Updated" }] }]);
+      identity.mockReturnValue({ userId: "other" });
+      project.mockResolvedValue("other");
+      expect((await run()).status).toBe(409);
+      expect(render).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const path of paths) if (path && existsSync(path)) unlinkSync(path);
+    }
+  });
+
   it("previews a saved Files API upload from the owner's storage without calling Google", async () => {
     const owner = spyOn(auth, "getRequestUserContext").mockReturnValue({ userId: "owner" });
     const network = spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network request"));

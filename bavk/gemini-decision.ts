@@ -38,6 +38,12 @@ function failure(error: unknown) {
   const parameter = message.match(/\b(response_?json_?schema|response_?schema|response_?mime_?type|additionalProperties|minLength|maxLength|inline_?data|mime_?type|system_?instruction|max_?output_?tokens|thinking_?config)\b/i)?.[0];
   const code = message.match(/\b(INVALID_ARGUMENT|PERMISSION_DENIED|RESOURCE_EXHAUSTED|UNAUTHENTICATED|UNAVAILABLE|DEADLINE_EXCEEDED|NOT_FOUND)\b/i)?.[0];
   const http = code?.toUpperCase() === "INVALID_ARGUMENT" ? 400 : status;
+  if (http === 403) {
+    // Only an explicit model entitlement error can be solved by choosing a
+    // different model. Never repeat a denied request or change credentials.
+    const modelDenied = /(?:publisher[ /]models?[/ :]|(?:does not have access to|not authorized to (?:use|access)|not allowed to (?:use|access)) (?:the |this )?model\b|model\b.{0,100}\bnot (?:enabled|available|allowlisted) for (?:your |this )?project)/i.test(message);
+    return { reason: modelDenied ? "model_access" : "permission", detail: "403", retry: false };
+  }
   if (http === 429 || code?.toUpperCase() === "RESOURCE_EXHAUSTED") {
     return { reason: "rate_limit", detail: "429", retry: true };
   }
@@ -61,6 +67,7 @@ export function createDecisionRunner(options: {
   signal: AbortSignal; instructions: string; audio: () => Promise<Part>;
   creativeThinking?: ThinkingLevel;
   onRetry?: (stage: string, attempt: number) => void;
+  onModelChange?: (stage: string) => void;
 }): Decide {
   const { client, signal, recordId, instructions } = options;
   let model = options.model;
@@ -101,6 +108,18 @@ export function createDecisionRunner(options: {
       } catch (error) {
         signal.throwIfAborted();
         const { reason, detail, retry } = failure(error);
+        if (reason === "model_access" || reason === "permission") {
+          const fallback = options.fallbackModel;
+          const switchModel = reason === "model_access" && fallback && fallback !== model;
+          console.warn("[GeminiDecision]", { recordId, stage, model, reason, detail, switchModel: Boolean(switchModel) });
+          if (!switchModel || !fallback) {
+            throw new DecisionError("Gemini denied access during " + stage +
+              " (403). The server needs model access. Uploading the same files again won’t fix this.");
+          }
+          model = fallback;
+          options.onModelChange?.(stage);
+          continue;
+        }
         const throttled = reason === "rate_limit";
         const retrying = retry && (throttled ? throttleRetries < 2 : attempt - throttleRetries === 1);
         console.warn("[GeminiDecision]", { recordId, stage, model, attempt, useSchema, reason, detail, retrying });

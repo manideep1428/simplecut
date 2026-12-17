@@ -44,12 +44,12 @@ import {
 } from "@/lib/style-onboarding";
 import { api } from "@convex/_generated/api";
 import {
-	buildCompactHistoryTurns,
 	useGeminiChatStore,
 	type GeminiAttachment,
 	type GeminiModelMessage,
 	type GeminiUserMessage,
 } from "./chat-store";
+import { buildChatTurnContext } from "./chat-context";
 import { attachedFileObjects } from "./attachment-preview";
 import {
 	deleteGeminiFile,
@@ -57,7 +57,6 @@ import {
 	waitForGeminiFile,
 } from "./client";
 import {
-	GEMINI_AGENTIC_VIDEO_MIN_SECONDS,
 	GEMINI_MAX_ATTACHMENTS,
 	GEMINI_MAX_AUDIO_SECONDS,
 	GEMINI_MAX_VIDEO_SECONDS,
@@ -441,12 +440,6 @@ async function resolveActiveVideoFilename({
 	let projectId: string | undefined;
 	let videoFile: File | null = null;
 	let cacheKey: string | undefined;
-
-	// A named attachment is already available to the model and its server-side tools.
-	// Re-uploading to /api/upload would supply a temporary filename from a different request.
-	if (userMessage.attachments.some(att => att.fileName)) {
-		return { projectId: EditorCore.getInstance().project.getActiveOrNull()?.metadata.id };
-	}
 
 	// Next check video/audio files directly attached in this chat message
 	for (const att of userMessage.attachments) {
@@ -1941,6 +1934,11 @@ async function runTurn({
 	const project = editor.project.getActiveOrNull();
 	const projectSkill = getActiveStudioSkill(project?.settings);
 	const timeline = captureEditTimeline(editor, picked);
+	const { attachments, historyTurns } = buildChatTurnContext(
+		state.messages,
+		userMessage,
+		Boolean(picked) || isTimelinePluginPrompt(userMessage.text),
+	);
 	const jobId = `edit-job-${Date.now()}-${generateUUID().slice(0, 8)}`;
 
 	setActiveServerEditJobId(jobId);
@@ -1992,16 +1990,18 @@ async function runTurn({
 	}
 
 	try {
-		const { projectId, videoFilename } = await resolveActiveVideoFilename({
-			userMessage,
-			signal: controller.signal,
-		});
+		controller.signal.throwIfAborted();
+		if (state.projectId !== getState().projectId ||
+			(state.projectId && project && project.metadata.id !== state.projectId)) {
+			throw new Error("The active project changed. Reopen the original chat to continue.");
+		}
+		// A named upload is already on the server. Never replace it with the
+		// first video on the timeline, or upload the same source a second time.
+		const { projectId, videoFilename } = attachments.length
+			? { projectId: project?.metadata.id, videoFilename: undefined }
+			: await resolveActiveVideoFilename({ userMessage, signal: controller.signal });
 		const resolvedProjectId =
 			projectId || project?.metadata.id || state.projectId || "default";
-		const priorMessages = getState().messages.filter(
-			(m) => m.id !== userMessage.id && m.id !== modelMessageId,
-		);
-		const historyTurns = buildCompactHistoryTurns(priorMessages);
 		const startedAt = Date.now();
 		const syncLiveEdit = createLiveEditJobSync();
 		// Tool cards may supply temporary text. Append only server deltas to
@@ -2026,21 +2026,9 @@ async function runTurn({
 				userMessageId: userMessage.id,
 				modelMessageId,
 				text: userMessage.text,
-				attachments: userMessage.attachments.flatMap((attachment) =>
-					attachment.fileName
-						? [
-								{
-									name: attachment.fileName,
-									agentic:
-										attachment.kind === "video" &&
-										(attachment.durationSeconds ?? 0) >=
-											GEMINI_AGENTIC_VIDEO_MIN_SECONDS,
-								},
-							]
-						: [],
-				),
+				attachments,
 				previousInteractionId: state.previousInteractionId ?? undefined,
-				...(historyTurns.length > 0 ? { historyTurns } : {}),
+				historyTurns,
 				thinkingLevel: state.thinkingLevel,
 				model: state.model,
 				videoFilename,

@@ -10,8 +10,6 @@ import {
 	Download04Icon,
 	SparklesIcon,
 	Video01Icon,
-	ArrowDown01Icon,
-	ArrowUp01Icon,
 	MusicNote03Icon,
 } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -67,7 +65,6 @@ export function GeminiTransformCard({
 		}
 	}
 
-	const [showLogs, setShowLogs] = useState(false);
 	const isCaption = transform.mode === "caption" || transform.decision === "caption";
 	const isMusic = transform.mode === "create_music" || transform.decision === "create_music";
 	const isSoundEffects = transform.mode === "sound_effects" || transform.decision === "sound_effects";
@@ -254,30 +251,6 @@ export function GeminiTransformCard({
 							)}
 						</div>
 					)}
-				{transform.reasoning && (
-					<p className="mt-2 border-l-2 border-border pl-2.5 text-[11px] text-muted-foreground">
-						{transform.reasoning}
-					</p>
-				)}
-				{transform.jobId && (
-					<div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[0.65rem] text-muted-foreground/80">
-						<span>Job ID: {transform.jobId}</span>
-						<span>•</span>
-						<span className="capitalize">{transform.status || "completed"}</span>
-						{details?.compositeMode && (
-							<>
-								<span>•</span>
-								<span>Mode: {String(details.compositeMode)}</span>
-							</>
-						)}
-						{details?.colormap && (
-							<>
-								<span>•</span>
-								<span>Colormap: {String(details.colormap)}</span>
-							</>
-						)}
-					</div>
-				)}
 			</div>
 
 			{/* Interactive Editable Captions Layer */}
@@ -516,12 +489,6 @@ export function GeminiTransformCard({
 							className="max-h-56 w-full object-contain"
 						/>
 					)}
-					<div className="flex justify-end border-t border-border bg-card p-2">
-						<Button type="button" size="sm" variant="secondary" disabled={addingVideoLayer}
-							onClick={() => { if (videoUrl) void addVideoLayer(videoUrl); }}>
-							{addingVideoLayer ? "Importing video" : isAnimation ? "Add animation to timeline" : "Add as video layer"}
-						</Button>
-					</div>
 				</div>
 			)}
 
@@ -534,47 +501,55 @@ export function GeminiTransformCard({
 				</div>
 			)}
 
-			{/* Pipeline Execution Logs */}
-			{transform.logs && transform.logs.length > 0 && (
-				<div className="mt-2.5">
-					<button
-						type="button"
-						onClick={() => setShowLogs(!showLogs)}
-						className="flex items-center gap-1 text-[0.68rem] text-muted-foreground hover:text-foreground transition-colors cursor-pointer"
-					>
-						<span>{showLogs ? "Hide" : "View"} Execution Logs ({transform.logs.length})</span>
-						<HugeiconsIcon icon={showLogs ? ArrowUp01Icon : ArrowDown01Icon} className="size-3" />
-					</button>
-					{showLogs && (
-						<div className="mt-1.5 max-h-36 overflow-y-auto rounded-lg border border-border/70 bg-muted/35 p-2.5 font-mono text-[11px] text-foreground/80 space-y-0.5">
-							{transform.logs.map((log, idx) => (
-								<div key={idx} className="whitespace-pre-wrap [overflow-wrap:anywhere]">{log}</div>
+			{(transform.reasoning || transform.jobId || Boolean(transform.logs?.length)) && (
+				<details className="mt-2.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">
+					<summary className="w-fit cursor-pointer hover:text-foreground">Edit details</summary>
+					{transform.reasoning && <p className="mt-2">{transform.reasoning}</p>}
+					{transform.jobId && (
+						<div className="mt-1 text-[11px]">
+							Job {transform.jobId} · {transform.status || "completed"}
+							{details?.compositeMode && <> · {String(details.compositeMode)}</>}
+							{details?.colormap && <> · {String(details.colormap)}</>}
+						</div>
+					)}
+					{Boolean(transform.logs?.length) && (
+						<div className="mt-2 max-h-36 space-y-1 overflow-y-auto rounded-lg bg-muted/35 p-2.5 font-mono text-[11px]">
+							{transform.logs?.map((log, idx) => (
+								<div key={idx} className="whitespace-pre-wrap">{log}</div>
 							))}
 						</div>
 					)}
-				</div>
+				</details>
 			)}
 
-			{transform.downloadUrl && (
-				<div className="mt-3 flex justify-end">
-					<Button
-						variant="outline"
-						size="sm"
-						nativeButton={false}
-						className="h-7 text-xs"
-						render={
-							<a
-								href={downloadUrl}
-								onClick={download}
-								target="_blank"
-								rel="noreferrer"
-								download
-							/>
-						}
-					>
-						<HugeiconsIcon icon={Download04Icon} className="mr-1 size-3" />
-						Download {isFaceswap ? "Masked Video" : "Media"}
-					</Button>
+			{((transform.downloadUrl && !isMusic) || (videoUrl && transform.status !== "error")) && (
+				<div className="mt-3 flex flex-wrap items-center justify-end gap-2">
+					{videoUrl && transform.status !== "error" && (
+						<Button type="button" size="sm" variant="secondary" className="h-7 text-xs" disabled={addingVideoLayer}
+							onClick={() => void addVideoLayer(videoUrl)}>
+							{addingVideoLayer ? "Importing video" : isAnimation ? "Add animation to timeline" : "Add as video layer"}
+						</Button>
+					)}
+					{transform.downloadUrl && !isMusic && (
+						<Button
+							variant="outline"
+							size="sm"
+							nativeButton={false}
+							className="h-7 text-xs"
+							render={
+								<a
+									href={downloadUrl}
+									onClick={download}
+									target="_blank"
+									rel="noreferrer"
+									download
+								/>
+							}
+						>
+							<HugeiconsIcon icon={Download04Icon} className="mr-1 size-3" />
+							Download
+						</Button>
+					)}
 				</div>
 			)}
 		</div>

@@ -14,7 +14,9 @@ import { startEditJob, updateEditJob } from "@convex/editJobs"
 import type { MutationCtx } from "@convex/_generated/server"
 import type { Doc } from "@convex/_generated/dataModel"
 import { useGeminiChatStore } from "../chat-store"
-import { createLiveEditJobSync, syncEditJobToChatAndTimeline } from "../chat-actions"
+import { createLiveEditJobSync, retryLastTurn, sendDraft, syncEditJobToChatAndTimeline } from "../chat-actions"
+import * as convexAuth from "@/lib/convex"
+import * as editJobs from "../edit-jobs"
 import { parseEditJobToolCalls, startAndStreamBackgroundEditJob, startBackgroundEditJob } from "../edit-jobs"
 import { DEFAULT_GEMINI_MODEL } from "../constants"
 import { applyTimelinePlugin, captureEditTimeline } from "../timeline-plugins"
@@ -223,6 +225,43 @@ async function withEditWorker(mode: "json" | "sse" | "plugins", exercise: (f: Fi
     useGeminiChatStore.setState(useGeminiChatStore.getInitialState(), true)
   }
 }
+
+it("send and retry after a failed review reuse the hydrated MP3 and reference ahead of timeline fallback", async () => {
+  await withEditWorker("json", async f => {
+    f.reload(f.project)
+    const store = useGeminiChatStore.getState()
+    const prompt = "@2D Animations make into a 2d"
+    store.hydrateProjectConversation({
+      projectId: f.body.projectId, previousInteractionId: "previous-turn",
+      usage: null, clearedAt: 0, updatedAt: Date.now(),
+      messages: [
+        { id: "a", role: "user", text: "Use this voice and reference", attachments: [
+          { id: "mp3", sourceKey: "v", name: "Voice.mp3", fileName: "files/narration", kind: "audio",
+            mimeType: "audio/mpeg", sizeBytes: 800, status: "ready", progress: 1 },
+          { id: "ref", sourceKey: "r", name: "Ref.mp4", fileName: "bavk-files/video/ref.mp4", kind: "video",
+            mimeType: "video/mp4", sizeBytes: 900, status: "ready", progress: 1 },
+        ] },
+        { id: "b", role: "model", status: "error", error: "Review failed (403)", processingSteps: 1, thoughts: "", text: "" },
+      ],
+    })
+    using auth = spyOn(convexAuth, "syncConvexHttpAuth").mockRejectedValue(new Error("Offline"))
+    using start = spyOn(editJobs, "startAndStreamBackgroundEditJob").mockImplementation(async ({ onEvent }) => {
+      onEvent({ type: "error", message: "Review failed (403)" })
+      return { jobStarted: true, streamedToTerminal: true }
+    })
+    store.setDraftText(prompt)
+    await sendDraft()
+    await retryLastTurn()
+    expect(start).toHaveBeenCalledTimes(2)
+    for (const [{ body }] of start.mock.calls) {
+      expect(body.attachments.map(a => a.name)).toEqual(["files/narration", "bavk-files/video/ref.mp4"])
+      expect(body.historyTurns).toHaveLength(2)
+      expect(body.text).toBe(prompt)
+      expect(body.videoFilename).toBeUndefined()
+      expect(body.projectId).toBe(f.body.projectId)
+    }
+  })
+})
 
 it("a lost start response and editor reload produce one worker claim and one saved timeline edit", async () => {
   await withEditWorker("json", async f => {

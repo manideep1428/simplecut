@@ -207,12 +207,22 @@ function recordModelFailureCooldown(model: string, error: unknown) {
   }
 }
 
-function rememberChatSession(id: string, contents: Content[]) {
+function chatSessionKey(id: string, ownerId?: string, projectId?: string) {
+  return JSON.stringify([ownerId, projectId, id]);
+}
+
+function rememberChatSession(key: string, contents: Content[]) {
   if (chatSessions.size >= 50) {
     const oldestKey = chatSessions.keys().next().value;
     if (oldestKey) chatSessions.delete(oldestKey);
   }
-  chatSessions.set(id, contents.slice(-24));
+  // Keep the legacy interaction-only fallback small. Replaying media and signed
+  // tool calls from a previous job can duplicate inputs or revive a failed plan.
+  const history = contents.slice(-24).flatMap(({ role, parts }) => {
+    const text = parts?.filter(p => !p.thought && p.text).map(p => p.text).join("\n").slice(0, 4000);
+    return text ? [{ role, parts: [{ text }] }] : [];
+  });
+  chatSessions.set(key, history);
 }
 
 function tryGetVertexChatClient(): GoogleGenAI | null {
@@ -382,18 +392,20 @@ const historyTurnSchema = z.object({
 export function resolveChatSessionPriorHistory({
   previousInteractionId,
   historyTurns,
+  ownerId,
+  projectId,
 }: {
   previousInteractionId?: string;
   historyTurns?: Array<{ role: "user" | "model"; text: string }>;
+  ownerId?: string;
+  projectId?: string;
 }): Content[] {
-  const cached = previousInteractionId
-    ? chatSessions.get(previousInteractionId)
-    : undefined;
-  if (cached && cached.length > 0) {
-    return cached;
-  }
-  if (!historyTurns || historyTurns.length === 0) {
-    return [];
+  // Explicit history, even an empty list, is the current project snapshot.
+  // A warm Worker can have an older or only partially completed turn.
+  if (!historyTurns) {
+    return previousInteractionId && ownerId
+      ? chatSessions.get(chatSessionKey(previousInteractionId, ownerId, projectId)) ?? []
+      : [];
   }
   return historyTurns.map((turn) => ({
     role: turn.role,
@@ -634,6 +646,8 @@ async function resolveChatExecutionInputs({
   const priorHistory = resolveChatSessionPriorHistory({
     previousInteractionId,
     historyTurns,
+    ownerId: userId,
+    projectId,
   });
 
   let resolvedUserSkill = null as typeof requestedUserSkill | null;
@@ -834,7 +848,7 @@ async function toMediaPart({
     const bucket = getWorkerObjectStore();
     if (bucket && attachment.name.startsWith("bavk-files/")) {
       const object = await bucket.get(attachmentStorageKey(ownerId, attachment.name));
-      if (!object) throw new AttachmentError("The attached file is no longer available.");
+      if (!object) throw new AttachmentError("This upload is no longer available. Attach the file again to continue.");
       await writeFileData(local.filePath, object.body);
     }
     if (!existsSync(local.filePath)) {
@@ -865,7 +879,29 @@ async function toMediaPart({
     };
   }
 
-  const file = await ai.files.get({ name: attachment.name });
+  const file = await ai.files.get({ name: attachment.name }).catch(async error => {
+    const { status } = describeGeminiError({ error, fallback: "" });
+    if (![403, 404, 410].includes(status)) throw error;
+    // Files API handles can expire between turns. The owner's saved upload
+    // is a separate source, also used by the attachment preview.
+    return null;
+  });
+  if (!file) {
+    const bucket = getWorkerObjectStore();
+    const object = await bucket?.get(attachmentStorageKey(ownerId, attachment.name));
+    const mimeType = object?.httpMetadata?.contentType?.split(";")[0]?.toLowerCase();
+    if (!object || !mimeType || !isGeminiUploadMimeType(mimeType) || !object.size || object.size > MAX_INLINE_MEDIA_BYTES) {
+      await object?.body.cancel();
+      throw new AttachmentError("This upload expired. Attach the file again to continue.");
+    }
+    const kind = getLocalSubdirForMime(mimeType);
+    const extension = mimeType.split("/")[1]!.replace(/^mpeg$/, kind === "audio" ? "mp3" : "mpeg");
+    const localFilename = "attachment_" + randomUUID() + "." + extension;
+    const localPath = join(UPLOAD_ROOT, kind, localFilename);
+    await writeFileData(localPath, object.body);
+    const data = (await readFile(localPath)).toString("base64");
+    return { part: { inlineData: { mimeType, data } }, localPath, localFilename, kind };
+  }
   const label = file.displayName ?? attachment.name;
 
   if (file.state !== FileState.ACTIVE || !file.uri || !file.mimeType) {
@@ -1135,6 +1171,7 @@ export async function executeGeminiChatLoop({
   baseInstruction += "\nEditable media available to the tools: " + JSON.stringify(sourceSummary);
   if (timeline?.clips.length) baseInstruction += "\n" + describeTimeline(timeline);
   const contents: Content[] = [...initialContents];
+  const sessionKey = chatSessionKey(interactionId, ownerId, projectId);
   const executedTools: Array<{ toolName: string; result: Record<string, unknown> }> = [];
 
   [VIDEO_UPLOAD_DIR, AUDIO_UPLOAD_DIR, IMAGE_UPLOAD_DIR].forEach((dir) => {
@@ -1212,7 +1249,7 @@ export async function executeGeminiChatLoop({
       if (collectedParts.length > 0) {
         contents.push({ role: "model", parts: collectedParts });
       }
-      rememberChatSession(interactionId, contents);
+      rememberChatSession(sessionKey, contents);
       break;
     }
 
@@ -1256,7 +1293,7 @@ export async function executeGeminiChatLoop({
         }
         respond({ delivered: true });
         contents.push({ role: "user", parts: responseParts }, { role: "model", parts: [{ text: message }] });
-        rememberChatSession(interactionId, contents);
+        rememberChatSession(sessionKey, contents);
         send({ type: "text", text: message });
         return { status: "REPLIED", usage };
       }
@@ -1335,6 +1372,9 @@ export async function executeGeminiChatLoop({
           onRetry: (stage, attempt) => send({
             type: "progress", toolName: call.name, step: "Gemini is busy",
             detail: "Retrying " + stage + " (" + attempt + " of 2)",
+          }),
+          onModelChange: stage => send({
+            type: "progress", toolName: call.name, step: "Switching models for " + stage,
           }),
           creativeThinking: (baseGenerationConfig.thinkingConfig as { thinkingLevel?: ThinkingLevel } | undefined)?.thinkingLevel,
           audio: async () => {
@@ -1456,7 +1496,6 @@ export async function executeGeminiChatLoop({
 
     if (unresolved && ++corrections > 1) throw new Error(unresolved);
     contents.push({ role: "user", parts: responseParts });
-    rememberChatSession(interactionId, contents);
   }
 
   signal.throwIfAborted();
@@ -1473,7 +1512,7 @@ export async function executeGeminiChatLoop({
     const text = buildMainOutputFallbackFromTools(executedTools);
     send({ type: "text", text });
     contents.push({ role: "model", parts: [{ text }] });
-    rememberChatSession(interactionId, contents);
+    rememberChatSession(sessionKey, contents);
     return { status: "STOP", usage };
   }
   // Only a real result can reach the tool-free summary round.
@@ -1503,7 +1542,7 @@ export async function executeGeminiChatLoop({
       if (finalRound.emittedMainText) emittedMainText = true;
       if (finalRound.collectedParts.length > 0) {
         contents.push({ role: "model", parts: finalRound.collectedParts });
-        rememberChatSession(interactionId, contents);
+        rememberChatSession(sessionKey, contents);
       }
     } catch (err) {
       console.warn("[GeminiRoutes] Final main-output synthesis pass failed:", err);
@@ -1514,7 +1553,7 @@ export async function executeGeminiChatLoop({
       emittedMainText = true;
       send({ type: "text", text: fallbackText });
       contents.push({ role: "model", parts: [{ text: fallbackText }] });
-      rememberChatSession(interactionId, contents);
+      rememberChatSession(sessionKey, contents);
     }
   }
 
