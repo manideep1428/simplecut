@@ -116,7 +116,7 @@ export function narrationTool(format: "landscape" | "short"): AgentTool<{ brief:
         : s.name === "narrated-animation" && s.source === "plugin:story-animation");
       const script = BUNDLED_TEXT_ASSETS["story-animation/render.py"];
       const decide = ctx.decide;
-      if (!skill?.references?.[short ? "story-format.md" : "storyboard.md"] || (!short && !script) || !decide) {
+      if (!skill?.references?.[short ? "story-format.md" : "storyboard.md"] || !script || !decide) {
         throw new Error("Animation instructions, renderer or visual review are unavailable.");
       }
       if (!ctx.targetAudioPath || !existsSync(ctx.targetAudioPath)) throw new Error("Attach the narration first.");
@@ -141,11 +141,13 @@ export function narrationTool(format: "landscape" | "short"): AgentTool<{ brief:
         skill,
         inputs: [
           { content: await readFile(ctx.targetAudioPath), remotePath: remote + "voice" },
+          // The 2D engine (short.py) imports its inspect and verify steps from render.py.
+          { content: script, remotePath: remote + "render.py" },
           ...(short ? Object.entries(BUNDLED_TEXT_ASSETS).filter(([key]) => key.startsWith("2d-animations/"))
             .map(([key, asset]) => ({
               content: key.endsWith(".ttf") ? Buffer.from(asset, "base64") : asset,
               remotePath: remote + key.slice("2d-animations/".length),
-            })) : [{ content: script!, remotePath: remote + "render.py" }]),
+            })) : []),
         ],
         commands: short ? [shortSetup] : [], requiresFfmpeg: true, signal: ctx.abortSignal,
         timeoutMs: 900000,
