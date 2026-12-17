@@ -2,7 +2,6 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import type { KeyboardEvent, MouseEvent } from "react";
 import { useEffect, useState } from "react";
 import type { EditorCore } from "@/core";
 import { MigrationDialog } from "@/project/components/migration-dialog";
@@ -631,9 +630,14 @@ function ProjectItem({
 	};
 
 	const gridContent = (
-		<Card className="bg-card/40 hover:border-primary/40 overflow-hidden rounded-xl border p-0 transition-colors">
-			<div className="bg-muted relative aspect-video">
-				<div className="absolute inset-0">
+		<Card
+			className={cn(
+				"bg-card/40 overflow-hidden rounded-xl border p-0 transition-colors duration-200",
+				isSelected ? "border-primary-strong ring-primary-strong/20 ring-2" : "hover:border-primary/60",
+			)}
+		>
+			<div className="bg-muted relative aspect-video overflow-hidden">
+				<div className="absolute inset-0 motion-safe:transition-transform motion-safe:duration-300 motion-safe:ease-[cubic-bezier(.23,1,.32,1)] motion-safe:pointer-fine:group-hover/preview:scale-105">
 					<ProjectThumbnailMedia
 						thumbnail={bannerThumb}
 						fallbackVideoUrl={fallbackVideoUrl}
@@ -691,6 +695,7 @@ function ProjectItem({
 			}`}
 		>
 			<Checkbox
+				aria-label={`Select ${project.name}`}
 				checked={isSelected}
 				onMouseDown={(event) => event.preventDefault()}
 				onClick={(event) => {
@@ -730,11 +735,15 @@ function ProjectItem({
 					<div className="group relative">
 						{isGridView ? (
 							<>
-								<Link href={projectHref} className="block">
+								<Link
+									href={projectHref}
+									className="group/preview focus-visible:ring-primary-strong block rounded-xl focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:outline-hidden"
+								>
 									{gridContent}
 								</Link>
 
 								<Checkbox
+									aria-label={`Select ${project.name}`}
 									checked={isSelected}
 									onMouseDown={(event) => event.preventDefault()}
 									onClick={(event) => {
@@ -744,11 +753,10 @@ function ProjectItem({
 										});
 									}}
 									onCheckedChange={() => {}}
-									className={`absolute z-10 size-5 top-3 left-3 ${
-										isSelected || isDropdownOpen
-											? "opacity-100"
-											: "opacity-0 group-hover:opacity-100"
-									}`}
+									className={cn(
+										"absolute top-3 left-3 z-10 size-5 cursor-pointer shadow-sm transition-opacity duration-200",
+										!isSelected && !isDropdownOpen && projectActionVisibility,
+									)}
 								/>
 
 								{!isMultiSelect && (
@@ -846,6 +854,10 @@ function ProjectContextMenuContent({
 	);
 }
 
+// Touch devices have no hover, and keyboard users need to see the next action.
+const projectActionVisibility =
+	"[@media(hover:hover)_and_(pointer:fine)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100";
+
 function ProjectMenu({
 	isOpen,
 	onOpenChange,
@@ -867,27 +879,6 @@ function ProjectMenu({
 	onDeleteClick: () => void;
 	onInfoClick: () => void;
 }) {
-	const handleMenuClick = ({
-		event,
-	}: {
-		event: MouseEvent<HTMLButtonElement>;
-	}) => {
-		event.preventDefault();
-		event.stopPropagation();
-	};
-
-	const handleMenuKeyDown = ({
-		event,
-	}: {
-		event: KeyboardEvent<HTMLButtonElement>;
-	}) => {
-		if (event.key !== "Enter" && event.key !== " ") {
-			return;
-		}
-		event.preventDefault();
-		event.stopPropagation();
-	};
-
 	const isGrid = variant === "grid";
 
 	return (
@@ -897,22 +888,13 @@ function ProjectMenu({
 					variant="background"
 					className={
 						isGrid
-							? `absolute z-10 top-3 right-3 ${isOpen ? "opacity-100" : "opacity-0 group-hover:opacity-100"}`
+							? cn("absolute top-3 right-3 z-10 shadow-sm", !isOpen && projectActionVisibility)
 							: "!bg-transparent !shadow-none"
 					}
 					size="icon"
 					aria-label="Project menu"
-					onClick={(event) =>
-						handleMenuClick({
-							event: event as unknown as MouseEvent<HTMLButtonElement>,
-						})
-					}
+					onClick={(event) => event.stopPropagation()}
 					onMouseDown={(event) => event.stopPropagation()}
-					onKeyDown={(event) =>
-						handleMenuKeyDown({
-							event: event as unknown as KeyboardEvent<HTMLButtonElement>,
-						})
-					}
 				>
 					<HugeiconsIcon
 						icon={MoreHorizontalIcon}

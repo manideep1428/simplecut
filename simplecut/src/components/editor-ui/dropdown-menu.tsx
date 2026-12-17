@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { DropdownMenu as DropdownMenuPrimitive } from "radix-ui";
+import { DropdownMenu as DropdownMenuPrimitive } from "@animate-ui/react/primitives/radix-ui";
 import { Check, ChevronRight, Circle } from "lucide-react";
 import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/utils/ui";
@@ -101,7 +101,9 @@ const DropdownMenuContent = React.forwardRef<
 			sideOffset={sideOffset}
 			onCloseAutoFocus={(e) => {
 				e.stopPropagation();
-				e.preventDefault();
+				// Let Radix restore focus on dismissal unless a new surface
+				// (such as the Rename dialog) took focus during the exit.
+				if (document.activeElement !== document.body) e.preventDefault();
 			}}
 			className={cn(
 				"group/menu bg-popover text-popover-foreground z-50 min-w-32 overflow-hidden rounded-md border p-1 shadow-lg",

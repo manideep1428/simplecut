@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Switch as SwitchPrimitives } from "radix-ui";
+import { Switch as SwitchPrimitives } from "@animate-ui/react/primitives/radix-ui";
 
 import { cn } from "@/utils/ui";
 

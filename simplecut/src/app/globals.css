@@ -177,6 +177,28 @@
     --color-track-effect: var(--track-effect);
 }
 
+@layer components {
+  /* Animate UI's spring.press, sampled with css-timing.mjs for both button families. */
+  .button-feedback {
+    --press-easing: linear(
+      0, .0261, .0935, .188, .2977, .4132, .5271, .6343, .7313, .8159,
+      .8872, .9452, .9906, 1.0244, 1.048, 1.063, 1.0709, 1.0732, 1.0713, 1.0663,
+      1.0594, 1.0514, 1.0429, 1.0346, 1.0267, 1.0196, 1.0134, 1.0082, 1.004, 1.0007,
+      .9982, .9965, 1, .9948, .9946, .9948, 1, 1, 1, 1
+    );
+    transition: background-color 200ms ease, border-color 200ms ease,
+      color 200ms ease, opacity 200ms cubic-bezier(.23, 1, .32, 1),
+      scale 400ms var(--press-easing);
+  }
+
+  /* Keep popup anchors still while the browser measures their position. */
+  @media (prefers-reduced-motion: no-preference) {
+    .button-feedback:active:not(:disabled, [aria-disabled="true"], [aria-haspopup]) {
+      scale: .97;
+    }
+  }
+}
+
 @utility scrollbar-hidden {
   -ms-overflow-style: none;
   scrollbar-width: none;

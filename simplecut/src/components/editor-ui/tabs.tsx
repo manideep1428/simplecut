@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { Tabs as TabsPrimitive } from "radix-ui";
+import { Tabs as TabsPrimitive } from "@animate-ui/react/primitives/radix-ui";
 
 import { cn } from "@/utils/ui";
 

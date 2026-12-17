@@ -1,5 +1,7 @@
+"use client";
+
 import { cva, type VariantProps } from "class-variance-authority";
-import { Tooltip as TooltipPrimitive } from "radix-ui";
+import { Tooltip as TooltipPrimitive } from "@animate-ui/react/primitives/radix-ui";
 import * as React from "react";
 
 import { cn } from "@/utils/ui";
