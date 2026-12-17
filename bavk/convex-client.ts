@@ -112,8 +112,10 @@ export function isConvexSyncDisabled(): boolean {
 // Nested calls and detached workers inherit this request's authenticated client.
 export const requestConvexClient = new AsyncLocalStorage<ConvexHttpClient>();
 export function getBavkConvexClient(): ConvexHttpClient | null {
-  const scoped = requestConvexClient.getStore();
-  if (scoped) return scoped;
+  return requestConvexClient.getStore() ?? getTokenlessConvexClient();
+}
+
+function getTokenlessConvexClient(): ConvexHttpClient | null {
   const url = getConvexUrl();
   if (!url) return null;
   if (!cachedClient || cachedClientUrl !== url) {
@@ -228,6 +230,14 @@ const saveGeneratedUserSkillRef = makeFunctionReference<
 
 export interface EditWorkerClaim { jobId: string; workerKey: string }
 export const editWorkerContext = new AsyncLocalStorage<EditWorkerClaim>();
+
+// A worker claim authorizes edit-job calls by itself. Send those calls without the
+// launching user's WorkOS token: it is short-lived, and Convex rejects a request
+// carrying an expired token before the claim is checked.
+function getEditWorkerConvexClient(): { client: ConvexHttpClient | null; editWorker?: EditWorkerClaim } {
+  const editWorker = editWorkerContext.getStore();
+  return { editWorker, client: editWorker ? getTokenlessConvexClient() : getBavkConvexClient() };
+}
 const beginWorkflowRef = makeFunctionReference<"mutation", { jobId: string; workerKey: string }, string | null>("editJobs:beginWorkflow");
 export async function takeEditWorkflowInput(claim: EditWorkerClaim) {
   const client = getBavkConvexClient();
@@ -392,10 +402,10 @@ export async function convexGetMediaByProjectAndMediaId(
 }
 
 export async function convexListMediaRecords(projectId?: string, ownerId?: string) {
-  const client = getBavkConvexClient();
+  const { client, editWorker } = getEditWorkerConvexClient();
   if (!client) return [];
   return await client.query(listMediaRecordsRef, {
-    editWorker: editWorkerContext.getStore(),
+    editWorker,
     ...(projectId ? { projectId } : {}),
     ...(ownerId ? { ownerId } : {}),
   });
@@ -421,10 +431,10 @@ export async function convexFindMediaJobByMedia(projectId: string, mediaId: stri
 }
 
 export async function convexListProjectMediaJobs(projectId: string, ownerId?: string) {
-  const client = getBavkConvexClient();
+  const { client, editWorker } = getEditWorkerConvexClient();
   if (!client) return [];
   return await client.query(listProjectMediaJobsRef, {
-    editWorker: editWorkerContext.getStore(),
+    editWorker,
     projectId,
     ...(ownerId ? { ownerId } : {}),
   });
@@ -489,7 +499,7 @@ export async function syncMediaRecordToConvex(record: {
   if (isConvexSyncDisabled()) {
     return { ok: false, error: "Convex sync disabled in test mode" };
   }
-  const client = getBavkConvexClient();
+  const { client, editWorker } = getEditWorkerConvexClient();
   if (!client) {
     return { ok: false, error: "Convex is not configured" };
   }
@@ -531,7 +541,7 @@ export async function syncMediaRecordToConvex(record: {
 
   try {
     const docId = await client.mutation(upsertMediaRecordRef, {
-      editWorker: editWorkerContext.getStore(),
+      editWorker,
       recordId: record.id,
       ...(ownerId ? { ownerId } : {}),
       ...(ownerEmail ? { ownerEmail } : {}),
@@ -731,12 +741,12 @@ export async function syncTransformJobToConvex(job: {
   updatedAt: string;
 }): Promise<void> {
   if (isConvexSyncDisabled()) return;
-  const client = getBavkConvexClient();
+  const { client, editWorker } = getEditWorkerConvexClient();
   if (!client) return;
 
   try {
     await client.mutation(upsertTransformJobRef, {
-      editWorker: editWorkerContext.getStore(),
+      editWorker,
       jobId: job.jobId,
       ...(job.ownerId ? { ownerId: job.ownerId } : {}),
       ...(job.projectId ? { projectId: job.projectId } : {}),

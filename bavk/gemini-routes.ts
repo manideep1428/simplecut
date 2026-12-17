@@ -1894,7 +1894,10 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
     return jsonError({ status: 503, message: "Could not reserve this edit. Please retry." });
   }
 
-  const editJobPromise = runReservedEdit({ record, data, ownerEmail: userCtx.email }, workerKey, authToken);
+  // Like the durable workflow, the job authorizes its Convex writes with its claim,
+  // which stays valid after the user's short-lived token expires mid-render.
+  const editJobPromise = editWorkerContext.run({ jobId, workerKey }, () =>
+    runReservedEdit({ record, data, ownerEmail: userCtx.email }, workerKey, authToken));
   scheduleBackgroundTask(c, editJobPromise);
   if (wantsLiveStream) return makeLiveJobSseResponse(record as unknown as Record<string, unknown>, true);
   return c.json({ ok: true, job: record }, 202);
