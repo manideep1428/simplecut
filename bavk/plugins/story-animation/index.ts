@@ -234,7 +234,11 @@ export function narrationTool(format: "landscape" | "short"): AgentTool<{ brief:
                 await ctx.checkpoint?.save({ windows, transcript, plan, approved: true });
                 break;
               }
-              if (pass === 2) throw new DecisionError("The storyboard still failed visual review after two revisions.");
+              if (pass === 2) {
+                // A retry draws a new storyboard instead of reviewing the rejected one again.
+                await ctx.checkpoint?.save({ plan: undefined, approved: false });
+                throw new DecisionError("The storyboard still failed visual review after two revisions.");
+              }
               for (const { number, ...item } of verdict.changes) {
                 const index = number - 1;
                 plan.scenes[index] = { ...item, start: plan.scenes[index]!.start };
