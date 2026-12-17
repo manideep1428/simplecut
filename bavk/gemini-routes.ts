@@ -101,6 +101,7 @@ import { toHumanStyleError } from "./style-onboarding";
 import { getUploadRoot, isWorkersRuntime, scheduleBackgroundTask, writeFileData } from "./runtime-io";
 import { CHAT_SYSTEM_INSTRUCTION } from "./prompt";
 import { appendEditActivity, type EditActivityStep } from "./edit-activity";
+import { stepCheckpoint, turnResumeKey, type CheckpointState } from "./edit-checkpoints";
 
 const UPLOAD_ROOT = getUploadRoot();
 const VIDEO_UPLOAD_DIR = join(UPLOAD_ROOT, "video");
@@ -109,6 +110,9 @@ const IMAGE_UPLOAD_DIR = join(UPLOAD_ROOT, "image");
 const MAX_INLINE_MEDIA_BYTES = 18 * 1024 * 1024;
 const MAX_TOOL_ROUNDS = 6;
 const BACKGROUND_EDIT_TIMEOUT_MS = 60 * 60 * 1000;
+// Long renders save their stages, so a retry of the same turn continues them.
+const RESUMABLE_TOOLS = new Set(["render_2d_short", "render_narrated_animation"]);
+const SAFE_MEDIA_NAME = /^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/;
 
 export interface BackgroundEditJobRecord {
   jobId: string;
@@ -749,6 +753,27 @@ function statSyncOrZero(filePath: string): number {
   }
 }
 
+// A finished render from an earlier attempt at this step is already saved and
+// registered with the project. Reuse it instead of rendering it again.
+async function reuseFinishedResult(state: CheckpointState, plan: EditStep[] | undefined, stepIndex: number) {
+  const saved = state.result;
+  if (!saved || typeof saved !== "object" || Array.isArray(saved)) return undefined;
+  const result = structuredClone(saved) as Record<string, unknown>;
+  const { videoFilename, storageKey } = result;
+  if (result.success !== true || typeof storageKey !== "string" || typeof result.cdnUrl !== "string" ||
+    typeof videoFilename !== "string" || !SAFE_MEDIA_NAME.test(videoFilename)) return undefined;
+  if (!plan || stepIndex + 1 >= plan.length) return { result };
+  // A later step edits this video, so this worker needs the file itself.
+  const videoPath = join(VIDEO_UPLOAD_DIR, videoFilename);
+  try {
+    if (!existsSync(videoPath)) await getStorageProvider().getObjectToFile({ key: storageKey, destPath: videoPath });
+    return { result, videoPath };
+  } catch (error) {
+    console.warn("[GeminiRoutes] Could not restore the saved render, so the step runs again:", error);
+    return undefined;
+  }
+}
+
 geminiRoutes.post("/chat", async (c) => {
   const request = c.req.raw;
   if (!hasGeminiCredentials()) return missingKeyResponse();
@@ -1004,11 +1029,15 @@ async function streamGeminiChatRound({
   send: (event: GeminiStreamEvent) => void;
 }): Promise<StreamRoundResult> {
   let lastAttemptError: unknown;
+  // A signed turn must stay on the model that issued it, so give that single
+  // candidate one more try before giving up on a transient denial.
+  let pinnedRetries = clientCandidates.length === 1 && modelCandidates.length === 1 ? 1 : 0;
   for (const candidateClient of clientCandidates) {
     const activeModels = modelCandidates.filter((m) => !isModelInCooldown(m));
     const modelsToTry =
       activeModels.length > 0 ? activeModels : modelCandidates;
-    for (const candidateModel of modelsToTry) {
+    for (let index = 0; index < modelsToTry.length; index++) {
+      const candidateModel = modelsToTry[index]!;
       signal.throwIfAborted();
       const collectedParts: Part[] = [];
       const collectedCalls: StreamRoundResult["collectedCalls"] = [];
@@ -1084,6 +1113,13 @@ async function streamGeminiChatRound({
         if (roundEmittedOutput || !isRetryableModelFailure(attemptError)) {
           throw attemptError;
         }
+        if (pinnedRetries > 0) {
+          pinnedRetries--;
+          console.warn("[GeminiRoutes] Retrying the pinned model once:", candidateModel);
+          await new Promise(resolve => setTimeout(resolve, 1_500));
+          index--;
+          continue;
+        }
         recordModelFailureCooldown(candidateModel, attemptError);
       }
     }
@@ -1124,6 +1160,7 @@ export async function executeGeminiChatLoop({
   interactionId,
   signal,
   send,
+  resumeKey,
 }: {
   clientCandidates: GoogleGenAI[];
   modelCandidates: string[];
@@ -1142,6 +1179,8 @@ export async function executeGeminiChatLoop({
   interactionId: string;
   signal: AbortSignal;
   send: (event: GeminiStreamEvent) => void;
+  /** Names the chat turn, so a retry reuses the stages its earlier attempts finished. */
+  resumeKey?: string;
 }): Promise<{ status: string; usage?: GeminiUsage }> {
   let status = "completed";
   let usage: GeminiUsage | undefined;
@@ -1366,6 +1405,9 @@ export async function executeGeminiChatLoop({
       });
 
       const recordId = `neon_${randomUUID().slice(0, 10)}`;
+      const checkpoint = resumeKey && step && RESUMABLE_TOOLS.has(call.name)
+        ? stepCheckpoint(resumeKey, stepIndex + ":" + call.name) : undefined;
+      const finished = checkpoint && await reuseFinishedResult(await checkpoint.load(), plan, stepIndex);
       const workflowContext: WorkflowContext = {
         skills: step?.skills,
         decide: createDecisionRunner({
@@ -1400,6 +1442,7 @@ export async function executeGeminiChatLoop({
         audioDir: AUDIO_UPLOAD_DIR,
         recordId,
         abortSignal: signal,
+        checkpoint,
         onProgress: (progress) => {
           const fraction = typeof progress.current === "number" && progress.total && progress.total > 0
             ? Math.max(0, Math.min(1, progress.current / progress.total)) : undefined;
@@ -1411,13 +1454,22 @@ export async function executeGeminiChatLoop({
         },
       };
 
-      console.log("[GeminiRoutes] Executing agent tool:", {
-        tool: call.name,
-        targetVideoPath: workflowContext.targetVideoPath,
-        imageCount: workflowContext.sourceImagePaths?.length ?? 0,
-      });
-
-      const toolResult = await tool.execute(args, workflowContext) as Record<string, unknown>;
+      let toolResult: Record<string, unknown>;
+      if (finished) {
+        send({
+          type: "progress", toolName: call.name, step: toolLabel(call.name) + " ready",
+          detail: [stepDetail, "Reused from the last attempt"].filter(Boolean).join(" · "),
+        });
+        toolResult = finished.result;
+        if (finished.videoPath) lastVideo = finished.videoPath;
+      } else {
+        console.log("[GeminiRoutes] Executing agent tool:", {
+          tool: call.name,
+          targetVideoPath: workflowContext.targetVideoPath,
+          imageCount: workflowContext.sourceImagePaths?.length ?? 0,
+        });
+        toolResult = await tool.execute(args, workflowContext) as Record<string, unknown>;
+      }
       signal.throwIfAborted();
       if (!toolResult || typeof toolResult.success !== "boolean") {
         throw new Error(call.name + " returned an invalid result.");
@@ -1441,29 +1493,33 @@ export async function executeGeminiChatLoop({
       if (call.name === "compose_studio_layers" && (!Array.isArray(toolResult.layers) || !toolResult.layers.length)) {
         throw new Error("No editable layers were produced.");
       }
-      for (const [field, dir] of [["videoFilename", VIDEO_UPLOAD_DIR], ["audioFilename", AUDIO_UPLOAD_DIR]] as const) {
-        const filename = toolResult[field];
-        if (typeof filename !== "string" || !filename) continue;
-        const path = join(dir, basename(filename));
-        const size = statSyncOrZero(path);
-        if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(filename) || !size) {
-          throw new Error(call.name + " did not produce the promised media.");
+      // A reused result was checked, saved and registered by the attempt that made it.
+      if (!finished) {
+        for (const [field, dir] of [["videoFilename", VIDEO_UPLOAD_DIR], ["audioFilename", AUDIO_UPLOAD_DIR]] as const) {
+          const filename = toolResult[field];
+          if (typeof filename !== "string" || !filename) continue;
+          const path = join(dir, basename(filename));
+          const size = statSyncOrZero(path);
+          if (!SAFE_MEDIA_NAME.test(filename) || !size) {
+            throw new Error(call.name + " did not produce the promised media.");
+          }
+          if (size <= 2048 && !readFileSync(path).some(byte => byte !== 0)) {
+            throw new Error(call.name + " returned placeholder media.");
+          }
+          if (field === "videoFilename") lastVideo = path;
+          else if (call.name !== "caption" && call.name !== "create_music") lastAudio = path;
         }
-        if (size <= 2048 && !readFileSync(path).some(byte => byte !== 0)) {
-          throw new Error(call.name + " returned placeholder media.");
-        }
-        if (field === "videoFilename") lastVideo = path;
-        else if (call.name !== "caption" && call.name !== "create_music") lastAudio = path;
+        await persistGeneratedEditMedia({ toolResult, ownerId, ownerEmail, projectId, recordId });
+        signal.throwIfAborted();
+        await checkpoint?.save({ result: toolResult });
       }
-      await persistGeneratedEditMedia({ toolResult, ownerId, ownerEmail, projectId, recordId });
-      signal.throwIfAborted();
       if (step) {
         stepIndex++;
         corrections = 0;
         unresolved = "";
       }
       const now = new Date().toISOString();
-      await syncTransformJobToConvex({
+      if (!finished) await syncTransformJobToConvex({
         jobId: recordId,
         ownerId,
         projectId,
@@ -1856,10 +1912,15 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
   const durable = isWorkersRuntime();
   const keySecret = getBavkInternalSecret();
   // A key derived from the job lets the durable workflow deduplicate a lost
-  // dispatch, and lets a later request close a job whose worker died.
+  // dispatch, and lets a restarted local backend continue the job it lost.
   const workerKey = keySecret
     ? createHmac("sha256", keySecret).update(JSON.stringify([userCtx.userId, jobId])).digest("hex")
     : randomUUID();
+  // Like the durable workflow, the job authorizes its Convex writes with its claim,
+  // which stays valid after the user's short-lived token expires mid-render.
+  const runLocally = (job: BackgroundEditJobRecord, attempt = 1) => scheduleBackgroundTask(c,
+    editWorkerContext.run({ jobId, workerKey }, () =>
+      runReservedEdit({ record: job, data, ownerEmail: userCtx.email }, workerKey, { authToken, attempt })));
   try {
     let workflowInput: string | undefined;
     if (durable) {
@@ -1885,27 +1946,30 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
       return c.json({ ok: true, job: claim.job }, claim.created ? 202 : 200);
     }
     if (!claim.created) {
-      const live = claim.job.status === "running" || claim.job.status === "queued" ? liveJobs.get(jobId) : undefined;
-      // This process runs every local job it starts. A running job it does not
-      // hold died with an earlier process, so report it instead of waiting for expiry.
-      const job = claim.job.status === "running" && !editJobAbortControllers.has(jobId) && keySecret
-        ? await failInterruptedEditJob(claim.job, workerKey)
-        : claim.job;
-      if (wantsLiveStream) {
-        return makeLiveJobSseResponse((live ?? job) as unknown as Record<string, unknown>, !!live);
+      // This process runs every local job it starts. A running job it does not hold
+      // died with an earlier process, so continue it here from the turn's checkpoints.
+      if (claim.job.status === "running" && !editJobAbortControllers.has(jobId) && keySecret) {
+        const resumed: BackgroundEditJobRecord = {
+          ...record,
+          createdAt: claim.job.createdAt ?? record.createdAt,
+          ...(claim.job.activitySteps ? { activitySteps: claim.job.activitySteps } : {}),
+        };
+        runLocally(resumed, 2);
+        if (wantsLiveStream) return makeLiveJobSseResponse(resumed as unknown as Record<string, unknown>, true);
+        return c.json({ ok: true, job: resumed }, 200);
       }
-      return c.json({ ok: true, job }, 200);
+      const live = claim.job.status === "running" || claim.job.status === "queued" ? liveJobs.get(jobId) : undefined;
+      if (wantsLiveStream) {
+        return makeLiveJobSseResponse((live ?? claim.job) as unknown as Record<string, unknown>, !!live);
+      }
+      return c.json({ ok: true, job: claim.job }, 200);
     }
   } catch (err) {
     console.error("[edit-jobs] Failed to reserve or dispatch edit:", err);
     return jsonError({ status: 503, message: "Could not reserve this edit. Please retry." });
   }
 
-  // Like the durable workflow, the job authorizes its Convex writes with its claim,
-  // which stays valid after the user's short-lived token expires mid-render.
-  const editJobPromise = editWorkerContext.run({ jobId, workerKey }, () =>
-    runReservedEdit({ record, data, ownerEmail: userCtx.email }, workerKey, authToken));
-  scheduleBackgroundTask(c, editJobPromise);
+  runLocally(record);
   if (wantsLiveStream) return makeLiveJobSseResponse(record as unknown as Record<string, unknown>, true);
   return c.json({ ok: true, job: record }, 202);
 });
@@ -1917,17 +1981,25 @@ interface EditWorkflowBinding {
 type PersistedJob = NonNullable<Awaited<ReturnType<typeof convexReadEditJob>>>;
 
 // Workflow execution and HTTP subscriptions can run in different isolates.
+// Each poll is an outgoing request. On Cloudflare's Free plan one invocation may
+// make 50, so the stream ends before that and the client reconnects.
+const PERSISTED_POLL_MS = 2_000;
+const PERSISTED_POLLS_PER_STREAM = 36;
 function streamPersistedEditJob(initial: PersistedJob, read: () => Promise<PersistedJob | null>) {
   const encoder = new TextEncoder();
   let cancelled = false;
   let first = true;
+  let polls = 0;
   let lastVersion: number | undefined;
   return new Response(new ReadableStream<Uint8Array>({
     async pull(controller) {
       const send = (event: Record<string, unknown>) =>
         controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
       try {
-        if (!first) await new Promise(resolve => setTimeout(resolve, 700));
+        if (!first) {
+          if (++polls > PERSISTED_POLLS_PER_STREAM) { controller.close(); return; }
+          await new Promise(resolve => setTimeout(resolve, PERSISTED_POLL_MS));
+        }
         if (cancelled) return;
         const job = first ? initial : await read();
         if (cancelled) return;
@@ -1957,15 +2029,15 @@ interface EditExecution {
   ownerEmail?: string;
 }
 
-export async function executeReservedWorkflow(claim: EditWorkerClaim) {
+export async function executeReservedWorkflow(claim: EditWorkerClaim, attempt = 1) {
   const input = await takeEditWorkflowInput(claim);
-  // An earlier attempt already took this job. A step is retried only after that
-  // attempt ended, so report the edit now instead of waiting for expiry.
+  // The job already ended, or it started before its input was kept for retries.
   if (!input) {
     await failInterruptedEditJob({ jobId: claim.jobId }, claim.workerKey);
     return;
   }
-  await editWorkerContext.run(claim, () => runReservedEdit(JSON.parse(input) as EditExecution, claim.workerKey));
+  await editWorkerContext.run(claim, () =>
+    runReservedEdit(JSON.parse(input) as EditExecution, claim.workerKey, { durable: true, attempt }));
 }
 
 const INTERRUPTED_EDIT = {
@@ -1988,7 +2060,26 @@ function describeWriteError(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function runReservedEdit({ record, data, ownerEmail }: EditExecution, workerKey: string, authToken?: string) {
+// A durable worker that cannot save its outcome throws this. The workflow then
+// repeats the step in a new invocation, which continues from the turn's checkpoints.
+class RetryEditError extends Error {}
+
+// Every Convex write is an outgoing request. Cloudflare's Free plan allows 50
+// per invocation, so progress is saved at most every two seconds.
+const WRITE_GAP_MS = 2_000;
+const TEXT_WRITE_DELAY_MS = 5_000;
+// Well inside the two-minute window after which Convex expires a silent job.
+const HEARTBEAT_MS = 45_000;
+
+function isRequestBudgetError(error: unknown) {
+  return /too many subrequests/i.test(describeWriteError(error));
+}
+
+async function runReservedEdit(
+  { record, data, ownerEmail }: EditExecution,
+  workerKey: string,
+  { authToken, durable = false, attempt = 1 }: { authToken?: string; durable?: boolean; attempt?: number } = {},
+) {
   const { jobId, interactionId } = record;
   const jobController = new AbortController();
   editJobAbortControllers.set(jobId, jobController);
@@ -2006,9 +2097,18 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
   };
 
   let writes = Promise.resolve();
+  let lastWriteAt = 0;
+  // A worker out of requests can save neither progress nor its result. Stop at
+  // once so the workflow repeats the step with a fresh budget.
+  const onLostWrite = (error: unknown) => {
+    if (durable && isRequestBudgetError(error) && !jobController.signal.aborted) {
+      jobController.abort(new RetryEditError("This worker reached its request limit."));
+    }
+  };
   const pushSyncToConvex = (terminal = false) => {
     if (flushTimer) clearTimeout(flushTimer);
     flushTimer = null;
+    lastWriteAt = Date.now();
     const snapshot = {
       jobId, workerKey, status: record.status, stage: record.stage, step: record.step,
       detail: record.detail, progress: record.progress, thoughts: record.thoughts,
@@ -2036,34 +2136,49 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
       }
     });
     // Keep subsequent snapshots writable after a transient failure.
-    writes = commit.then(() => { }, (error) =>
-      console.warn("[edit-jobs] Could not persist worker update", jobId, describeWriteError(error)));
+    writes = commit.then(() => { }, (error) => {
+      console.warn("[edit-jobs] Could not persist worker update", jobId, describeWriteError(error));
+      onLostWrite(error);
+    });
     return terminal ? commit : writes;
   };
 
-  const publishTerminal = async (event: Record<string, unknown>) => {
-    const committed = await pushSyncToConvex(true).catch(() => false);
-    emitEditJobEvent(jobId, committed ? event : { type: "sync_lost" });
-  };
-
-  const heartbeat = setInterval(() => {
-    void convexUpdateEditJob({ jobId, workerKey }).then((ack) => {
-      if (ack?.stopped) jobController.abort();
-    }).catch((error) => console.warn("[edit-jobs] Heartbeat failed", jobId, describeWriteError(error)));
-  }, 30_000);
-
-  const scheduleConvexFlush = () => {
+  const requestConvexWrite = (delay = 0) => {
     if (flushTimer) return;
+    const wait = Math.max(delay, lastWriteAt + WRITE_GAP_MS - Date.now());
+    if (wait <= 0) {
+      void pushSyncToConvex();
+      return;
+    }
     flushTimer = setTimeout(() => {
       flushTimer = null;
       void pushSyncToConvex();
-    }, 350);
+    }, wait);
   };
+
+  const publishTerminal = async (event: Record<string, unknown>, { retry = true } = {}) => {
+    const outcome = await pushSyncToConvex(true).then(saved => saved ? "saved" : "closed", () => "lost");
+    // Nothing recorded the outcome. A new invocation repeats the edit from its checkpoints.
+    if (outcome === "lost" && retry && durable) throw new RetryEditError("The edit could not save its result.");
+    emitEditJobEvent(jobId, outcome === "saved" ? event : { type: "sync_lost" });
+  };
+
+  const heartbeat = setInterval(() => {
+    // Any progress write already proves this worker is alive.
+    if (Date.now() - lastWriteAt < HEARTBEAT_MS - 5_000) return;
+    lastWriteAt = Date.now();
+    void convexUpdateEditJob({ jobId, workerKey }).then((ack) => {
+      if (ack?.stopped) jobController.abort();
+    }).catch((error) => {
+      console.warn("[edit-jobs] Heartbeat failed", jobId, describeWriteError(error));
+      onLostWrite(error);
+    });
+  }, HEARTBEAT_MS);
 
   try {
     record.status = "running";
     record.stage = "preparing";
-    record.step = "Checking project media";
+    record.step = attempt > 1 ? "Resuming the edit" : "Checking project media";
     record.progress = 10;
     record.updatedAt = Date.now();
     recordActivity();
@@ -2112,7 +2227,7 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
       step: record.step,
       progress: record.progress,
     });
-    await pushSyncToConvex();
+    requestConvexWrite();
 
     const loopRes = await executeGeminiChatLoop({
       clientCandidates,
@@ -2130,6 +2245,7 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
       ownerEmail,
       interactionId: prepared.interactionId,
       signal: workerSignal,
+      resumeKey: turnResumeKey(record.ownerId, data.projectId, record.userMessageId),
       send: (event) => {
         workerSignal.throwIfAborted();
         record.updatedAt = Date.now();
@@ -2180,14 +2296,13 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
             record.detail = undefined;
             record.step = toolLabel(event.toolName) + " ready";
             emitEditJobEvent(jobId, { ...event, toolIndex, ...timing });
-            void pushSyncToConvex();
+            requestConvexWrite();
             return;
           }
           default: return;
         }
         emitEditJobEvent(jobId, event.type === "progress" ? { ...event, at: record.updatedAt } : event);
-        if (immediate) void pushSyncToConvex();
-        else scheduleConvexFlush();
+        requestConvexWrite(immediate ? 0 : TEXT_WRITE_DELAY_MS);
       },
     });
     await writes;
@@ -2209,13 +2324,20 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
       flushTimer = null;
     }
 
+    const retry = error instanceof RetryEditError ? error
+      : jobController.signal.reason instanceof RetryEditError ? jobController.signal.reason : undefined;
+    if (retry) {
+      console.warn("[edit-jobs] Repeating the edit in a new worker:", jobId, retry.message);
+      throw retry;
+    }
+
     if (record.stopRequestedByUser || jobController.signal.aborted) {
       record.stopRequestedByUser = true;
       record.status = "stopped";
       record.stage = "stopped";
       record.step = "Stopped by user";
       record.updatedAt = Date.now();
-      await publishTerminal({ type: "stopped", job: record });
+      await publishTerminal({ type: "stopped", job: record }, { retry: false });
       return;
     }
 

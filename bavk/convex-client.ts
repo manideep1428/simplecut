@@ -291,6 +291,8 @@ const stopEditJobRef = makeFunctionReference<
 
 interface PersistedEditJob {
   updatedAt?: number;
+  createdAt?: number;
+  activitySteps?: EditActivityStep[];
   error?: string;
   jobId: string;
   ownerId: string;

@@ -59,6 +59,8 @@ export interface WorkflowContext {
   recordId: string;
   abortSignal?: AbortSignal;
   onProgress?: (event: OmniProgressEvent) => void;
+  /** Saved stages from an earlier attempt at this step of the turn, when it can resume. */
+  checkpoint?: import("./edit-checkpoints").StepCheckpoint;
 }
 
 export interface ToolParameterSchema {

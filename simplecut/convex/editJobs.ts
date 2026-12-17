@@ -77,15 +77,16 @@ export const startEditJob = mutation({
   },
 });
 
-// Only the instance holding this reservation may begin executing its stored input.
+// Only the instance holding this reservation may execute its stored input. A
+// retried step of that instance re-enters the job, so the input stays until it ends.
 export const beginWorkflow = mutation({
   args: { jobId: v.string(), workerKey: v.string() },
   handler: async (ctx, args) => {
     const job = await ctx.db.query("editJobs").withIndex("by_jobId", q => q.eq("jobId", args.jobId)).unique();
     if (!job || job.workerKey !== args.workerKey) throw new Error("Invalid worker claim.");
     const input = job.workflowInput;
-    if (job.status !== "queued" || !input) return null;
-    await ctx.db.patch(job._id, { status: "running", updatedAt: Date.now(), workflowInput: undefined });
+    if ((job.status !== "queued" && job.status !== "running") || !input) return null;
+    await ctx.db.patch(job._id, { status: "running", updatedAt: Date.now() });
     return input;
   },
 });
@@ -118,6 +119,8 @@ export const updateEditJob = mutation({
 
     await ctx.db.patch(existing._id, {
       ...(args.status ? { status: args.status } : {}),
+      // A finished job is never resumed, so drop its private input.
+      ...(args.status && args.status !== "queued" && args.status !== "running" ? { workflowInput: undefined } : {}),
       ...(args.stage ? { stage: args.stage } : {}),
       ...(args.step !== undefined ? { step: args.step } : {}),
       ...(args.detail !== undefined ? { detail: args.detail } : {}),

@@ -76,5 +76,12 @@ const output = [
 ].join("\n");
 
 const target = join(root, "bundled-assets.ts");
-writeFileSync(target, output, "utf8");
-console.log(`Generated ${target} (${output.length} bytes)`);
+// The local backend runs with `bun --watch`, which restarts on any write to an
+// imported file. Rewriting identical content would kill its running edits.
+const current = existsSync(target) ? readFileSync(target, "utf8").replace(/\r\n/g, "\n") : "";
+if (current === output) {
+  console.log(`${target} is up to date`);
+} else {
+  writeFileSync(target, output, "utf8");
+  console.log(`Generated ${target} (${output.length} bytes)`);
+}

@@ -121,6 +121,11 @@ it("retries dispatch only until the reserved workflow consumes its private input
   const take = handlerFor(beginWorkflow, api.editJobs.beginWorkflow)
   await expect(take(ctx, { ...claim, workerKey: "other" })).rejects.toThrow("Invalid worker claim")
   expect(await take(ctx, claim)).toBe("edit input")
-  expect(await take(ctx, claim)).toBeNull()
+  // A retried workflow step re-enters the running job it started.
+  expect(await take(ctx, claim)).toBe("edit input")
   expect((await start(ctx, input)).dispatch).toBe(false)
+  const update = handlerFor(updateEditJob, api.editJobs.updateEditJob)
+  await update(ctx, { ...claim, status: "failed" })
+  expect(job).not.toHaveProperty("workflowInput", "edit input")
+  expect(await take(ctx, claim)).toBeNull()
 })

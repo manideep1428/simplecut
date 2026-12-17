@@ -16,7 +16,9 @@ export class EditWorkflow extends WorkflowEntrypoint<Record<string, unknown>, Wo
         () => withWorkerBindings(this.env, () => renderLayerAttempt(claim)));
       return;
     }
-    await step.do("Run reserved edit", { timeout: "65 minutes", retries: { limit: 2, delay: "3 seconds" } },
-      () => withWorkerBindings(this.env, () => executeReservedWorkflow(claim)));
+    // A step that ran out of requests or lost its worker is repeated in a new
+    // invocation, which continues the edit from the turn's saved stages.
+    await step.do("Run reserved edit", { timeout: "65 minutes", retries: { limit: 3, delay: "5 seconds", backoff: "linear" } },
+      (ctx) => withWorkerBindings(this.env, () => executeReservedWorkflow(claim, ctx.attempt)));
   }
 }

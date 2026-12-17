@@ -63,6 +63,31 @@ export function validateStoryboard(input: unknown, duration: number) {
 
 const remote = "/workspace/in/";
 const output = "/workspace/out/story.mp4";
+const REUSED = "Reused from the last attempt";
+
+const cue = z.object({ start: z.number(), text: z.string() });
+const timedLine = z.object({ start: z.number(), end: z.number(), text: z.string(), cues: z.array(cue).optional() });
+type TimedLine = z.infer<typeof timedLine>;
+
+// A checkpoint is our own earlier output, but check it before trusting it in place of a stage.
+function savedTranscript(value: unknown, count: number, short: boolean): TimedLine[] | undefined {
+  const line = short ? timedLine.required({ cues: true }) : timedLine;
+  const parsed = z.array(line).length(count).safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function savedPlan(value: unknown, windows: { start: number }[], short: boolean, seconds: number) {
+  const parsed = z.object({
+    scenes: z.array(short ? shortVisual.extend({ start: z.number() }).refine(hasSubject) : scene).length(windows.length),
+  }).strict().safeParse(value);
+  if (!parsed.success || parsed.data.scenes.some((item, i) => item.start !== windows[i]!.start)) return undefined;
+  if (short) return parsed.data;
+  try {
+    return validateStoryboard(parsed.data, seconds);
+  } catch {
+    return undefined;
+  }
+}
 const python = "if [ -x /workspace/html-venv/bin/python ]; then PY=/workspace/html-venv/bin/python; else PY=python3; fi; ";
 const shortPython = "if [ -x /workspace/venv/bin/python ]; then PY=/workspace/venv/bin/python; else PY=python3; fi; ";
 const shortSetup = shortPython + '"$PY" -c "import skia, numpy, PIL" || ' +
@@ -91,17 +116,18 @@ export function narrationTool(format: "landscape" | "short"): AgentTool<{ brief:
         : s.name === "narrated-animation" && s.source === "plugin:story-animation");
       const script = BUNDLED_TEXT_ASSETS["story-animation/render.py"];
       const decide = ctx.decide;
-      if (!skill?.references?.[short ? "story-format.md" : "storyboard.md"] || !script || !decide) {
+      if (!skill?.references?.[short ? "story-format.md" : "storyboard.md"] || (!short && !script) || !decide) {
         throw new Error("Animation instructions, renderer or visual review are unavailable.");
       }
       if (!ctx.targetAudioPath || !existsSync(ctx.targetAudioPath)) throw new Error("Attach the narration first.");
       const brief = z.string().trim().min(1).max(2000).parse(args.brief);
       const videoFilename = "animation_" + ctx.recordId + ".mp4";
       const localPath = join(ctx.videoDir, videoFilename);
-      const progress = (step: string, current: number) => {
+      const progress = (step: string, current: number, detail?: string) => {
         ctx.abortSignal?.throwIfAborted();
-        ctx.onProgress?.({ step, current, total: 8 });
+        ctx.onProgress?.({ step, current, total: 8, ...(detail ? { detail } : {}) });
       };
+      const saved: Record<string, unknown> = await ctx.checkpoint?.load() ?? {};
       let verified: { duration: number; scenes: number; bytes: number } | undefined;
       let decisionFailure: DecisionError | undefined;
       let stage = short ? "preparing the 2D animation engine" : "inspecting the recording";
@@ -115,12 +141,11 @@ export function narrationTool(format: "landscape" | "short"): AgentTool<{ brief:
         skill,
         inputs: [
           { content: await readFile(ctx.targetAudioPath), remotePath: remote + "voice" },
-          { content: script, remotePath: remote + "render.py" },
           ...(short ? Object.entries(BUNDLED_TEXT_ASSETS).filter(([key]) => key.startsWith("2d-animations/"))
             .map(([key, asset]) => ({
               content: key.endsWith(".ttf") ? Buffer.from(asset, "base64") : asset,
               remotePath: remote + key.slice("2d-animations/".length),
-            })) : []),
+            })) : [{ content: script!, remotePath: remote + "render.py" }]),
         ],
         commands: short ? [shortSetup] : [], requiresFfmpeg: true, signal: ctx.abortSignal,
         timeoutMs: 900000,
@@ -142,9 +167,12 @@ export function narrationTool(format: "landscape" | "short"): AgentTool<{ brief:
 
             const windows = speechWindows(seconds, pauses);
             const count = windows.length;
+            // Saved stages apply only to a recording with the same speech timing.
+            const resumed: Record<string, unknown> = JSON.stringify(saved.windows) === JSON.stringify(windows) ? saved : {};
             stage = "transcribing the recording";
-            progress("Transcribing " + count + " timed sections of speech", 2);
-            const transcript = short ? await shortTranscript(decide, windows) : await decide({
+            const reusedTranscript = savedTranscript(resumed.transcript, count, short);
+            progress("Transcribing " + count + " timed sections of speech", 2, reusedTranscript && REUSED);
+            const transcript: TimedLine[] = reusedTranscript ?? (short ? await shortTranscript(decide, windows) : await decide({
               stage: "transcript",
               task: "Transcribe the attached recording in its original language. Return lines, an array of exactly " +
                 count + " strings, one per time range in order. Use an empty string for silence. No labels or timestamps in the strings. " +
@@ -152,29 +180,39 @@ export function narrationTool(format: "landscape" | "short"): AgentTool<{ brief:
               schema: z.object({
                 lines: z.array(z.string().trim().max(800)).length(count).refine(items => items.some(Boolean)),
               }).strict(),
-            }).then(({ lines }) => windows.map((window, i) => ({ ...window, text: lines[i] })));
+            }).then(({ lines }) => windows.map((window, i) => ({ ...window, text: lines[i]! }))));
             await files.write(remote + "transcript.json", JSON.stringify(transcript));
 
             stage = "timing the storyboard";
-            progress("Matching illustrations to " + seconds.toFixed(1) + " seconds of speech", 3);
             const info = "Creative direction and timed transcript (seconds) " + JSON.stringify({
               brief, transcript: transcript.map(({ start, end, text }) => ({ start, end, text })),
             });
             const limits = short ? " Follow story-format.md. Use a pose, prop or shapes for every scene. Use #RRGGBB colors." :
               " Use titles of 1–36 characters and captions of at most 72 characters. Use the speaker's language.";
-            const design = await decide({
-              stage: "storyboard",
-              task: info + ". Create exactly " + count + " illustrated scenes, one for each transcript entry in order. " +
-                "Only supply visuals. The server assigns the times." + limits,
-              schema: z.object({ scenes: z.array(short ? shortVisual.refine(hasSubject) : visual).length(count) }).strict(),
-            });
-            const plan = {
-              scenes: design.scenes.map((item, i) => ({ ...item, start: windows[i]!.start })),
-            };
-            if (!short) validateStoryboard(plan, seconds);
+            const reusedPlan = reusedTranscript && savedPlan(resumed.plan, windows, short, seconds);
+            progress("Matching illustrations to " + seconds.toFixed(1) + " seconds of speech", 3, reusedPlan ? REUSED : undefined);
+            let plan: { scenes: Array<Record<string, unknown> & { start: number }> };
+            if (reusedPlan) {
+              plan = reusedPlan;
+            } else {
+              const design = await decide({
+                stage: "storyboard",
+                task: info + ". Create exactly " + count + " illustrated scenes, one for each transcript entry in order. " +
+                  "Only supply visuals. The server assigns the times." + limits,
+                schema: z.object({ scenes: z.array(short ? shortVisual.refine(hasSubject) : visual).length(count) }).strict(),
+              });
+              plan = {
+                scenes: design.scenes.map((item, i) => ({ ...item, start: windows[i]!.start })),
+              };
+              if (!short) validateStoryboard(plan, seconds);
+              await ctx.checkpoint?.save({ windows, transcript, plan, approved: false });
+            }
 
             stage = "reviewing scene previews";
-            for (let pass = 0; pass < 3; pass++) {
+            if (reusedPlan && resumed.approved === true) {
+              progress("Reviewing the illustrated storyboard", 4, REUSED);
+              await files.write(remote + "story.json", JSON.stringify(plan));
+            } else for (let pass = 0; pass < 3; pass++) {
               progress(pass ? "Checking revised scenes" : "Reviewing the illustrated storyboard", 4 + pass);
               await files.write(remote + "story.json", JSON.stringify(plan));
               await run("preview");
@@ -190,7 +228,10 @@ export function narrationTool(format: "landscape" | "short"): AgentTool<{ brief:
                   limits + " Current plan " + JSON.stringify(plan),
                 schema: reviewSchema(count, short), preview,
               });
-              if (verdict.approved) break;
+              if (verdict.approved) {
+                await ctx.checkpoint?.save({ windows, transcript, plan, approved: true });
+                break;
+              }
               if (pass === 2) throw new DecisionError("The storyboard still failed visual review after two revisions.");
               for (const { number, ...item } of verdict.changes) {
                 const index = number - 1;

@@ -72,6 +72,11 @@ export interface SandboxExecutionHandle {
       data: Uint8Array | string | AsyncIterable<Uint8Array>,
       opts?: { requestTimeoutMs?: number }
     ) => Promise<unknown>;
+    /** Uploads several in-memory files in one request. */
+    writeFiles?: (
+      files: Array<{ path: string; data: Uint8Array | string }>,
+      opts?: { requestTimeoutMs?: number }
+    ) => Promise<unknown>;
     read: (
       path: string,
       opts: { format: "bytes"; requestTimeoutMs?: number }
@@ -277,6 +282,10 @@ function wrapSdkSandbox(sandbox: Sandbox): SandboxExecutionHandle {
     sandboxId: sandbox.sandboxId,
     files: {
       write: (path, data, writeOpts) => sandbox.files.write(path, data, writeOpts),
+      // In-memory data goes up as one multipart request, not one request per file.
+      ...(typeof sandbox.files.writeFiles === "function"
+        ? { writeFiles: (entries, writeOpts) => sandbox.files.writeFiles(entries, writeOpts) }
+        : {}),
       read: (path, readOpts) => sandbox.files.read(path, readOpts),
       readStream: (path, streamOpts) =>
         sandbox.files.read(path, { format: "stream", ...streamOpts }),
@@ -587,7 +596,19 @@ async function executeSingleSandboxAttempt({
       throw new Error(setupDirs.stderr.trim() || "Could not create sandbox directories.");
     }
 
+    // A Worker on the Free plan may make only 50 requests per invocation, so
+    // stage every in-memory file in one upload when the sandbox supports it.
+    const inline = request.inputs.filter((item) => item.content !== undefined);
+    const batched = sandbox.files.writeFiles && inline.length > 1 ? new Set(inline) : new Set<E2BStagedFile>();
+    if (batched.size) {
+      await sandbox.files.writeFiles!(
+        inline.map((item) => ({ path: item.remotePath, data: item.content! })),
+        { requestTimeoutMs }
+      );
+      stagedRemotePaths.push(...inline.map((item) => item.remotePath));
+    }
     for (const item of request.inputs) {
+      if (batched.has(item)) continue;
       let payload: Uint8Array | string | AsyncIterable<Uint8Array>;
       if (item.content !== undefined) {
         payload = item.content;
@@ -605,7 +626,12 @@ async function executeSingleSandboxAttempt({
     const commands = request.requiresFfmpeg
       ? [ENSURE_FFMPEG, ...request.commands]
       : request.commands;
-    for (const cmd of commands) {
+    // An interactive workspace reads its own results, never this output, so
+    // its setup runs as one request. Each part still runs in its own subshell.
+    const runs = request.interact && commands.length > 1
+      ? [commands.map((cmd) => "(" + cmd + ")").join(" && ")]
+      : commands;
+    for (const cmd of runs) {
       const res = await sandbox.commands.run(cmd, {
         cwd,
         timeoutMs,
