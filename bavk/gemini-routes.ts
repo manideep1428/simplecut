@@ -1854,9 +1854,11 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
 
   const authToken = userCtx.authToken;
   const durable = isWorkersRuntime();
-  const dispatchSecret = durable && getBavkInternalSecret();
-  const workerKey = dispatchSecret
-    ? createHmac("sha256", dispatchSecret).update(JSON.stringify([userCtx.userId, jobId])).digest("hex")
+  const keySecret = getBavkInternalSecret();
+  // A key derived from the job lets the durable workflow deduplicate a lost
+  // dispatch, and lets a later request close a job whose worker died.
+  const workerKey = keySecret
+    ? createHmac("sha256", keySecret).update(JSON.stringify([userCtx.userId, jobId])).digest("hex")
     : randomUUID();
   try {
     let workflowInput: string | undefined;
@@ -1883,11 +1885,16 @@ geminiRoutes.post("/edit-jobs/start", async (c) => {
       return c.json({ ok: true, job: claim.job }, claim.created ? 202 : 200);
     }
     if (!claim.created) {
+      const live = claim.job.status === "running" || claim.job.status === "queued" ? liveJobs.get(jobId) : undefined;
+      // This process runs every local job it starts. A running job it does not
+      // hold died with an earlier process, so report it instead of waiting for expiry.
+      const job = claim.job.status === "running" && !editJobAbortControllers.has(jobId) && keySecret
+        ? await failInterruptedEditJob(claim.job, workerKey)
+        : claim.job;
       if (wantsLiveStream) {
-        const live = claim.job.status === "running" || claim.job.status === "queued" ? liveJobs.get(jobId) : undefined;
-        return makeLiveJobSseResponse((live ?? claim.job) as unknown as Record<string, unknown>, !!live);
+        return makeLiveJobSseResponse((live ?? job) as unknown as Record<string, unknown>, !!live);
       }
-      return c.json({ ok: true, job: claim.job }, 200);
+      return c.json({ ok: true, job }, 200);
     }
   } catch (err) {
     console.error("[edit-jobs] Failed to reserve or dispatch edit:", err);
@@ -1952,8 +1959,33 @@ interface EditExecution {
 
 export async function executeReservedWorkflow(claim: EditWorkerClaim) {
   const input = await takeEditWorkflowInput(claim);
-  if (!input) return;
+  // An earlier attempt already took this job. A step is retried only after that
+  // attempt ended, so report the edit now instead of waiting for expiry.
+  if (!input) {
+    await failInterruptedEditJob({ jobId: claim.jobId }, claim.workerKey);
+    return;
+  }
   await editWorkerContext.run(claim, () => runReservedEdit(JSON.parse(input) as EditExecution, claim.workerKey));
+}
+
+const INTERRUPTED_EDIT = {
+  status: "failed", stage: "interrupted", step: "Edit interrupted",
+  error: "The edit worker disconnected. Retry this edit.",
+} as const;
+
+// Convex ignores this write once the job has ended, so it never replaces a real outcome.
+async function failInterruptedEditJob<T extends { jobId: string }>(job: T, workerKey: string): Promise<T> {
+  try {
+    const ack = await convexUpdateEditJob({ jobId: job.jobId, workerKey, ...INTERRUPTED_EDIT });
+    if (ack && !ack.stopped) return { ...job, ...INTERRUPTED_EDIT, updatedAt: Date.now() };
+  } catch (error) {
+    console.warn("[edit-jobs] Could not close interrupted edit", job.jobId, describeWriteError(error));
+  }
+  return job;
+}
+
+function describeWriteError(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }
 
 async function runReservedEdit({ record, data, ownerEmail }: EditExecution, workerKey: string, authToken?: string) {
@@ -2004,7 +2036,8 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
       }
     });
     // Keep subsequent snapshots writable after a transient failure.
-    writes = commit.then(() => { }, () => console.warn("[edit-jobs] Could not persist worker update", jobId));
+    writes = commit.then(() => { }, (error) =>
+      console.warn("[edit-jobs] Could not persist worker update", jobId, describeWriteError(error)));
     return terminal ? commit : writes;
   };
 
@@ -2016,7 +2049,7 @@ async function runReservedEdit({ record, data, ownerEmail }: EditExecution, work
   const heartbeat = setInterval(() => {
     void convexUpdateEditJob({ jobId, workerKey }).then((ack) => {
       if (ack?.stopped) jobController.abort();
-    }).catch(() => console.warn("[edit-jobs] Heartbeat failed", jobId));
+    }).catch((error) => console.warn("[edit-jobs] Heartbeat failed", jobId, describeWriteError(error)));
   }, 30_000);
 
   const scheduleConvexFlush = () => {

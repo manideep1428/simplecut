@@ -195,16 +195,19 @@ export async function deleteGeminiFile({ name }: { name: string }) {
 export async function readEventStream({
 	body,
 	onData,
+	idleTimeoutMs,
 }: {
 	body: ReadableStream<Uint8Array>;
 	onData: (data: unknown) => void;
+	/** Fails the read when nothing, keep-alives included, arrives for this long. */
+	idleTimeoutMs?: number;
 }): Promise<void> {
 	const reader = body.getReader();
 	const decoder = new TextDecoder();
 	let buffer = "";
 
 	for (;;) {
-		const { done, value } = await reader.read();
+		const { done, value } = await readChunk(reader, idleTimeoutMs);
 		buffer += decoder.decode(value, { stream: !done });
 
 		let match = /\r?\n\r?\n/.exec(buffer);
@@ -222,6 +225,20 @@ export async function readEventStream({
 
 		if (done) return;
 	}
+}
+
+// A connection that dies silently, for example while the tab sleeps, never ends
+// its read. The server sends keep-alives, so a long silence means it is gone.
+function readChunk(reader: ReadableStreamDefaultReader<Uint8Array>, idleTimeoutMs?: number) {
+	if (!idleTimeoutMs) return reader.read();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const idle = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => {
+			reject(new Error("The live connection stopped responding."));
+			void reader.cancel().catch(() => {});
+		}, idleTimeoutMs);
+	});
+	return Promise.race([reader.read(), idle]).finally(() => clearTimeout(timer));
 }
 
 async function postEventStream({

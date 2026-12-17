@@ -37,7 +37,7 @@ import {
 import { GeminiTurnStatus } from "./gemini-turn-status";
 import { retryLastTurn, stopGenerating } from "@/gemini/chat-actions";
 import { analysisSubject, turnOutput } from "@/gemini/chat-turn";
-import { stopEditJobByUser } from "@/gemini/generation";
+import { notifyStopFailed, stopEditJobByUser } from "@/gemini/generation";
 import { startPicking } from "@/gemini/edit/run-edit";
 import {
 	useGeminiChatStore,
@@ -235,7 +235,9 @@ const ModelTurn = memo(function ModelTurn({
 				<GeminiTurnStatus
 					message={message}
 					subject={subject}
-					onStop={() => message.editJobId ? void stopEditJobByUser(message.editJobId) : stopGenerating()}
+					onStop={() => message.editJobId
+						? void stopEditJobByUser(message.editJobId).catch(notifyStopFailed)
+						: stopGenerating()}
 				/>
 				{output.showTransform && message.transform && (
 					<GeminiTransformCard key={message.transform.videoUrl} transform={message.transform} />

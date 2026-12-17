@@ -40,6 +40,7 @@ import { syncConvexHttpAuth } from "@/lib/convex";
 import { toClientBackendUrl } from "@/lib/env-config";
 import {
 	extractUserSkillForChat,
+	isTransientClientError,
 	type ChatPersonalSkillPayload,
 } from "@/lib/style-onboarding";
 import { api } from "@convex/_generated/api";
@@ -80,7 +81,6 @@ import {
 import {
 	buildToolFallbackTextPatch,
 	computeEditJobThoughtSeconds,
-	fetchBackgroundEditJob,
 	liveStreamingJobIds,
 	parseEditJobToolCalls,
 	parseEditJobUsage,
@@ -235,8 +235,10 @@ export function syncEditJobToChatAndTimeline({
 	if (!fromLiveStream && isActiveJob && existingModel && liveStreamingJobIds.has(job.jobId)) {
 		return;
 	}
-	// A delayed running snapshot must not restart a finished turn's timer.
-	if (isActiveJob && existingModel?.status === "done" && existingModel.editJobId === job.jobId) return;
+	// A delayed running snapshot must not restart a finished turn's timer, or
+	// revive a turn the user stopped while the stop request is on its way.
+	if (isActiveJob && (existingModel?.status === "done" || existingModel?.status === "stopped") &&
+		existingModel.editJobId === job.jobId) return;
 	const modelId = existingModel?.id ?? job.modelMessageId;
 
 	const parsedUsage = parseEditJobUsage(job);
@@ -2028,144 +2030,109 @@ async function runTurn({
 		const resolvedProjectId =
 			projectId || project?.metadata.id || state.projectId || "default";
 		const startedAt = Date.now();
-		const syncLiveEdit = createLiveEditJobSync();
 		// Tool cards may supply temporary text. Append only server deltas to
 		// the server prefix so the final reply never inherits that fallback.
 		let reply = "";
 
-		liveStreamingJobIds.add(jobId);
-
-		const streamResult = await startAndStreamBackgroundEditJob({
-			body: {
-				jobId,
-				userMessageId: userMessage.id,
-				modelMessageId,
-				text: userMessage.text,
-				attachments,
-				previousInteractionId: state.previousInteractionId ?? undefined,
-				historyTurns,
-				thinkingLevel: state.thinkingLevel,
-				model: state.model,
-				videoFilename,
-				projectId: resolvedProjectId,
-				timeline,
-				projectSkill,
-				userSkill,
-				usePersonalStyle,
-			},
-			signal: controller.signal,
-			onEvent: (event) => {
-				if (controller.signal.aborted) return;
-				syncLiveEdit(event);
-				switch (event.type) {
-					case "job_started":
-					case "snapshot":
-						reply = event.job.text ?? "";
-						break;
-					case "interaction":
-						getState().finishTurn({ interactionId: event.id, usage: null });
-						break;
-					case "thought":
-						update((message) => ({
-							...message,
-							status: "streaming",
-							thoughts: message.thoughts + event.text,
-						}));
-						break;
-					case "text":
-						reply += event.text;
-						update((message) => ({
-							...message,
-							status: "streaming",
-							text: reply,
-							thoughtSeconds:
-								message.thoughtSeconds ??
-								(message.thoughts.trim()
-									? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
-									: undefined),
-						}));
-						break;
-					case "processing":
-						update((message) => ({
-							...message,
-							status: "streaming",
-							processingSteps: message.processingSteps + 1,
-							thoughtSeconds: message.thoughtSeconds ?? (message.thoughts.trim()
-								? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
-								: undefined),
-						}));
-						break;
-					case "error":
-						liveStreamingJobIds.delete(jobId);
-						if (!event.job) {
+		const body = {
+			jobId,
+			userMessageId: userMessage.id,
+			modelMessageId,
+			text: userMessage.text,
+			attachments,
+			previousInteractionId: state.previousInteractionId ?? undefined,
+			historyTurns,
+			thinkingLevel: state.thinkingLevel,
+			model: state.model,
+			videoFilename,
+			projectId: resolvedProjectId,
+			timeline,
+			projectSkill,
+			userSkill,
+			usePersonalStyle,
+		};
+		// Starting again with the same job ID re-attaches to that job. Each
+		// connection begins with the server's complete prefix.
+		const streamJob = () => {
+			const syncLiveEdit = createLiveEditJobSync();
+			liveStreamingJobIds.add(jobId);
+			return startAndStreamBackgroundEditJob({
+				body,
+				signal: controller.signal,
+				onEvent: (event) => {
+					if (controller.signal.aborted) return;
+					syncLiveEdit(event);
+					switch (event.type) {
+						case "job_started":
+						case "snapshot":
+							reply = event.job.text ?? "";
+							break;
+						case "interaction":
+							getState().finishTurn({ interactionId: event.id, usage: null });
+							break;
+						case "thought":
 							update((message) => ({
 								...message,
-								status: "error",
-								liveProgress: undefined,
-								error: toHumanEditJobError(
-									event.message,
-									"Editing paused due to a temporary issue. Please retry.",
-								),
+								status: "streaming",
+								thoughts: message.thoughts + event.text,
 							}));
-						}
-						break;
-				}
-			},
-		});
-
-		liveStreamingJobIds.delete(jobId);
-
-		// If the SSE stream closed early or returned 202 JSON, recover seamlessly from
-		// the background job on the server until terminal completion.
-		if (!streamResult.streamedToTerminal && !controller.signal.aborted) {
-			update((message) =>
-				message.liveProgress
-					? {
-							...message,
-							liveProgress: {
-								...message.liveProgress,
-								step: "Continuing live sync from background job...",
-							},
-						}
-					: message,
-			);
-
-			// Watch server job until terminal state OR UI watcher is detached.
-			// Closing browser/tab or switching routes NEVER stops the server job; only user Stop does.
-			while (!controller.signal.aborted) {
-				await new Promise<void>((resolve) => {
-					const timer = setTimeout(resolve, 1050);
-					controller.signal.addEventListener(
-						"abort",
-						() => {
-							clearTimeout(timer);
-							resolve();
-						},
-						{ once: true },
-					);
-				});
-				if (controller.signal.aborted) break;
-
-				try {
-					const snapshot = await fetchBackgroundEditJob(jobId);
-					if (controller.signal.aborted) break;
-					if (!snapshot) {
-						update((message) => ({
-							...message, status: "error", liveProgress: undefined,
-							error: "This edit is no longer available. Retry the edit.",
-						}));
-						break;
+							break;
+						case "text":
+							reply += event.text;
+							update((message) => ({
+								...message,
+								status: "streaming",
+								text: reply,
+								thoughtSeconds:
+									message.thoughtSeconds ??
+									(message.thoughts.trim()
+										? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
+										: undefined),
+							}));
+							break;
+						case "processing":
+							update((message) => ({
+								...message,
+								status: "streaming",
+								processingSteps: message.processingSteps + 1,
+								thoughtSeconds: message.thoughtSeconds ?? (message.thoughts.trim()
+									? Math.max(1, Math.round((Date.now() - startedAt) / 1000))
+									: undefined),
+							}));
+							break;
+						case "error":
+							liveStreamingJobIds.delete(jobId);
+							if (!event.job) {
+								update((message) => ({
+									...message,
+									status: "error",
+									liveProgress: undefined,
+									error: toHumanEditJobError(
+										event.message,
+										"Editing paused due to a temporary issue. Please retry.",
+									),
+								}));
+							}
+							break;
 					}
+				},
+			}).finally(() => liveStreamingJobIds.delete(jobId));
+		};
 
-					syncEditJobToChatAndTimeline({ job: snapshot, applyTimeline: true });
-
-					if (snapshot.status === "completed") break;
-					if (snapshot.status === "failed" || snapshot.status === "stopped") {
-						break;
-					}
-				} catch {
-					// Transient poll error; keep watching without stopping server job
-				}
+		let streamResult = await streamJob();
+		// The server keeps editing when the connection drops, so re-attach until
+		// the job ends. Convex snapshots keep the turn current in between.
+		for (let attempt = 0; !streamResult.streamedToTerminal && !controller.signal.aborted;) {
+			await waitUnlessAborted(Math.min(8_000, 500 * 2 ** attempt++), controller.signal);
+			if (controller.signal.aborted || isTurnSettled(modelMessageId)) break;
+			const connectedAt = Date.now();
+			try {
+				streamResult = await streamJob();
+				// Back off while the server keeps closing at once, for example
+				// during a restart. A connection that stayed open starts over.
+				if (Date.now() - connectedAt > 10_000) attempt = 0;
+			} catch (error) {
+				if (controller.signal.aborted || !isTransientClientError(error)) throw error;
 			}
 		}
 	} catch (error) {
@@ -2184,6 +2151,24 @@ async function runTurn({
 		liveStreamingJobIds.delete(jobId);
 		endGeneration({ controller });
 	}
+}
+
+function waitUnlessAborted(ms: number, signal: AbortSignal) {
+	return new Promise<void>((resolve) => {
+		const timer = setTimeout(done, ms);
+		signal.addEventListener("abort", done, { once: true });
+		function done() {
+			clearTimeout(timer);
+			signal.removeEventListener("abort", done);
+			resolve();
+		}
+	});
+}
+
+// Convex snapshots can settle the turn while the live stream reconnects.
+function isTurnSettled(modelMessageId: string) {
+	const message = getState().messages.find((m) => m.id === modelMessageId);
+	return message?.role !== "model" || (message.status !== "pending" && message.status !== "streaming");
 }
 
 export { stopGenerating };

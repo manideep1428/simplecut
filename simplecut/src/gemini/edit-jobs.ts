@@ -35,7 +35,9 @@ export type LiveEditJobStreamEvent =
 	| ({ type: "tool_result"; toolIndex: number } & BackgroundEditToolCallRecord)
 	| { type: "done"; job: BackgroundEditJobRecord; usage?: GeminiUsage }
 	| { type: "stopped"; job: BackgroundEditJobRecord }
-	| { type: "error"; message: string; job?: BackgroundEditJobRecord };
+	| { type: "error"; message: string; job?: BackgroundEditJobRecord }
+	// The job ended but its outcome was not saved. The server closes the stream after it.
+	| { type: "sync_lost" };
 
 export interface BackgroundEditToolCallRecord {
 	toolName: string;
@@ -307,7 +309,8 @@ export async function startAndStreamBackgroundEditJob({
 		return { jobStarted: true, streamedToTerminal: false, job: payload.job };
 	}
 
-	let jobStarted = false;
+	// The server streams only after it reserves the job, so from here a dropped
+	// connection leaves a job to re-attach to.
 	let streamedToTerminal = false;
 	let latestJob: BackgroundEditJobRecord | undefined;
 	const deltas = batchLiveText(onEvent, signal);
@@ -315,11 +318,12 @@ export async function startAndStreamBackgroundEditJob({
 	try {
 		await readEventStream({
 			body: response.body,
+			// Keep-alives arrive at least every 5 seconds.
+			idleTimeoutMs: 20_000,
 			onData: (raw) => {
 				if (!raw || typeof raw !== "object" || !("type" in raw)) return;
 				const event = raw as LiveEditJobStreamEvent;
 				if (event.type === "job_started" || event.type === "snapshot") {
-					jobStarted = true;
 					latestJob = event.job;
 				} else if (
 					event.type === "done" ||
@@ -333,36 +337,12 @@ export async function startAndStreamBackgroundEditJob({
 			},
 		});
 	} catch (streamErr) {
-		// Once the backend job is reserved, any mid-stream drop hands off seamlessly to Convex/poll recovery.
-		if (!jobStarted || signal.aborted) {
-			throw streamErr;
-		}
+		if (signal.aborted) throw streamErr;
 	} finally {
 		deltas.flush();
 	}
 
-	return { jobStarted, streamedToTerminal, job: latestJob };
-}
-
-export async function fetchBackgroundEditJob(
-	jobId: string,
-): Promise<BackgroundEditJobRecord | null> {
-	const res = await bavkFetch(
-		`/api/gemini/edit-jobs/${encodeURIComponent(jobId)}`,
-		{ cache: "no-store" },
-	);
-	if (res.status === 404) return null;
-	const payload = (await res.json().catch(() => null)) as
-		| { ok?: boolean; job?: BackgroundEditJobRecord | null; error?: string }
-		| null;
-	if (!res.ok || !payload?.ok) {
-		throw new Error(
-			toHumanEditJobError(
-				payload?.error || `Unable to check edit status (${res.status}).`,
-			),
-		);
-	}
-	return payload.job ?? null;
+	return { jobStarted: true, streamedToTerminal, job: latestJob };
 }
 
 export async function stopBackgroundEditJob(
