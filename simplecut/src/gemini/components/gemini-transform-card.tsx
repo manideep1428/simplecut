@@ -80,12 +80,25 @@ export function GeminiTransformCard({
 	const [musicApplied, setMusicApplied] = useState(false);
 	const [playbackError, setPlaybackError] = useState<string | null>(null);
 	const [addingVideoLayer, setAddingVideoLayer] = useState(false);
+	const [videoAdded, setVideoAdded] = useState(false);
 
 	const addVideoLayer = async (url: string) => {
 		setAddingVideoLayer(true);
 		try {
-			await insertRenderedVideoLayer(EditorCore.getInstance(), url);
-			toast.success("Added rendered video as a layer.");
+			const fallbackUrls = [transform.downloadUrl, backup].filter(
+				(candidate): candidate is string => Boolean(candidate && candidate !== url),
+			);
+			const inserted = await insertRenderedVideoLayer(EditorCore.getInstance(), url, {
+				audioUrl: transform.audioUrl,
+				durationSeconds: transform.durationSeconds,
+				fallbackUrls,
+			});
+			setVideoAdded(true);
+			toast.success(
+				inserted.audioElementId
+					? "Added rendered video and audio to Studio timeline."
+					: "Added rendered video to Studio timeline.",
+			);
 		} catch (error) {
 			toast.error(error instanceof Error ? error.message : "Could not add the video layer.");
 		} finally {
@@ -527,7 +540,13 @@ export function GeminiTransformCard({
 					{videoUrl && transform.status !== "error" && (
 						<Button type="button" size="sm" variant="secondary" className="h-7 text-xs" disabled={addingVideoLayer}
 							onClick={() => void addVideoLayer(videoUrl)}>
-							{addingVideoLayer ? "Importing video" : isAnimation ? "Add animation to timeline" : "Add as video layer"}
+							{addingVideoLayer
+								? "Importing video"
+								: videoAdded || Boolean(details?.timelineAdded)
+									? "Re-add to timeline"
+									: isAnimation
+										? "Add animation to timeline"
+										: "Add as video layer"}
 						</Button>
 					)}
 					{transform.downloadUrl && !isMusic && (

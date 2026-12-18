@@ -33,7 +33,7 @@ import { insertOpenverseSoundEffect } from "@/sound-effects/timeline-insert";
 import type { OpenverseSoundEffect } from "@/sound-effects/types";
 import type { MediaAsset } from "@/media/types";
 import { generateUUID } from "@/utils/id";
-import { insertStudioLayers } from "@/studio-layers/timeline";
+import { insertRenderedVideoLayer, insertStudioLayers } from "@/studio-layers/timeline";
 import { getActiveStudioSkill, type StudioLayer } from "@/studio-layers/types";
 import { useWorkspaceStore } from "@/editor/workspace-store";
 import { syncConvexHttpAuth } from "@/lib/convex";
@@ -109,6 +109,146 @@ const uploadControllers = new Map<string, AbortController>();
 const uploadedBackendVideos = new Map<string, string>();
 const displayedJobTools = new Set<string>();
 const syncedServerTextByJob = new Map<string, string>();
+const pendingAsyncToolImports = new Map<string, Promise<void>>();
+const failedAsyncToolImports = new Set<string>();
+const latestSyncJobs = new Map<
+	string,
+	{
+		job: BackgroundEditJobRecord;
+		applyTimeline: boolean;
+		update: (change: (message: GeminiModelMessage) => GeminiModelMessage) => void;
+	}
+>();
+
+interface RenderedVideoImportTarget {
+	videoUrl: string;
+	fallbackUrls: string[];
+	audioUrl?: string;
+	audioFallbackUrls: string[];
+	durationSeconds?: number;
+	name?: string;
+	storageKey?: string;
+}
+
+function extractRenderedVideoImportTarget(
+	toolName: string | undefined,
+	result: Record<string, any>,
+): RenderedVideoImportTarget | null {
+	if (result.success === false) return null;
+
+	const nonVideoTools = new Set([
+		"list_available_effects",
+		"style_captions",
+		"undo_last_edit",
+		"edit_timeline_timing",
+		"apply_timeline_effect",
+		"animate_clip_zoom",
+		"mix_clip_audio",
+		"compose_studio_layers",
+		"open_live_preview",
+		"open_studio_editor",
+		"caption",
+		"sound_effects",
+		"create_music",
+	]);
+	const resolvedTool = toolName || result.tool;
+	if (
+		(typeof resolvedTool === "string" && nonVideoTools.has(resolvedTool)) ||
+		result.mode === "caption" ||
+		result.mode === "sound_effects" ||
+		result.mode === "create_music" ||
+		result.type === "music"
+	) {
+		return null;
+	}
+
+	const isAudioExtractOnly = Boolean(
+		result.audioFilename && !result.videoFilename && !result.maskedVideoFilename,
+	);
+	if (isAudioExtractOnly) return null;
+
+	const streamUrl =
+		toBackendUrl(result.data?.streamUrl) ??
+		toBackendUrl(result.streamUrl) ??
+		toBackendUrl(result.videoUrl);
+	const downloadUrl =
+		toBackendUrl(result.data?.downloadUrl) ??
+		toBackendUrl(result.downloadUrl);
+	const cdnUrl = toBackendUrl(result.cdnUrl) ?? toBackendUrl(result.data?.cdnUrl);
+	const storageKey =
+		typeof result.storageKey === "string" && result.storageKey.trim()
+			? result.storageKey.trim()
+			: undefined;
+	const storageApiUrl = storageKey
+		? toBackendUrl(`/api/media/cdn/${storageKey.replace(/^\/+/, "")}`)
+		: undefined;
+
+	const maskedUrl = toBackendUrl(result.maskedVideoUrl);
+	const maskedDownloadUrl = toBackendUrl(result.maskedVideoDownloadUrl);
+	const videoUrl = maskedUrl ?? streamUrl ?? cdnUrl ?? downloadUrl;
+	if (!videoUrl) return null;
+
+	const audioUrl =
+		toBackendUrl(result.data?.audio?.streamUrl) ??
+		toBackendUrl(result.audioUrl);
+	const audioFallbackUrls = [
+		toBackendUrl(result.data?.audio?.downloadUrl),
+	].filter((u): u is string => Boolean(u && u !== audioUrl));
+
+	const fallbackUrls = [
+		cdnUrl,
+		storageApiUrl,
+		maskedDownloadUrl,
+		downloadUrl,
+		streamUrl,
+	].filter((u): u is string => Boolean(u && u !== videoUrl));
+
+	const durationSeconds =
+		typeof result.durationSeconds === "number" &&
+		Number.isFinite(result.durationSeconds) &&
+		result.durationSeconds > 0
+			? result.durationSeconds
+			: undefined;
+
+	const name =
+		typeof result.videoFilename === "string" && result.videoFilename
+			? result.videoFilename
+			: typeof result.maskedVideoFilename === "string" && result.maskedVideoFilename
+				? result.maskedVideoFilename
+				: undefined;
+
+	return {
+		videoUrl,
+		fallbackUrls,
+		audioUrl,
+		audioFallbackUrls,
+		durationSeconds,
+		name,
+		storageKey,
+	};
+}
+
+function markTransformAddedToTimeline(
+	update: (change: (message: GeminiModelMessage) => GeminiModelMessage) => void,
+	inserted: { trackId: string; elementId: string; audioElementId?: string },
+) {
+	update((message) => {
+		if (!message.transform) return message;
+		return {
+			...message,
+			transform: {
+				...message.transform,
+				details: {
+					...(message.transform.details ?? {}),
+					timelineAdded: true,
+					trackId: inserted.trackId,
+					elementId: inserted.elementId,
+					...(inserted.audioElementId ? { audioElementId: inserted.audioElementId } : {}),
+				},
+			},
+		};
+	});
+}
 
 function applyToolCallOutcome({
 	toolName,
@@ -377,27 +517,106 @@ function syncEditJobTools(
 	applyTimeline: boolean,
 	update: (change: (message: GeminiModelMessage) => GeminiModelMessage) => void,
 ) {
+	const jobKey = JSON.stringify([job.projectId, job.jobId]);
+	latestSyncJobs.set(jobKey, { job, applyTimeline, update });
+
 	const calls = parseEditJobToolCalls(job);
 	const editor = EditorCore.getInstance();
 	const project = editor.project.getActiveOrNull();
+	const activeScene = editor.scenes.getActiveSceneOrNull();
 	const ready = applyTimeline && !job.appliedToTimeline && project?.metadata.id === job.projectId
-		&& !editor.project.getIsLoading() && Boolean(editor.scenes.getActiveSceneOrNull());
+		&& !editor.project.getIsLoading() && Boolean(activeScene);
 	let count = project?.appliedEditTools?.[job.jobId] ?? 0;
+	let blockedOnAsyncImport = false;
 	for (const [index, call] of calls.entries()) {
 		const key = JSON.stringify([job.projectId, job.jobId, index]);
 		const apply = ready && index === count;
-		if (!apply && displayedJobTools.has(key)) continue;
-		const handled = applyToolCallOutcome({
-			toolName: call.toolName, result: call.result, promptText: job.prompt,
-			update, applyTimeline: apply,
-		});
-		displayedJobTools.add(key);
-		if (apply && (handled !== false || call.result.success === false)) {
-			count++;
-			editor.project.recordEditProgress(job.jobId, count, false);
+		const videoTarget = extractRenderedVideoImportTarget(call.toolName, call.result);
+		if (!displayedJobTools.has(key)) {
+			// Populate the chat card immediately; timeline import for rendered videos runs below if ready.
+			const syncHandled = applyToolCallOutcome({
+				toolName: call.toolName,
+				result: call.result,
+				promptText: job.prompt,
+				update,
+				applyTimeline: videoTarget ? false : apply,
+			});
+			displayedJobTools.add(key);
+			if (!videoTarget && apply && (syncHandled !== false || call.result.success === false)) {
+				count++;
+				editor.project.recordEditProgress(job.jobId, count, false);
+			}
+		} else if (!videoTarget && apply) {
+			const syncHandled = applyToolCallOutcome({
+				toolName: call.toolName,
+				result: call.result,
+				promptText: job.prompt,
+				update,
+				applyTimeline: true,
+			});
+			if (syncHandled !== false || call.result.success === false) {
+				count++;
+				editor.project.recordEditProgress(job.jobId, count, false);
+			}
+		}
+
+		if (videoTarget && apply) {
+			if (pendingAsyncToolImports.has(key) || failedAsyncToolImports.has(key)) {
+				blockedOnAsyncImport = true;
+				break;
+			}
+			const targetSceneId = activeScene?.id;
+			const importPromise = insertRenderedVideoLayer(editor, videoTarget.videoUrl, {
+				audioUrl: videoTarget.audioUrl,
+				fallbackUrls: videoTarget.fallbackUrls,
+				audioFallbackUrls: videoTarget.audioFallbackUrls,
+				durationSeconds: videoTarget.durationSeconds,
+				name: videoTarget.name,
+				storageKey: videoTarget.storageKey,
+				preferMainTrack: true,
+				expectedProjectId: job.projectId,
+				expectedSceneId: targetSceneId,
+			})
+				.then((inserted) => {
+					markTransformAddedToTimeline(update, inserted);
+					const latestEntry = latestSyncJobs.get(jobKey);
+					const latestJob = latestEntry?.job ?? job;
+					const totalCalls = parseEditJobToolCalls(latestJob).length;
+					const currentEditor = EditorCore.getInstance();
+					const activeProject = currentEditor.project.getActiveOrNull();
+					if (activeProject?.metadata.id === job.projectId) {
+						const nextCount = Math.max(activeProject.appliedEditTools?.[job.jobId] ?? 0, index + 1);
+						const isComplete = latestJob.status === "completed" && nextCount >= totalCalls;
+						currentEditor.project.recordEditProgress(job.jobId, nextCount, isComplete);
+						if (nextCount < totalCalls && latestEntry) {
+							syncEditJobTools(latestJob, latestEntry.applyTimeline, latestEntry.update);
+						}
+					}
+					toast.success(
+						inserted.audioElementId
+							? "Added rendered video and audio to Studio timeline."
+							: "Added rendered video to Studio timeline.",
+					);
+				})
+				.catch((error) => {
+					const activeId = EditorCore.getInstance().project.getActiveOrNull()?.metadata.id;
+					if (activeId !== job.projectId) return;
+					failedAsyncToolImports.add(key);
+					toast.error(
+						error instanceof Error
+							? error.message
+							: "Could not add the rendered video to Studio.",
+					);
+				})
+				.finally(() => {
+					pendingAsyncToolImports.delete(key);
+				});
+			pendingAsyncToolImports.set(key, importPromise);
+			blockedOnAsyncImport = true;
+			break;
 		}
 	}
-	if (ready && job.status === "completed" && count === calls.length) {
+	if (!blockedOnAsyncImport && ready && job.status === "completed" && count === calls.length) {
 		editor.project.recordEditProgress(job.jobId, count, true);
 	}
 }
@@ -1165,6 +1384,9 @@ function applyBackendToolResult({
 				prompt: promptText,
 				videoUrl: mutedVideoUrl,
 				downloadUrl: mutedDownloadUrl,
+				...(typeof result.durationSeconds === "number" && Number.isFinite(result.durationSeconds)
+					? { durationSeconds: result.durationSeconds }
+					: {}),
 				audioRemoved: true,
 				logs: [],
 				status: result.success === false ? "error" : "completed",
@@ -1310,6 +1532,9 @@ function applyBackendToolResult({
 			videoUrl: editVideoUrl,
 			audioUrl: audioTrackUrl,
 			downloadUrl: failed ? undefined : downloadUrl,
+			...(typeof result.durationSeconds === "number" && Number.isFinite(result.durationSeconds)
+				? { durationSeconds: result.durationSeconds }
+				: {}),
 			logs: result.logs || [],
 			status: failed ? "error" : "completed",
 		},
@@ -1712,6 +1937,41 @@ export async function runTransformTurn({
 			update,
 			preserveStreamedText: false,
 		});
+		const videoTarget = extractRenderedVideoImportTarget(
+			isCaption
+				? "caption"
+				: isMusic
+					? "create_music"
+					: isRemoveAudio
+						? "remove_audio"
+						: isFaceswap
+							? "face_swap"
+							: undefined,
+			result,
+		);
+		if (videoTarget) {
+			try {
+				const editor = EditorCore.getInstance();
+				if (editor.project.getActiveOrNull() && editor.scenes.getActiveSceneOrNull()) {
+					const inserted = await insertRenderedVideoLayer(editor, videoTarget.videoUrl, {
+						audioUrl: videoTarget.audioUrl,
+						fallbackUrls: videoTarget.fallbackUrls,
+						audioFallbackUrls: videoTarget.audioFallbackUrls,
+						durationSeconds: videoTarget.durationSeconds,
+						name: videoTarget.name,
+						storageKey: videoTarget.storageKey,
+						preferMainTrack: true,
+					});
+					markTransformAddedToTimeline(update, inserted);
+				}
+			} catch (importErr) {
+				toast.error(
+					importErr instanceof Error
+						? importErr.message
+						: "Could not add the rendered video to Studio.",
+				);
+			}
+		}
 	} catch (error: any) {
 		update((message) =>
 			controller.signal.aborted
@@ -2187,6 +2447,7 @@ async function clearProjectChatInConvex({
  */
 export function startNewChat({ projectId }: { projectId: string | null }) {
 	const clearedAt = Date.now();
+	failedAsyncToolImports.clear();
 	detachGenerationWatcher();
 	stopPicking();
 	for (const attachment of getState().draftAttachments) {
@@ -2205,6 +2466,7 @@ export function startNewChat({ projectId }: { projectId: string | null }) {
  */
 export function syncChatProject({ projectId }: { projectId: string }) {
 	if (!projectId) return;
+	failedAsyncToolImports.clear();
 	const state = getState();
 	if (state.projectId === projectId) {
 		state.switchProjectConversation({ projectId });
