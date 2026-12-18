@@ -50,6 +50,7 @@ export function oneTimeStyle(result: GeneratedUserSkillDraft): OneTimeStyle {
 		...(description ? { description } : {}),
 		instructions: clip(result.instructions, MAX_INSTRUCTIONS),
 		styleProfile: profileOf(result.styleProfile),
+		hasReferenceVideo: Boolean(result.sourceVideos?.length),
 	};
 }
 

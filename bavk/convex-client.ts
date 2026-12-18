@@ -178,6 +178,15 @@ export interface ConvexUserSkill {
   instructions: string;
   triggers: string[];
   styleProfile?: ConvexUserStyleProfile;
+  sourceVideos?: Array<{
+    storageKey: string;
+    fileName: string;
+    mimeType: string;
+    sizeBytes: number;
+    durationSeconds?: number;
+    cdnUrl?: string;
+    videoSummary?: string;
+  }>;
   isActive: boolean;
   updatedAt: number;
 }

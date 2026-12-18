@@ -11,6 +11,7 @@ import * as studio from "./gemini-studio";
 import * as vertex from "./gemini-veo-client";
 import { createDecisionRunner } from "./gemini-decision";
 import { executeReservedWorkflow, geminiRoutes, resolveChatSessionPriorHistory } from "./gemini-routes";
+import { REFERENCE_VIDEO_EDIT_PROMPT } from "./prompt";
 
 const saved = {
   ownerId: "alice", skillId: "style-1", name: "My style", isActive: false,
@@ -74,6 +75,42 @@ describe("personal style selection", () => {
       expect(JSON.stringify(requests.at(-1))).not.toContain(saved.instructions);
     }
     expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  test("adds the reference-video directive only when the selected style has reference videos", async () => {
+    spyOn(convex, "convexGetUserSkill").mockResolvedValue({
+      ...saved,
+      sourceVideos: [{
+        storageKey: "users/alice/onboarding/style-samples/a.mp4",
+        fileName: "a.mp4",
+        mimeType: "video/mp4",
+        sizeBytes: 1024,
+        cdnUrl: "https://cdn.example.test/a.mp4",
+      }],
+    });
+    const savedResponse = await post({
+      text: "Make the next cut match @my-style.",
+      usePersonalStyle: true,
+      userSkill: { skillId: saved.skillId },
+    });
+    expect(await savedResponse.text()).toContain('"type":"done"');
+    const savedTurn = requests.at(-1)!.contents.at(-1)?.parts?.[0]?.text ?? "";
+    expect(savedTurn).toContain(REFERENCE_VIDEO_EDIT_PROMPT);
+    expect(requests.at(-1)!.config.systemInstruction).not.toContain(REFERENCE_VIDEO_EDIT_PROMPT);
+    expect(savedTurn).not.toContain("storageKey");
+    expect(savedTurn).not.toContain("a.mp4");
+    expect(savedTurn).not.toContain("cdn.example.test");
+
+    const onceResponse = await post({
+      text: "Try this with my upload.",
+      usePersonalStyle: true,
+      userSkill: { ...once, hasReferenceVideo: true },
+    });
+    expect(await onceResponse.text()).toContain('"type":"done"');
+    expect(requests.at(-1)!.contents.at(-1)?.parts?.[0]?.text).toContain(REFERENCE_VIDEO_EDIT_PROMPT);
+
+    await post({ text: "Use the style without a reference.", usePersonalStyle: true, userSkill: once });
+    expect(requests.at(-1)!.contents.at(-1)?.parts?.[0]?.text).not.toContain(REFERENCE_VIDEO_EDIT_PROMPT);
   });
 
   test("a one-off style works with a real plugin mention and does not activate a saved style", async () => {

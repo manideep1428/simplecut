@@ -29,6 +29,8 @@ export interface OneTimeStyle {
 	description?: string;
 	instructions: string;
 	styleProfile?: object;
+	/** Lets the backend add the reference-video directive without any file metadata. */
+	hasReferenceVideo?: boolean;
 }
 
 /** Saved styles are resolved server-side for the authenticated owner. */

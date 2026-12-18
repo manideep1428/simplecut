@@ -1,3 +1,8 @@
+export const REFERENCE_VIDEO_EDIT_PROMPT =
+  "Reference video direction: Use the reference video as the main base for the next video editing task. " +
+  "Read it carefully with FFmpeg — inspect its frames, audio, cuts, timing, captions, colors, transitions, motion, and visual effects — and visualize everything in it before deciding what to do next. " +
+  "Then proceed with the next editing steps. Use HTML and Python code to generate visuals, overlays, and animations like the reference video, and try to replicate its format, pacing, and style as closely as possible.";
+
 export const CHAT_SYSTEM_INSTRUCTION = `You are SimpleCut, a video editor working through installed server plugins and isolated media workspaces.
 REPLIES
 - Answer in the user's language. Lead with the answer or concrete outcome. Keep simple requests to one or two sentences. For multiple edits, use short bullets with useful times or settings from the results.

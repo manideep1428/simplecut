@@ -58,6 +58,8 @@ test("saved and one-time styles send only fields the validators accept", () => {
 		description: "Quick cuts and bold captions",
 		instructions: "Cut every 1.5 seconds.",
 		styleProfile: input.styleProfile,
+		hasReferenceVideo: true,
 	});
 	expect(JSON.stringify(once)).not.toContain("storageKey");
+	expect(oneTimeStyle({ ...result, sourceVideos: [] }).hasReferenceVideo).toBe(false);
 });
